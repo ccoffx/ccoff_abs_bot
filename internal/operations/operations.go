@@ -17,11 +17,14 @@ import (
 
 	"github.com/joho/godotenv"
 	_ "github.com/mattn/go-sqlite3"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 
 	"ccoff-abs-bot/internal/abs"
 	"ccoff-abs-bot/internal/backup"
 	"ccoff-abs-bot/internal/buildinfo"
 	"ccoff-abs-bot/internal/config"
+	"ccoff-abs-bot/internal/game"
 	"ccoff-abs-bot/internal/storage"
 )
 
@@ -327,14 +330,12 @@ func Health(database string, now time.Time) error {
 
 func checkListeningDaysEndpoint(client *abs.AbsClient, userID string, now time.Time) error {
 	day := now.In(storage.DailyOperationsLocation).Format(time.DateOnly)
-	body, status, err := client.SendRequest("GET", abs.AbsUserListeningDaysPath(userID, day), nil)
-	if err != nil {
-		return fmt.Errorf("ABS listening-days preflight: %w", err)
-	}
-	if status != 200 {
+	_, status, err := client.FetchListeningDay(userID, day)
+	var statusErr *abs.AbsAPIError
+	if errors.As(err, &statusErr) {
 		return fmt.Errorf("ABS listening-days preflight: HTTP %d", status)
 	}
-	if _, err := abs.ParseListeningDay(body, day); err != nil {
+	if err != nil {
 		return fmt.Errorf("ABS listening-days preflight: %w", err)
 	}
 	return nil
@@ -380,7 +381,7 @@ func RunCLI(args []string) (handled bool, err error) {
 		return true, fmt.Errorf("maintenance requires a plain DATABASE_URL file path")
 	}
 	if len(args) < 2 {
-		return true, fmt.Errorf("maintenance health|check-db|backup|restore")
+		return true, fmt.Errorf("maintenance health|check-db|backup|restore|recollect-books")
 	}
 	switch args[1] {
 	case "preflight":
@@ -393,6 +394,26 @@ func RunCLI(args []string) (handled bool, err error) {
 			return true, err
 		}
 		return true, checkListeningBooksEndpoint(client, templateID, now)
+	case "recollect-books":
+		if len(args) != 3 {
+			return true, fmt.Errorf("maintenance recollect-books YYYY-MM-DD")
+		}
+		config.LoadConfig()
+		absolute, err := filepath.Abs(database)
+		if err != nil {
+			return true, err
+		}
+		u := url.URL{Scheme: "file", Path: absolute}
+		db, err := gorm.Open(sqlite.Open(u.String()+"?mode=rw&_busy_timeout=5000"), &gorm.Config{})
+		if err != nil {
+			return true, err
+		}
+		pool, err := db.DB()
+		if err != nil {
+			return true, err
+		}
+		defer pool.Close()
+		return true, game.RecollectLeaderboardBookDay(db, abs.NewAbsClient(), args[2], time.Now())
 	case "health":
 		return true, Health(database, time.Now())
 	case "check-db":

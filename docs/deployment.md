@@ -153,23 +153,32 @@ Bot 需要在 `NOTICE_GROUP_ID` 对应的超级群中拥有“添加管理员”
 
 升级时先解压本次发布的部署包，以使用带 ABS 检查的 `deploy.sh`。从部署包取出 `scripts/audiobookshelf/listening-days.cjs`，先在 ABS 安装或替换该模块，再更新 Bot。已启用旧版模块时，保留原 `NODE_OPTIONS`，替换文件后重启 ABS 容器即可加载新版。模块沿用 ABS 自身的用户鉴权，保留 ABS 客户端原有接口，不写入会话历史。
 
-- `GET /api/users/:id/listening-days?day=YYYY-MM-DD`：取北京时间指定日的汇总秒数。
-- `GET /api/users/:id/listening-books?start=YYYY-MM-DD&end=YYYY-MM-DD`：在 SQLite 内按书名聚合有效会话次数与时长；包含起始日、不含结束日，最多 31 天。书单不再请求全历史分页，也不在新接口缺失时回退到旧接口。
+- `GET /api/users/:id/listening-days?day=YYYY-MM-DD`：使用日期索引取北京时间指定日的汇总秒数，缺少日期返回 HTTP 400，不再提供全历史汇总。
+- `GET /api/users/:id/listening-books?start=YYYY-MM-DD&end=YYYY-MM-DD`：结束日必须是起始日的次日。SQLite 使用索引按书名聚合会话次数与时长；无日期的旧记录也只查北京时间该日更新的记录。Bot 后台逐日采集，昨日数据 00:30 起首采，07:00 后在发榜前刷新一次。首次升级会分批补齐上月及本月已结束日期；未补齐时书单暂不展示。
 
-如果 ABS 已通过 Compose 挂载只读的 `./policy:/opt/abs-policy`，把文件放进 ABS 部署目录的 `policy/`，然后在 ABS 的 `NODE_OPTIONS` 中追加 `--require=/opt/abs-policy/listening-days.cjs`，保留已有选项。创建按用户、日期查询的索引，再重建 ABS 容器。以下命令在 ABS 的 Compose 目录执行，服务名按实际配置替换。
+服务器监控使用 ABS 的 `/api/sessions/open` 统计当前活跃听书会话，不调用历史会话列表 `/api/sessions`。
+
+如果 ABS 已通过 Compose 挂载只读的 `./policy:/opt/abs-policy`，把文件放进 ABS 部署目录的 `policy/`，然后在 ABS 的 `NODE_OPTIONS` 中追加 `--require=/opt/abs-policy/listening-days.cjs`，保留已有选项。先创建统计索引，再重建 ABS 容器；首次建索引会读取既有数据，建议在低峰操作。以下命令在 ABS 的 Compose 目录执行，服务名按实际配置替换。
 
 ```sh
-docker compose exec -T audiobookshelf node -e '
+docker compose exec -T audiobookshelf node - <<'NODE'
   const { DatabaseSync } = require("node:sqlite");
   const db = new DatabaseSync("/config/absdatabase.sqlite");
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec("CREATE INDEX IF NOT EXISTS bot_playback_sessions_user_day ON playbackSessions (userId, date)");
+  db.exec("CREATE INDEX IF NOT EXISTS bot_playback_sessions_undated_updated ON playbackSessions (userId, julianday(updatedAt)) WHERE date IS NULL OR date = ''");
   db.close();
-'
-docker compose up -d audiobookshelf
+NODE
+docker compose up -d --force-recreate audiobookshelf
 ```
 
-在 Bot 配置的 ABS 地址上，用 Bot 已有的 ABS 凭证验证两个接口都返回 HTTP 200：每日汇总形如 `{"days":{"YYYY-MM-DD":秒数}}`，没有播放时为数字零；书籍汇总形如 `{"books":[{"title":"书名","listenCount":1,"totalTime":60}],"invalidSessions":0}`，没有播放时返回空数组。部署预检会验证模板账号的两个接口；更换 ABS 镜像版本时也应先验证，再部署 Bot。
+部署预检使用 Bot 的 ABS 凭证，验证模板账号的每日汇总和书籍汇总都返回 HTTP 200。每日汇总形如 `{"days":{"YYYY-MM-DD":秒数}}`，没有播放时为数字零。书籍汇总形如 `{"books":[{"title":"书名","listenCount":1,"totalTime":60}],"invalidSessions":0}`，没有播放时返回空数组。闭关开启和结束使用同一单日汇总接口，期间复用普通同步的本地快照。
+
+如需按北京时间日期重采历史书单，使用已完成数据库迁移的 Bot 服务。命令更新该日期的本地书单缓存，已发送的消息保持原样。
+
+```sh
+docker compose exec -T bot /app/ccoff-abs-bot maintenance recollect-books 2026-11-29
+```
 
 ## 日常更新与状态
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -2608,23 +2609,6 @@ func handleUnlockSectCave(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, confirmed
 	telegram.ReplyText(bot, chatID, fmt.Sprintf("洞府解锁成功。\n消耗贡献：`%d`\n剩余贡献：`%d`", sectCaveUnlockContributionCost, contributionAfter))
 }
 
-func getUserTodayBonusListeningSeconds(userID int64, absUserID string, now time.Time) (float64, error) {
-	// Retreat preparation may refresh one idle account, but never waits behind
-	// a full-server batch, another account flight, or occupied ABS capacity.
-	if strings.TrimSpace(absUserID) != "" {
-		EnsureListeningFresh(userID)
-		now = time.Now()
-	}
-	if stat, ok := getTodayDailyListeningStat(userID, now); ok &&
-		(strings.TrimSpace(absUserID) == "" || stat.AbsUserID == strings.TrimSpace(absUserID)) {
-		return stat.BonusListeningSeconds(), nil
-	}
-	if strings.TrimSpace(absUserID) == "" {
-		return 0, nil
-	}
-	return 0, ErrListeningNotFresh
-}
-
 func handleStartPersonalSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, confirmed bool) {
 	userID := msg.From.ID
 	chatID := msg.Chat.ID
@@ -2652,7 +2636,7 @@ func handleStartPersonalSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Mess
 	}
 	if !confirmed {
 		telegram.ReplyText(bot, chatID, fmt.Sprintf(
-			"个人闭关将消耗 `%d` 个人声望，持续 `%d` 小时。\n当前个人声望：`%d`\n仅计入可由 ABS 会话确认发生在闭关内的听书，无法确定的时段不补算。\n确认无误请发送：`确认闭关`",
+			"个人闭关将消耗 `%d` 个人声望，持续 `%d` 小时。\n当前个人声望：`%d`\n按每日听书快照的增量计算，结束后最多两分钟完成采样。\n确认无误请发送：`确认闭关`",
 			sectCavePersonalRetreatCost,
 			sectCavePersonalRetreatHours,
 			member.PersonalPrestige,
@@ -2672,31 +2656,24 @@ func finishStartPersonalSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Mess
 		telegram.ReplyTextToMessage(bot, msg, "❌ 宗门身份或洞府状态已变化，请重新提交闭关。")
 		return
 	}
-	now := time.Now()
-	preparedDay := SectDayKey(now)
-
-	var u model.User
-	if err := storage.DB.Select("telegram_id", "abs_user_id").Where("telegram_id = ?", userID).First(&u).Error; err != nil {
+	var user model.User
+	if err := storage.DB.Select("abs_user_id").Where("telegram_id = ?", userID).First(&user).Error; err != nil {
 		telegram.ReplyText(bot, chatID, "用户档案读取失败，请稍后再试。")
 		return
 	}
-	baseRawSeconds, preparationErr := getUserTodayBonusListeningSeconds(userID, u.AbsUserID, now)
-	if preparationErr != nil {
-		telegram.ReplyTextToMessage(bot, msg, "⏳ 暂无可用听书基线，本次未扣除声望，请稍后重新提交闭关。")
+	absID := strings.TrimSpace(user.AbsUserID)
+	sampledAt, err := refreshSectRetreatListeningBaseline(userID, absID, fmt.Sprintf("retreat:user:%d", userID))
+	if err != nil {
+		telegram.ReplyTextToMessage(bot, msg, "⏳ 听书基线刷新失败，本次未扣除声望，请稍后重试。")
 		return
 	}
-
 	var endAt time.Time
 	var personalPrestigeAfter int
-	err := storage.DB.Transaction(func(tx *gorm.DB) error {
+	err = storage.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("UPDATE sects SET id = id WHERE id = ?", member.SectID).Error; err != nil {
 			return err
 		}
-		now = time.Now()
-		// Do not carry a previous day's baseline into a retreat starting today.
-		if SectDayKey(now) != preparedDay {
-			return ErrListeningNotFresh
-		}
+		now := time.Now()
 		var lockedMember model.SectMember
 		if err := loadSectMemberByUserInTx(tx, userID, &lockedMember, true); err != nil {
 			return err
@@ -2708,9 +2685,6 @@ func finishStartPersonalSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Mess
 		if err := tx.Select("abs_user_id").Where("telegram_id = ?", userID).First(&currentUser).Error; err != nil {
 			return err
 		}
-		if currentUser.AbsUserID != u.AbsUserID {
-			return fmt.Errorf("RETREAT_ABS_BINDING_CHANGED")
-		}
 		if lockedMember.CaveUnlockedAt == nil {
 			return storage.ErrSectCaveLocked
 		}
@@ -2718,6 +2692,13 @@ func finishStartPersonalSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Mess
 			return err
 		} else if ok {
 			return storage.ErrSectRetreatActive
+		}
+		if strings.TrimSpace(currentUser.AbsUserID) != absID {
+			return ErrListeningNotFresh
+		}
+		baseRawSeconds, snapshot, err := startSectRetreatListeningInTx(tx, userID, absID, sampledAt, now)
+		if err != nil {
+			return err
 		}
 		res := tx.Model(&model.SectMember{}).
 			Where("id = ? AND personal_prestige >= ?", lockedMember.ID, sectCavePersonalRetreatCost).
@@ -2731,16 +2712,18 @@ func finishStartPersonalSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Mess
 
 		endAt = now.Add(time.Duration(sectCavePersonalRetreatHours) * time.Hour)
 		if err := createSectCaveRetreatInTx(tx, &model.SectCaveRetreat{
-			SectID:               lockedMember.SectID,
-			UserID:               userID,
-			Mode:                 sectRetreatModePersonal,
-			StartAt:              now,
-			EndAt:                endAt,
-			BaseRawSeconds:       baseRawSeconds,
-			PersonalPrestigeCost: sectCavePersonalRetreatCost,
-			StartedByID:          userID,
-			StartedByName:        textfmt.GetTelegramDisplayName(msg.From),
-			Status:               sectRetreatStatusActive,
+			SectID:                lockedMember.SectID,
+			UserID:                userID,
+			Mode:                  sectRetreatModePersonal,
+			StartAt:               now,
+			EndAt:                 endAt,
+			BaseRawSeconds:        baseRawSeconds,
+			ListeningSnapshotJSON: snapshot,
+			ListeningFinalNextAt:  &endAt,
+			PersonalPrestigeCost:  sectCavePersonalRetreatCost,
+			StartedByID:           userID,
+			StartedByName:         textfmt.GetTelegramDisplayName(msg.From),
+			Status:                sectRetreatStatusActive,
 		}); err != nil {
 			return err
 		}
@@ -2754,7 +2737,7 @@ func finishStartPersonalSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Mess
 
 	if err != nil {
 		if errors.Is(err, ErrListeningNotFresh) {
-			telegram.ReplyTextToMessage(bot, msg, "⏳ 准备期间已跨日，本次未扣除声望，请重新提交闭关。")
+			telegram.ReplyTextToMessage(bot, msg, "⏳ 听书基线已失效，本次未扣除声望，请重新提交闭关。")
 			return
 		}
 		switch SectErrorCode(err) {
@@ -2829,13 +2812,12 @@ func finishStartSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mem
 	cost := sectCaveSectRetreatCost(sect.Level)
 
 	now := time.Now()
-	preparedDay := SectDayKey(now)
 	type retreatTarget struct {
-		Member model.SectMember
-		User   model.User
-		Base   float64
+		model.SectMember
+		AbsUserID string
+		SampledAt time.Time
 	}
-	targets := make([]retreatTarget, 0)
+	var targets []retreatTarget
 	var members []model.SectMember
 	if err := storage.DB.Where("sect_id = ? AND cave_unlocked_at IS NOT NULL", member.SectID).Find(&members).Error; err != nil {
 		telegram.ReplyText(bot, chatID, "宗门成员读取失败，请稍后再试。")
@@ -2852,32 +2834,26 @@ func finishStartSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mem
 		} else if active {
 			continue
 		}
-		var u model.User
-		if err := storage.DB.Select("telegram_id", "abs_user_id").Where("telegram_id = ?", m.UserID).First(&u).Error; err != nil {
+		var user model.User
+		if err := storage.DB.Select("abs_user_id").Where("telegram_id = ?", m.UserID).First(&user).Error; err != nil {
 			continue
 		}
-		targets = append(targets, retreatTarget{
-			Member: m,
-			User:   u,
-		})
+		if absID := strings.TrimSpace(user.AbsUserID); absID != "" {
+			targets = append(targets, retreatTarget{SectMember: m, AbsUserID: absID})
+		}
 	}
 	if len(targets) == 0 {
 		telegram.ReplyText(bot, chatID, "当前没有可进入宗门闭关的成员。")
 		return
 	}
 
-	preparationErrors := runListeningSyncBatch(len(targets), func(i int) error {
+	group := fmt.Sprintf("retreat:sect:%d", member.SectID)
+	preparationErrs := runListeningSyncBatch(len(targets), func(i int) error {
+		target := &targets[i]
 		var err error
-		targets[i].Base, err = getUserTodayBonusListeningSeconds(targets[i].User.TelegramID, targets[i].User.AbsUserID, now)
+		target.SampledAt, err = refreshSectRetreatListeningBaseline(target.UserID, target.AbsUserID, group)
 		return err
 	})
-	for _, err := range preparationErrors {
-		if err != nil {
-			log.Printf("宗门闭关准备失败: sect=%d err=%s", member.SectID, textfmt.FormatPlainError(err))
-			telegram.ReplyTextToMessage(bot, msg, "❌ 宗门闭关准备失败，本次未扣除声望，请稍后重试。")
-			return
-		}
-	}
 
 	var endAt time.Time
 	var sectPrestigeAfter int
@@ -2887,10 +2863,6 @@ func finishStartSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mem
 			return err
 		}
 		now = time.Now()
-		// Do not carry a previous day's baseline into a retreat starting today.
-		if SectDayKey(now) != preparedDay {
-			return ErrListeningNotFresh
-		}
 		var lockedOperator model.SectMember
 		if err := loadSectMemberByUserInTx(tx, userID, &lockedOperator, true); err != nil {
 			return err
@@ -2926,44 +2898,51 @@ func finishStartSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mem
 		}
 
 		endAt = now.Add(time.Duration(sectCaveSectRetreatHours) * time.Hour)
-		for _, target := range targets {
-			// Fetching ABS statistics can take long enough for a member to leave,
-			// be removed, or rejoin. Only the original, still eligible membership
-			// may enter the retreat funded by this sect.
+		for i, target := range targets {
+			// Only the original, still eligible membership may enter the retreat.
 			var currentMember model.SectMember
 			if err := tx.Where("id = ? AND sect_id = ? AND user_id = ? AND cave_unlocked_at IS NOT NULL",
-				target.Member.ID, lockedOperator.SectID, target.Member.UserID).First(&currentMember).Error; err != nil {
+				target.ID, lockedOperator.SectID, target.UserID).First(&currentMember).Error; err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					continue
 				}
 				return err
 			}
 			var currentUser model.User
-			if err := tx.Select("abs_user_id").Where("telegram_id = ?", target.Member.UserID).First(&currentUser).Error; err != nil {
+			if err := tx.Select("abs_user_id").Where("telegram_id = ?", target.UserID).First(&currentUser).Error; err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					continue
 				}
 				return err
 			}
-			if currentUser.AbsUserID != target.User.AbsUserID {
+			if strings.TrimSpace(currentUser.AbsUserID) != target.AbsUserID {
 				continue
 			}
-			if _, active, err := getActiveSectCaveRetreatTx(tx, target.Member.UserID, now); err != nil {
+			if _, active, err := getActiveSectCaveRetreatTx(tx, target.UserID, now); err != nil {
 				return err
 			} else if active {
 				continue
 			}
+			if preparationErrs[i] != nil {
+				return errors.Join(ErrListeningNotFresh, preparationErrs[i])
+			}
+			base, snapshot, err := startSectRetreatListeningInTx(tx, target.UserID, target.AbsUserID, target.SampledAt, now)
+			if err != nil {
+				return err
+			}
 			if err := createSectCaveRetreatInTx(tx, &model.SectCaveRetreat{
-				SectID:           lockedOperator.SectID,
-				UserID:           target.Member.UserID,
-				Mode:             sectRetreatModeSect,
-				StartAt:          now,
-				EndAt:            endAt,
-				BaseRawSeconds:   target.Base,
-				SectPrestigeCost: cost,
-				StartedByID:      userID,
-				StartedByName:    textfmt.GetTelegramDisplayName(msg.From),
-				Status:           sectRetreatStatusActive,
+				SectID:                lockedOperator.SectID,
+				UserID:                target.UserID,
+				Mode:                  sectRetreatModeSect,
+				StartAt:               now,
+				EndAt:                 endAt,
+				BaseRawSeconds:        base,
+				ListeningSnapshotJSON: snapshot,
+				ListeningFinalNextAt:  &endAt,
+				SectPrestigeCost:      cost,
+				StartedByID:           userID,
+				StartedByName:         textfmt.GetTelegramDisplayName(msg.From),
+				Status:                sectRetreatStatusActive,
 			}); err != nil {
 				return err
 			}
@@ -2994,7 +2973,7 @@ func finishStartSectCaveRetreat(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mem
 
 	if err != nil {
 		if errors.Is(err, ErrListeningNotFresh) {
-			telegram.ReplyTextToMessage(bot, msg, "⏳ 准备期间已跨日，本次未扣除声望，请重新提交闭关。")
+			telegram.ReplyTextToMessage(bot, msg, "⏳ 有成员的听书基线刷新失败或已失效，本次未扣除声望，请稍后重试。")
 			return
 		}
 		switch SectErrorCode(err) {
@@ -3266,9 +3245,8 @@ func calculateSectRetreatBonusHoursForRecord(rawSeconds float64, baseRawSeconds 
 	return calculateSectRetreatBonusHours(rawForRetreat, baseRawSeconds)
 }
 
-// dailySectCaveRetreatBonusHours derives each day's bonus from durable retreat
-// session evidence and the latest daily statistics. Historical bonuses therefore survive
-// midnight, restarts, and subsequent ABS cross-day corrections.
+// dailySectCaveRetreatBonusHours uses each retreat's stored daily progress
+// (including pre-upgrade evidence) and enforces the shared daily cap.
 func dailySectCaveRetreatBonusHours(stat model.DailyListeningStat, retreats []model.SectCaveRetreat) float64 {
 	day, err := time.ParseInLocation("2006-01-02", stat.DayKey, storage.DailyOperationsLocation)
 	if err != nil {
@@ -3291,9 +3269,10 @@ func dailySectCaveRetreatBonusHours(stat model.DailyListeningStat, retreats []mo
 		if SectDayKey(retreat.StartAt) == stat.DayKey {
 			base = retreat.BaseRawSeconds
 		}
-		provenSeconds, err := provenSectRetreatSecondsForDay(retreat, day)
-		if err != nil {
-			log.Printf("闭关听书凭据读取失败: %s", textfmt.FormatPlainError(err))
+		legacySeconds, err := provenSectRetreatSecondsForDay(retreat, day)
+		snapshotSeconds, snapshotErr := sectRetreatSnapshotSecondsForDay(retreat, day)
+		if err = errors.Join(err, snapshotErr); err != nil {
+			log.Printf("闭关听书快照读取失败: %s", textfmt.FormatPlainError(err))
 			// Evidence cannot safely reconstruct any retreat component on this day.
 			// Freeze the whole component, avoiding double counting valid retreats.
 			if stat.CultivationApplied && stat.AppliedEligible {
@@ -3301,7 +3280,8 @@ func dailySectCaveRetreatBonusHours(stat model.DailyListeningStat, retreats []mo
 			}
 			return 0
 		}
-		raw := math.Min(stat.BonusListeningSeconds(), base+provenSeconds)
+		legacySeconds = min(legacySeconds, max(0, stat.BonusListeningSeconds()-base))
+		raw := base + legacySeconds + snapshotSeconds
 		total += calculateSectRetreatBonusHoursForRecord(raw, base, end.Sub(start).Seconds())
 	}
 	return math.Min(total, math.Max(0, sectDailyCultivationHourCap-stat.EffectiveHours))
@@ -3454,7 +3434,7 @@ func freshTodaySectListeningHoursFromCache(userID int64, now time.Time) (float64
 
 // dailyListeningABSFetchMinInterval 限制同一用户连续两次真实 ABS 拉取的间隔。
 // 宗门任务、领奖等消息路径会按需刷新今日净修为；若 10 分钟内已有当日官方数据，
-// 直接复用缓存，避免每次点击都同步打 ABS（最多 1 次统计 + 5 页会话历史）。
+// 直接复用缓存，避免每次点击都同步打 ABS（最多 1 次按日统计）。
 const dailyListeningABSFetchMinInterval = ListeningMaxAge
 
 // sectTaskViewMemberRefreshLimit 限制宗门任务整体页单次刷新的成员上限，
@@ -3495,19 +3475,17 @@ func refreshDailyListeningStatsFromABS(userID int64, absUserID string, force boo
 
 // Callers must hold listeningRefreshMu for the entire fetch and write.
 func refreshDailyListeningStatsFromABSUnlocked(userID int64, absUserID string, force bool) (map[string]float64, bool) {
+	started := time.Now()
+	day := SectDayKey(started)
+	_, end := sectDayRange(started)
 	if !force {
-		started := time.Now()
 		if days, ok := cachedDailyListeningDaysWithinTTL(userID, absUserID, started); ok {
-			logDailyListeningRefresh(userID, absUserID, false, started, 0, 0, "cache_hit", "")
+			logDailyListeningRefresh(userID, absUserID, false, started, time.Time{}, 0, 0, "cache_hit", "")
 			return days, true
 		}
 	}
-	result := coalesceListeningFetch(fmt.Sprintf("stats:%d:%q", userID, absUserID), func() listeningFetchResult {
-		if !acquireListeningSyncSlot() {
-			return listeningFetchResult{}
-		}
-		defer releaseListeningSyncSlot()
-		days, ok := fetchDailyListeningStatsFromABSUnlocked(userID, absUserID, true)
+	result := coalesceListeningFetch(dailyListeningFetchKey(userID, absUserID, day), func() listeningFetchResult {
+		days, ok := fetchDailyListeningStatsFromABSUnlocked(userID, absUserID, day, end, true, listeningQueryWait)
 		return listeningFetchResult{days: days, ok: ok}
 	})
 	// A caller may adjust its returned map; never share mutable maps between
@@ -3522,44 +3500,45 @@ func refreshDailyListeningStatsFromABSUnlocked(userID int64, absUserID string, f
 	return days, result.ok
 }
 
-func fetchDailyListeningStatsFromABSUnlocked(userID int64, absUserID string, force bool) (map[string]float64, bool) {
+func fetchDailyListeningStatsFromABSUnlocked(userID int64, absUserID, day string, end time.Time, force bool, wait time.Duration) (map[string]float64, bool) {
 	startedAt := time.Now()
 	outcome, failure := "not_ready", ""
 	statusCode := 0
 	var statsDuration time.Duration
+	var fetchedAt time.Time
 	defer func() {
-		logDailyListeningRefresh(userID, absUserID, force, startedAt, statsDuration, statusCode, outcome, failure)
+		logDailyListeningRefresh(userID, absUserID, force, startedAt, fetchedAt, statsDuration, statusCode, outcome, failure)
 	}()
 	if storage.DB == nil || abs.DefaultClient == nil || userID == 0 || strings.TrimSpace(absUserID) == "" {
 		return nil, false
 	}
 
-	if !force {
-		if days, ok := cachedDailyListeningDaysWithinTTL(userID, absUserID, time.Now()); ok {
+	if !force && SectDayKey(startedAt) == day {
+		if days, ok := cachedDailyListeningDaysWithinTTL(userID, absUserID, startedAt); ok {
 			outcome = "cache_hit"
 			return days, true
 		}
 	}
 
-	day := SectDayKey(startedAt)
-	body, code, err := abs.DefaultClient.SendRequest("GET", abs.AbsUserListeningDaysPath(absUserID, day), nil)
-	statsDuration = time.Since(startedAt)
-	statusCode = code
-	if err != nil || code != 200 {
-		outcome = "stats_request_failed"
-		failure = textfmt.FormatPlainError(err)
-		log.Printf("每日听书 ABS 统计读取失败: user=%d abs=%s code=%d err=%s", userID, textfmt.FormatPlainValue(absUserID), code, textfmt.FormatPlainError(err))
-		return nil, false
+	sample, err := sampleListeningDay(listeningDaySampleRequest{
+		AbsUserID: absUserID, Day: day, Before: end,
+		Priority: listeningRequestNormal, QueueWait: wait,
+	})
+	fetchedAt, statusCode = sample.RequestedAt, sample.HTTPStatus
+	if !fetchedAt.IsZero() {
+		statsDuration = sample.CompletedAt.Sub(fetchedAt)
 	}
-
-	seconds, err := abs.ParseListeningDay(body, day)
 	if err != nil {
-		outcome, failure = "stats_parse_failed", textfmt.FormatPlainError(err)
-		log.Printf("每日听书 ABS 统计解析失败: user=%d err=%s", userID, textfmt.FormatPlainError(err))
+		outcome = "stats_request_failed"
+		if statusCode == http.StatusOK && strings.HasPrefix(err.Error(), "ABS_DAILY_") {
+			outcome = "stats_parse_failed"
+		}
+		failure = textfmt.FormatPlainError(err)
+		log.Printf("每日听书 ABS 统计读取失败: user=%d abs=%s code=%d err=%s", userID, textfmt.FormatPlainValue(absUserID), statusCode, failure)
 		return nil, false
 	}
 
-	days, err := recordCurrentListeningDay(userID, absUserID, seconds, startedAt)
+	days, err := recordCurrentListeningDay(userID, absUserID, sample.Seconds, sample.RequestedAt)
 	if err != nil {
 		outcome, failure = "write_failed", textfmt.FormatPlainError(err)
 		return nil, false

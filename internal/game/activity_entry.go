@@ -281,34 +281,28 @@ func processActivityEntry(bot *tgbotapi.BotAPI, id uint) {
 	}
 	group := activityEntryGroup(r)
 	started := time.Now()
-	if !listeningSyncSlots.acquire(listeningRequestEntry, group, min(5*time.Second, time.Until(r.DeadlineAt))) {
+	sample, err := sampleListeningDay(listeningDaySampleRequest{
+		AbsUserID: r.AbsUserID, NotBefore: started, Before: r.DeadlineAt,
+		Priority: listeningRequestEntry, Group: group, QueueWait: 5 * time.Second,
+		Admitted: func() error {
+			attemptAt := time.Now()
+			res := storage.DB.Model(&model.ActivityEntryRequest{}).Where("id = ? AND generation = ? AND status = ?", r.ID, r.Generation, "pending").
+				Updates(map[string]any{"attempts": gorm.Expr("attempts + 1"), "last_attempt_at": attemptAt})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return errors.New("入场申请状态已变化")
+			}
+			r.Attempts++
+			return nil
+		},
+	})
+	if errors.Is(err, errListeningSampleCapacity) {
 		retryActivityEntry(r, errors.New("同步额度繁忙，等待入场重试"))
 		return
 	}
-	var stats officialListeningStats
-	var requestedAt, sampledAt time.Time
-	var err error
-	func() {
-		defer listeningSyncSlots.release(group)
-		if !time.Now().Before(r.DeadlineAt) {
-			err = errors.New("入场准备已超时")
-			return
-		}
-		attemptAt := time.Now()
-		res := storage.DB.Model(&model.ActivityEntryRequest{}).Where("id = ? AND generation = ? AND status = ?", r.ID, r.Generation, "pending").
-			Updates(map[string]any{"attempts": gorm.Expr("attempts + 1"), "last_attempt_at": attemptAt})
-		if res.Error != nil {
-			err = res.Error
-			return
-		}
-		if res.RowsAffected != 1 {
-			err = errors.New("入场申请状态已变化")
-			return
-		}
-		r.Attempts++
-		requestedAt = time.Now()
-		stats, sampledAt, err = fetchActivityListeningStats(r.AbsUserID, requestedAt)
-	}()
+	requestedAt, sampledAt := sample.RequestedAt, sample.CompletedAt
 	log.Printf("活动入场采样: request=%d kind=%s event=%s attempts=%d duration_ms=%d err=%s", r.ID, r.Kind, textfmt.FormatPlainValue(r.EventID), r.Attempts, time.Since(started).Milliseconds(), textfmt.FormatPlainError(err))
 	if err != nil {
 		retryActivityEntry(r, err)
@@ -331,10 +325,10 @@ func processActivityEntry(bot *tgbotapi.BotAPI, id uint) {
 		}
 		return
 	}
-	baseline := newActivityListeningSnapshot(stats.Days, sampledAt)
+	baseline := newActivityListeningSnapshot(map[string]float64{sample.Day: sample.Seconds}, sampledAt)
 	baseHours := 0.0
 	if r.Kind == activityEntryRealm {
-		credited, recordErr := recordCurrentListeningDay(r.UserID, r.AbsUserID, stats.Days[SectDayKey(requestedAt)], requestedAt)
+		credited, recordErr := recordCurrentListeningDay(r.UserID, r.AbsUserID, sample.Seconds, requestedAt)
 		if recordErr != nil {
 			retryActivityEntry(r, recordErr)
 			return

@@ -260,7 +260,7 @@ func TestWorldBossPreviewWriteFailureRollsBackWholeRound(t *testing.T) {
 	}
 }
 
-func TestWorldBossSchedulerRetriesEarlyKillWithoutWaitingForRefreshTTL(t *testing.T) {
+func TestWorldBossEarlyKillSettlesWithoutRefetching(t *testing.T) {
 	event := worldBossLiveFixture(t, 1)
 	contributionMust(t, storage.DB.Model(&event).Updates(map[string]any{"is_killed": true, "live_refreshed_at": time.Now()}).Error)
 	var requests atomic.Int32
@@ -274,14 +274,14 @@ func TestWorldBossSchedulerRetriesEarlyKillWithoutWaitingForRefreshTTL(t *testin
 	refreshActiveWorldBosses(nil, time.Now())
 	var saved model.WorldBossEvent
 	contributionMust(t, storage.DB.First(&saved, event.ID).Error)
-	if saved.ListeningCutoffAt == nil || saved.Status != "settling" || requests.Load() != 1 {
+	if saved.ListeningCutoffAt == nil || saved.Status != "settled" || requests.Load() != 0 {
 		t.Fatalf("early-kill payout did not run: %+v requests=%d", saved, requests.Load())
 	}
 	cutoff := *saved.ListeningCutoffAt
 	contributionMust(t, storage.DB.Model(&model.WorldBossParticipant{}).Where("boss_id = ?", event.BossID).Update("listening_snapshot_final_next_retry_at", nil).Error)
 	settleExpiredWorldBosses(nil, time.Now())
 	contributionMust(t, storage.DB.First(&saved, event.ID).Error)
-	if saved.Status != "settled" || requests.Load() != 2 || saved.ListeningCutoffAt == nil || !saved.ListeningCutoffAt.Equal(cutoff) {
+	if saved.Status != "settled" || requests.Load() != 0 || saved.ListeningCutoffAt == nil || !saved.ListeningCutoffAt.Equal(cutoff) {
 		t.Fatal("settled event retried or moved the cutoff")
 	}
 }

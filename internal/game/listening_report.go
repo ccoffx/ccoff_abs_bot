@@ -54,7 +54,7 @@ func personalReportFromCache(absUserID string) string {
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		ok = err == nil
+		ok = err == nil && stat.Source != model.ListeningSourceRetreatBonus
 		err = tx.Where("user_id = ?", user.TelegramID).First(&cul).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err

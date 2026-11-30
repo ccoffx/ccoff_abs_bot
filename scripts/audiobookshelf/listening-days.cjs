@@ -18,29 +18,21 @@ Module._load = function (request, parent, isMain) {
   const requireFromServer = Module.createRequire(parent.filename)
   const database = requireFromServer('./Database')
   const users = requireFromServer('./controllers/UserController')
-  const date = requireFromServer('./libs/dateAndTime')
   const init = ApiRouter.prototype.init
   ApiRouter.prototype.init = function () {
     this.router.get('/users/:id/listening-days', users.middleware.bind(this), async (req, res, next) => {
       const day = req.query.day
-      if (day !== undefined && (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day))) {
+      if (!Number.isFinite(parseDay(day))) {
         return res.status(400).json({ error: 'Expected day in YYYY-MM-DD format' })
       }
-      const dateFilter = day === undefined ? '' : 'AND date = :day'
       try {
         const rows = await database.sequelize.query(
-          `SELECT date, SUM(CAST(timeListening AS REAL)) AS seconds
-             FROM playbackSessions
-            WHERE userId = :userId AND date IS NOT NULL AND date <> ''
-              AND CAST(timeListening AS REAL) > 0 ${dateFilter}
-            GROUP BY date`,
+          `SELECT TOTAL(CAST(timeListening AS REAL)) AS seconds
+             FROM playbackSessions INDEXED BY bot_playback_sessions_user_day
+            WHERE userId = :userId AND date = :day AND CAST(timeListening AS REAL) > 0`,
           { replacements: { userId: req.reqUser.id, day }, type: 'SELECT' }
         )
-        const days = Object.fromEntries(rows.map(({ date, seconds }) => [date, seconds]))
-        // A scoped request can distinguish an existing user with no playback
-        // from an unavailable query or a user that does not exist.
-        if (day !== undefined && days[day] === undefined) days[day] = 0
-        return res.json({ days })
+        return res.json({ days: { [day]: rows[0].seconds } })
       } catch (error) {
         return next(error)
       }
@@ -48,59 +40,44 @@ Module._load = function (request, parent, isMain) {
     this.router.get('/users/:id/listening-books', users.middleware.bind(this), async (req, res, next) => {
       const { start, end } = req.query
       const span = parseDay(end) - parseDay(start)
-      if (!(span > 0 && span <= 31 * 86400000)) {
-        return res.status(400).json({ error: 'Expected YYYY-MM-DD start and exclusive end, within 31 days' })
+      if (span !== 86400000) {
+        return res.status(400).json({ error: 'Expected YYYY-MM-DD start and exclusive end for one day' })
       }
       try {
         const rows = await database.sequelize.query(
           `WITH candidates AS (
-             SELECT mediaMetadata, timeListening, NULL AS fallbackUpdatedAt
-               FROM playbackSessions
-              WHERE userId = :userId AND date >= :start AND date < :end
+             SELECT mediaMetadata, timeListening
+               FROM playbackSessions INDEXED BY bot_playback_sessions_user_day
+              WHERE userId = :userId AND date = :start
              UNION ALL
-             SELECT mediaMetadata, timeListening, updatedAt AS fallbackUpdatedAt
-               FROM playbackSessions
-              WHERE userId = :userId AND date IS NULL
-             UNION ALL
-             SELECT mediaMetadata, timeListening, updatedAt AS fallbackUpdatedAt
-               FROM playbackSessions
-              WHERE userId = :userId AND date = ''
+             SELECT mediaMetadata, timeListening
+               FROM playbackSessions INDEXED BY bot_playback_sessions_undated_updated
+              WHERE userId = :userId AND (date IS NULL OR date = '')
+                AND julianday(updatedAt) >= julianday(:start, '-8 hours')
+                AND julianday(updatedAt) < julianday(:end, '-8 hours')
            ), scoped AS (
              SELECT CASE WHEN json_valid(mediaMetadata) THEN
                       CASE WHEN json_type(mediaMetadata, '$.title') = 'text' THEN json_extract(mediaMetadata, '$.title') END
                     END AS title,
                     CASE WHEN timeListening IS NULL OR timeListening = 0 THEN 0
                          WHEN typeof(timeListening) IN ('integer', 'real') AND timeListening > 0 AND timeListening < 1e999 THEN timeListening
-                         ELSE NULL END AS seconds,
-                    fallbackUpdatedAt
+                         ELSE NULL END AS seconds
                FROM candidates
            )
            SELECT title, COUNT(CASE WHEN seconds > 0 THEN 1 END) AS listenCount,
-                  TOTAL(seconds) AS totalTime, COUNT(*) - COUNT(seconds) AS invalidSessions,
-                  fallbackUpdatedAt
+                  TOTAL(seconds) AS totalTime, COUNT(*) - COUNT(seconds) AS invalidSessions
              FROM scoped
             WHERE title <> ''
-            GROUP BY title, fallbackUpdatedAt`,
+            GROUP BY title`,
           { replacements: { userId: req.reqUser.id, start, end }, type: 'SELECT' }
         )
-        const books = new Map()
+        const books = []
         let invalidSessions = 0
-        for (const { title, listenCount, totalTime, invalidSessions: invalid, fallbackUpdatedAt } of rows) {
-          if (fallbackUpdatedAt !== null) {
-            const utcTimestamp = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(fallbackUpdatedAt) ? fallbackUpdatedAt : `${fallbackUpdatedAt}+00:00`
-            const updated = new Date(utcTimestamp)
-            if (!Number.isFinite(updated.getTime())) continue
-            const day = date.format(updated, 'YYYY-MM-DD')
-            if (day < start || day >= end) continue
-          }
+        for (const { title, listenCount, totalTime, invalidSessions: invalid } of rows) {
           invalidSessions += invalid
-          if (listenCount <= 0) continue
-          const book = books.get(title) || { title, listenCount: 0, totalTime: 0 }
-          book.listenCount += listenCount
-          book.totalTime += totalTime
-          books.set(title, book)
+          if (listenCount > 0) books.push({ title, listenCount, totalTime })
         }
-        return res.json({ books: [...books.values()], invalidSessions })
+        return res.json({ books, invalidSessions })
       } catch (error) {
         return next(error)
       }

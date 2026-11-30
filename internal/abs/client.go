@@ -70,21 +70,7 @@ func AbsUserPath(absUserID string) string {
 }
 
 func AbsUserListeningDaysPath(absUserID, day string) string {
-	path := AbsUserPath(absUserID) + "/listening-days"
-	if day != "" {
-		path += "?day=" + url.QueryEscape(day)
-	}
-	return path
-}
-
-func AbsUserListeningSessionsPath(absUserID string, page int, itemsPerPage int) string {
-	if page < 0 {
-		page = 0
-	}
-	if itemsPerPage <= 0 {
-		itemsPerPage = 100
-	}
-	return AbsUserPath(absUserID) + "/listening-sessions?itemsPerPage=" + strconv.Itoa(itemsPerPage) + "&page=" + strconv.Itoa(page)
+	return AbsUserPath(absUserID) + "/listening-days?day=" + url.QueryEscape(day)
 }
 
 func (c *AbsClient) SendRequest(method, path string, body []byte) ([]byte, int, error) {
@@ -400,8 +386,7 @@ func (c *AbsClient) GetServerStats() string {
 	// 1. 获取注册用户总数 (GET /api/users)
 	uBody, uCode, uErr := c.SendRequest("GET", "/api/users", nil)
 
-	// 2. 获取所有活动会话 (GET /api/sessions)
-	sBody, sCode, sErr := c.SendRequest("GET", "/api/sessions", nil)
+	sBody, sCode, sErr := c.SendRequest("GET", "/api/sessions/open", nil)
 
 	latency := time.Since(startTime)
 

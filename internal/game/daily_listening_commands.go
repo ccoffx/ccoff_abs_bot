@@ -152,7 +152,7 @@ func dailyCultivationTotalsInTx(tx *gorm.DB, userID int64, now time.Time) (total
 		return
 	}
 	for _, retreat := range retreats {
-		if _, err = decodeSectRetreatEvidence(retreat); err != nil {
+		if err = validateSectRetreatListening(retreat); err != nil {
 			return
 		}
 	}
@@ -262,6 +262,9 @@ func sendMyDailyListeningStatFromCache(bot *tgbotapi.BotAPI, msg *tgbotapi.Messa
 		if err := tx.Where("user_id = ? AND abs_user_id = ? AND day_key = ?", msg.From.ID, user.AbsUserID, SectDayKey(time.Now())).First(&stat).Error; err != nil {
 			return err
 		}
+		if stat.Source == model.ListeningSourceRetreatBonus {
+			return gorm.ErrRecordNotFound
+		}
 		statFound = true
 		return tx.Where("user_id = ?", msg.From.ID).First(&cultivation).Error
 	})
@@ -366,6 +369,9 @@ func handleQueryDailyListeningStat(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, 
 		}
 		if err := query.First(&stat).Error; err != nil {
 			return err
+		}
+		if stat.Source == model.ListeningSourceRetreatBonus {
+			return gorm.ErrRecordNotFound
 		}
 		statFound = true
 		var cul model.Cultivation

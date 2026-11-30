@@ -1,11 +1,8 @@
 package game
 
 import (
-	"errors"
 	"fmt"
 	"log"
-	"net"
-	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,7 +11,6 @@ import (
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
-	"ccoff-abs-bot/internal/abs"
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/sectbonus"
@@ -35,16 +31,9 @@ type BookStat struct {
 	TotalTime   float64
 }
 
-// 新增：书籍排序专用的键值对结构
-type bookKV struct {
-	Key  string
-	Stat *BookStat
-}
-
 var lastDailyRun, lastWeeklyRun, lastMonthlyRun string
 
 var leaderboardLocation = time.FixedZone("CST", 8*3600)
-var leaderboardBookRequests = make(chan struct{}, 5)
 
 // ⏱️ 启动纯原生定时调度器 (无第三方依赖)
 func StartLeaderboardScheduler(bot *tgbotapi.BotAPI) {
@@ -56,7 +45,7 @@ func StartLeaderboardScheduler(bot *tgbotapi.BotAPI) {
 			now := <-ticker.C
 			localNow := now.In(leaderboardLocation)
 			// 设定每天早上 08:00 准时结算投递
-			if localNow.Hour() == 8 && localNow.Minute() == 0 {
+			if localNow.Hour() == leaderboardBookPublishHour && localNow.Minute() == 0 {
 				dateStr := localNow.Format("2006-01-02")
 
 				// 1. 日榜：每天都发
@@ -118,21 +107,15 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 		}
 	case "monthly":
 		title = "🏆 **上月净修为榜**"
-		lastMonth := localNow.AddDate(0, -1, 0).Format("2006-01")
-		validDates[lastMonth] = true
+		validDates[bookStart[:7]] = true
 	}
-	monthPrefix := localNow.AddDate(0, -1, 0).Format("2006-01")
+	monthPrefix := bookStart[:7]
 
 	userTimeMap := make(map[string]float64)
 	userLabels := make(map[string]string, len(users))
 	for _, user := range users {
 		userLabels[strconv.FormatInt(user.TelegramID, 10)] = user.DisplayLabel()
 	}
-	// 🚨 升级1：将单一的时长 Map 升级为多维度的结构体 Map
-	bookStatsMap := make(map[string]*BookStat)
-	statsSuccess := 0
-	bookStatsFailures := 0
-	invalidBookSessions := 0
 	cultivationReadFailures := 0
 
 	var wg sync.WaitGroup
@@ -149,8 +132,7 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 			defer func() { <-semaphore }()
 
 			// Personal cultivation includes the ordinary daily amount, proven
-			// retreat bonus and spirit fire bonus. Keep book popularity on ABS
-			// sessions, which have a different unit and purpose.
+			// retreat bonus and spirit fire bonus.
 			cultivationHours, cultivationErr := leaderboardCultivationHours(user.TelegramID, timeframe, validDates, monthPrefix)
 			if cultivationErr != nil {
 				dataMu.Lock()
@@ -163,29 +145,6 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 				userTimeMap[strconv.FormatInt(user.TelegramID, 10)] += cultivationHours
 				dataMu.Unlock()
 			}
-
-			localBookMap, invalidSessions, err := fetchLeaderboardBookStats(user.AbsUserID, bookStart, bookEnd)
-			if err != nil {
-				dataMu.Lock()
-				bookStatsFailures++
-				dataMu.Unlock()
-				log.Printf("榜单书籍会话读取失败: user=%d timeframe=%s err=%s", user.TelegramID, textfmt.FormatPlainValue(timeframe), textfmt.FormatPlainError(err))
-				return
-			}
-
-			dataMu.Lock()
-			statsSuccess++
-			invalidBookSessions += invalidSessions
-			// 🚨 升级3：合并用户的局部书籍数据到全局
-			for book, stat := range localBookMap {
-				if _, exists := bookStatsMap[book]; !exists {
-					bookStatsMap[book] = &BookStat{}
-				}
-				bookStatsMap[book].ListenCount += stat.ListenCount
-				bookStatsMap[book].TotalTime += stat.TotalTime
-			}
-			dataMu.Unlock()
-
 		}(u)
 	}
 
@@ -194,14 +153,11 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 		log.Printf("⚠️ 榜单净修为读取失败，跳过本期发送: timeframe=%s failed=%d", textfmt.FormatPlainValue(timeframe), cultivationReadFailures)
 		return
 	}
-	if bookStatsFailures > 0 {
-		log.Printf("⚠️ 榜单书籍统计不完整，本期不展示书单: timeframe=%s total=%d success=%d failed=%d",
-			textfmt.FormatPlainValue(timeframe), len(users), statsSuccess, bookStatsFailures)
-	}
-
-	if statsSuccess == 0 && len(userTimeMap) == 0 {
-		log.Printf("⚠️ 榜单统计全部失败，跳过本期发送: timeframe=%s total=%d", textfmt.FormatPlainValue(timeframe), len(users))
-		return
+	bookTop, invalidBookSessions, missingBookDays, bookErr := loadLeaderboardBookTop(bookStart, bookEnd)
+	if bookErr != nil {
+		log.Printf("⚠️ 本地榜单书籍统计读取失败: timeframe=%s err=%s", textfmt.FormatPlainValue(timeframe), textfmt.FormatPlainError(bookErr))
+	} else if missingBookDays > 0 {
+		log.Printf("⚠️ 榜单书籍统计不完整: timeframe=%s missing_days=%d", textfmt.FormatPlainValue(timeframe), missingBookDays)
 	}
 
 	finalMsg := title + "\n\n"
@@ -220,34 +176,13 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 
 	finalMsg += "\n"
 
-	// 🚨 升级4：全新的双维度独立排序逻辑
-	var bookTop []bookKV
-	for k, v := range bookStatsMap {
-		bookTop = append(bookTop, bookKV{k, v})
-	}
-
-	sort.Slice(bookTop, func(i, j int) bool {
-		// 主条件：按收听次数降序
-		if bookTop[i].Stat.ListenCount != bookTop[j].Stat.ListenCount {
-			return bookTop[i].Stat.ListenCount > bookTop[j].Stat.ListenCount
-		}
-		// 次条件：次数相同，按总时长降序
-		return bookTop[i].Stat.TotalTime > bookTop[j].Stat.TotalTime
-	})
-
-	// 截取前 5 名
-	if len(bookTop) > 5 {
-		bookTop = bookTop[:5]
-	}
-
-	// 🚨 升级5：渲染格式调整，展示双维度
-	if bookStatsFailures > 0 {
+	if bookErr != nil || missingBookDays > 0 {
 		finalMsg += "📚 **万界风云书单**\n⏳ 书籍统计同步未完成，本期暂不展示。\n"
 	} else if len(bookTop) > 0 {
 		finalMsg += "📚 **万界风云书单 (热门追更)**\n"
 		bookMedals := []string{"🔥", "🌟", "✨", "📖", "📖"}
-		for i, kv := range bookTop {
-			finalMsg += fmt.Sprintf("%s 《%s》 - 收听 `%d` 次 | 累计 `%.1f` 小时\n", bookMedals[i], textfmt.EscapeMarkdown(kv.Key), kv.Stat.ListenCount, kv.Stat.TotalTime/3600.0)
+		for i, book := range bookTop {
+			finalMsg += fmt.Sprintf("%s 《%s》 - 收听 `%d` 次 | 累计 `%.1f` 小时\n", bookMedals[i], textfmt.EscapeMarkdown(book.Title), book.ListenCount, book.TotalTime/3600.0)
 		}
 	} else {
 		finalMsg += "📚 **万界风云书单**\n🫙 暂无热门书籍上榜...\n"
@@ -256,7 +191,7 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 	if invalidBookSessions > 0 {
 		log.Printf("榜单已排除时长异常的书籍会话: timeframe=%s count=%d", textfmt.FormatPlainValue(timeframe), invalidBookSessions)
 	}
-	if bookStatsFailures == 0 && invalidBookSessions > 0 {
+	if bookErr == nil && missingBookDays == 0 && invalidBookSessions > 0 {
 		finalMsg += fmt.Sprintf("⚠️ 本期书单已排除 %d 条时长异常的会话。\n", invalidBookSessions)
 	}
 
@@ -277,36 +212,6 @@ func leaderboardBookDates(timeframe string, now time.Time) (string, string) {
 		return monthStart.AddDate(0, -1, 0).Format(time.DateOnly), monthStart.Format(time.DateOnly)
 	}
 	return "", ""
-}
-
-func fetchLeaderboardBookStats(absUserID, start, end string) (map[string]*BookStat, int, error) {
-	const attempts = 3
-	path := abs.AbsUserListeningBooksPath(absUserID, start, end)
-	for attempt := 1; ; attempt++ {
-		leaderboardBookRequests <- struct{}{}
-		body, code, err := abs.DefaultClient.SendRequest(http.MethodGet, path, nil)
-		<-leaderboardBookRequests
-		if err == nil && code == http.StatusOK {
-			rows, invalid, parseErr := abs.ParseListeningBooks(body)
-			if parseErr != nil {
-				return nil, 0, fmt.Errorf("decode ABS listening-books: %w", parseErr)
-			}
-			books := make(map[string]*BookStat, len(rows))
-			for _, row := range rows {
-				books[row.Title] = &BookStat{ListenCount: row.ListenCount, TotalTime: row.TotalTime}
-			}
-			return books, invalid, nil
-		}
-		var networkErr net.Error
-		retryable := (errors.As(err, &networkErr) && networkErr.Timeout()) || (code >= 500 && code <= 599)
-		if !retryable || attempt == attempts {
-			if err != nil {
-				return nil, 0, err
-			}
-			return nil, 0, fmt.Errorf("ABS_LISTENING_BOOKS_STATUS_%d", code)
-		}
-		time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
-	}
 }
 
 func normalizeLeaderboardDateKey(date string) string {
@@ -351,7 +256,7 @@ func leaderboardCultivationHours(userID int64, timeframe string, validDates map[
 		return 0, err
 	}
 	for _, retreat := range retreats {
-		if _, err := decodeSectRetreatEvidence(retreat); err != nil {
+		if err := validateSectRetreatListening(retreat); err != nil {
 			return 0, err
 		}
 	}

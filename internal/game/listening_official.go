@@ -13,10 +13,6 @@ import (
 	"gorm.io/gorm"
 )
 
-type officialListeningStats struct {
-	Days map[string]float64
-}
-
 type officialListeningInput struct {
 	Raw    float64 `json:"r"`
 	Credit float64 `json:"c"`
@@ -180,14 +176,15 @@ func recordListeningDays(userID int64, absID string, days map[string]float64, fe
 		}
 		for _, record := range records {
 			old, exists := oldByDay[record.DayKey]
-			if exists && old.Archived {
+			if exists && old.Archived && old.Source != model.ListeningSourceRetreatBonus {
 				continue
 			}
-			mergeOfficialDailyRecord(&record, old, exists, now)
+			observed := exists && old.Source != model.ListeningSourceRetreatBonus
+			mergeOfficialDailyRecord(&record, old, observed, now)
 			// A request started before midnight may finish after it. Such a sample
 			// still needs a request begun after the date ended before it can close.
 			record.Archived = record.DayKey < SectDayKey(fetchedAt)
-			if !exists && baselineBefore != "" && record.DayKey < baselineBefore {
+			if !observed && baselineBefore != "" && record.DayKey < baselineBefore {
 				// A previously unseen historical source day can overlap a legacy
 				// physically allocated day, even if omitted from the first snapshot.
 				// The persisted cutoff must not advance on ordinary refreshes.
@@ -208,6 +205,9 @@ func recordListeningDays(userID int64, absID string, days map[string]float64, fe
 					return err
 				}
 			} else if err := tx.Create(&record).Error; err != nil {
+				return err
+			}
+			if err := advanceSectRetreatListeningInTx(tx, record, now); err != nil {
 				return err
 			}
 			written = append(written, record)

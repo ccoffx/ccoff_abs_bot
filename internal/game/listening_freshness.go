@@ -29,6 +29,10 @@ func requireFreshListening(userID int64) error {
 	return nil
 }
 
+func dailyListeningFetchKey(userID int64, absID, day string) string {
+	return fmt.Sprintf("stats:%d:%q:%s", userID, strings.TrimSpace(absID), day)
+}
+
 type listeningFetchResult struct {
 	days map[string]float64
 	ok   bool
@@ -158,12 +162,11 @@ func EnsureListeningFresh(userID int64) ListeningFreshness {
 	if state.Fresh {
 		return state
 	}
-	coalesceListeningFetchIfIdle(fmt.Sprintf("stats:%d:%q", userID, user.AbsUserID), func() listeningFetchResult {
-		if !listeningSyncSlots.acquire(listeningRequestNormal, "", 0) {
-			return listeningFetchResult{}
-		}
-		defer releaseListeningSyncSlot()
-		days, ok := fetchDailyListeningStatsFromABSUnlocked(userID, user.AbsUserID, false)
+	now := time.Now()
+	_, end := sectDayRange(now)
+	day := SectDayKey(now)
+	coalesceListeningFetchIfIdle(dailyListeningFetchKey(userID, user.AbsUserID, day), func() listeningFetchResult {
+		days, ok := fetchDailyListeningStatsFromABSUnlocked(userID, user.AbsUserID, day, end, false, 0)
 		if ok {
 			_, ok = syncCultivationFromDailyListeningStats(userID)
 		}

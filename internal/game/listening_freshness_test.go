@@ -357,7 +357,7 @@ func TestConcurrentListeningRefreshSharesOneABSResponse(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		listeningFetches.Lock()
-		call := listeningFetches.calls[fmt.Sprintf("stats:%d:%q", 1, "abs1")]
+		call := listeningFetches.calls[dailyListeningFetchKey(1, "abs1", SectDayKey(time.Now()))]
 		joined := call != nil && call.waiters == callers-1
 		listeningFetches.Unlock()
 		if joined {

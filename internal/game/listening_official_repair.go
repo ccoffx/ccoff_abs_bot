@@ -79,7 +79,7 @@ func RepairOfficialListeningDay(userID int64, day string, apply bool, expectedDe
 			return err
 		}
 		for _, retreat := range retreats {
-			if _, err := decodeSectRetreatEvidence(retreat); err != nil {
+			if err := validateSectRetreatListening(retreat); err != nil {
 				return err
 			}
 		}

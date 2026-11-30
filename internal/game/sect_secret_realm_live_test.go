@@ -263,7 +263,7 @@ func TestSecretRealmLiveFailureIsVisibleAndExpiredQueryDoesNotFetch(t *testing.T
 	if saved.TotalDeltaHours != .75 || saved.TotalRewardPoints != 4 || participant.DeltaHours != .75 || participant.RewardPoints != 4 {
 		t.Fatal("failed refresh erased the previous saved results")
 	}
-	// Final payout must still fetch ABS and fail safely even with a fresh daily cache.
+	// Expiry freezes the saved result without a new ABS request.
 	event.EndAt = time.Now().Add(-time.Second)
 	contributionMust(t, storage.DB.Model(&event).Update("end_at", event.EndAt).Error)
 	before := requests.Load()
@@ -275,8 +275,8 @@ func TestSecretRealmLiveFailureIsVisibleAndExpiredQueryDoesNotFetch(t *testing.T
 	}
 	settleSectSecretRealm(nil, event.RealmID, 0)
 	contributionMust(t, storage.DB.First(&event, event.ID).Error)
-	if requests.Load() <= before || event.Status != "settling" || event.SettledAt != nil {
-		t.Fatal("final payout trusted the daily cache")
+	if requests.Load() != before || event.Status != "settled" || event.SettledAt == nil {
+		t.Fatal("final payout did not reuse saved progress")
 	}
 }
 

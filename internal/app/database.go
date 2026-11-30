@@ -141,6 +141,8 @@ func InitDB() {
 		&model.SectListeningDailyProgress{},
 		&model.DailyListeningStat{},
 		&model.ListeningDayClose{},
+		&model.LeaderboardBookDay{},
+		&model.LeaderboardBookDayEntry{},
 		&model.ListeningReportSnapshot{},
 		&model.ABSCrossDaySessionAdjustment{},
 		&model.ABSCrossDaySessionScanCursor{},

@@ -95,7 +95,7 @@ func TestBossAndSecretRealmUseTheSameDailyDelta(t *testing.T) {
 			var read func() (float64, error)
 			if kind == "boss" {
 				event, p := bossEvidenceFixture(t)
-				event.Status = "settling"
+				event.Status, event.EndAt = "active", time.Now().Add(time.Minute)
 				contributionMust(t, storage.DB.Save(&event).Error)
 				start = event.StartAt
 				read = func() (float64, error) {
@@ -104,7 +104,7 @@ func TestBossAndSecretRealmUseTheSameDailyDelta(t *testing.T) {
 				}
 			} else {
 				event := secretRealmSettlementFixture(t, 1)
-				event.Status = "settling"
+				event.Status, event.EndAt = "active", time.Now().Add(time.Minute)
 				contributionMust(t, storage.DB.Save(&event).Error)
 				var p model.SectSecretRealmParticipant
 				contributionMust(t, storage.DB.First(&p, "realm_id = ?", event.RealmID).Error)

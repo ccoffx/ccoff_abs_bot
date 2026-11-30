@@ -96,15 +96,9 @@ func TestSecretRealmABSFailureFreezesSavedProgressAndPaysOnce(t *testing.T) {
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) })
 	settleSectSecretRealm(nil, event.RealmID, 0)
 	contributionMust(t, storage.DB.First(&event, event.ID).Error)
-	if event.Status != "settling" {
-		t.Fatalf("temporary failure finalized event: %+v", event)
-	}
-	// A restarted closing pass must use the saved progress once the window expires.
-	contributionMust(t, storage.DB.Model(&event).Update("end_at", time.Now().Add(-activityFinalSnapshotGrace-time.Second)).Error)
-	settleSectSecretRealm(nil, event.RealmID, 0)
-	contributionMust(t, storage.DB.First(&event, event.ID).Error)
+
 	if event.Status != "settled" || event.TotalRewardPoints <= 0 {
-		t.Fatalf("saved progress not paid after deadline: %+v", event)
+		t.Fatalf("saved progress not paid after final sample failure: %+v", event)
 	}
 	before := event.TotalRewardPoints
 	settleSectSecretRealm(nil, event.RealmID, 0)
@@ -140,6 +134,7 @@ func TestSecretRealmDailyProgressCapsAtParticipationWindow(t *testing.T) {
 	// credit the pre-entry interval or exceed the participant's own window.
 	p.CreatedAt = event.StartAt.Add(18*time.Second + 755625828*time.Nanosecond)
 	p.ListeningSnapshot = newActivityListeningSnapshot(nil, p.CreatedAt)
+	p.ListeningSnapshot.Seconds = 86400
 	if err := storage.DB.Save(&p).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -182,6 +177,8 @@ func TestSecretRealmDepartedMemberDoesNotBlockOthers(t *testing.T) {
 	if err := storage.DB.Where("user_id = ?", 1).Delete(&model.SectMember{}).Error; err != nil {
 		t.Fatal(err)
 	}
+	contributionMust(t, storage.DB.Model(&model.SectSecretRealmParticipant{}).Where("realm_id = ?", event.RealmID).
+		Update("listening_snapshot_seconds", 3600).Error)
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) { secretRealmSessionResponse(w, r, event, false) })
 	settleSectSecretRealm(nil, event.RealmID, 0)
 	if err := storage.DB.First(&event, event.ID).Error; err != nil || event.Status != "settled" || event.TotalRewardPoints <= 0 {
@@ -196,6 +193,8 @@ func TestSecretRealmDepartedMemberDoesNotBlockOthers(t *testing.T) {
 func TestSecretRealmFinalSnapshotSurvivesFailedPayoutAndRetry(t *testing.T) {
 	event := secretRealmSettlementFixture(t, 1)
 	var calls atomic.Int32
+	contributionMust(t, storage.DB.Model(&model.SectSecretRealmParticipant{}).Where("realm_id = ?", event.RealmID).
+		Update("listening_snapshot_seconds", 3600).Error)
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		secretRealmSessionResponse(w, r, event, false)
@@ -222,7 +221,7 @@ func TestSecretRealmFinalSnapshotSurvivesFailedPayoutAndRetry(t *testing.T) {
 	fail = false
 	settleSectSecretRealm(nil, event.RealmID, 0)
 	contributionMust(t, storage.DB.First(&event, event.ID).Error)
-	if event.Status != "settled" || event.TotalRewardPoints <= 0 || calls.Load() != 1 {
+	if event.Status != "settled" || event.TotalRewardPoints <= 0 || calls.Load() != 0 {
 		t.Fatalf("retry changed snapshot: calls=%d event=%+v", calls.Load(), event)
 	}
 }
@@ -236,6 +235,7 @@ func TestSecretRealmListeningStartsAtJoinTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.CreatedAt = event.StartAt.Add(30 * time.Minute)
+	p.ListeningSnapshot.Seconds = 3600
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) { secretRealmSessionResponse(w, r, event, false) })
 	seconds, complete, err := sectSecretRealmListeningSeconds(&p, event, p.AbsUserID, time.Now())
 	if err != nil || !complete || seconds != 1800 {
@@ -321,6 +321,8 @@ func TestSecretRealmUnboundParticipantCannotEarnRewards(t *testing.T) {
 	if err := storage.DB.Model(&model.User{}).Where("telegram_id = ?", 1).Update("status", "unbound").Error; err != nil {
 		t.Fatal(err)
 	}
+	contributionMust(t, storage.DB.Model(&model.SectSecretRealmParticipant{}).Where("realm_id = ?", event.RealmID).
+		Update("listening_snapshot_seconds", 3600).Error)
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) { secretRealmSessionResponse(w, r, event, false) })
 	settleSectSecretRealm(nil, event.RealmID, 0)
 	if err := storage.DB.First(&event, event.ID).Error; err != nil || event.Status != "settled" {
@@ -358,10 +360,10 @@ func TestSecretRealmRechecksUnbindingBeforePayout(t *testing.T) {
 }
 
 func TestManualSecretRealmSettlementAlwaysReportsOutcome(t *testing.T) {
-	for _, scenario := range []string{"refresh_busy", "event_busy", "invalid_rules", "database_error", "snapshot_pending", "success"} {
+	for _, scenario := range []string{"refresh_busy", "event_busy", "invalid_rules", "database_error", "snapshot_fallback", "success"} {
 		t.Run(scenario, func(t *testing.T) {
 			users := 0
-			if scenario == "snapshot_pending" {
+			if scenario == "snapshot_fallback" {
 				users = 1
 			}
 			event := secretRealmSettlementFixture(t, users)
@@ -383,10 +385,10 @@ func TestManualSecretRealmSettlementAlwaysReportsOutcome(t *testing.T) {
 				contributionMust(t, storage.DB.Model(&event).Update("config_snapshot", "invalid").Error)
 			case "database_error":
 				contributionMust(t, storage.DB.Migrator().DropTable(&model.SectSecretRealmEvent{}))
-			case "snapshot_pending":
+			case "snapshot_fallback":
 				contributionMust(t, storage.DB.Model(&model.User{}).Where("telegram_id = ?", 1).Update("status", "active").Error)
 				bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) })
-				want = "正在等待最终听书同步"
+				want = "【宗门秘境结算】"
 			case "success":
 				want = "【宗门秘境结算】"
 			}

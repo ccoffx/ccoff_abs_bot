@@ -25,8 +25,9 @@ type WorldBossEvent struct {
 	ListeningCutoffAt *time.Time
 
 	// Progress freshness is independent of participant/board message writes.
-	LiveRefreshedAt       *time.Time
-	LiveRefreshIncomplete bool
+	ClosingSampleStartedAt *time.Time
+	LiveRefreshedAt        *time.Time
+	LiveRefreshIncomplete  bool
 
 	BoardChatID    int64
 	BoardMessageID int

@@ -623,8 +623,7 @@ func TestOfficialDailyNewRetreatUsesMigratedBonusBasis(t *testing.T) {
 	legacy := model.DailyListeningStat{UserID: 1, AbsUserID: "abs1", DayKey: day, CappedSeconds: 4 * 3600, RawSeconds: 8 * 3600, OfficialRawSeconds: 8 * 3600, EffectiveHours: 4, ValidationJSON: `{"version":2}`}
 	contributionMust(t, storage.DB.Create(&legacy).Error)
 	writeOfficial(t, map[string]float64{day: 8 * 3600})
-	base, err := getUserTodayBonusListeningSeconds(1, "", start.Add(4*time.Hour))
-	contributionMust(t, err)
+	base := officialStat(t, day).BonusListeningSeconds()
 	if base != 4*3600 {
 		t.Fatalf("retreat baseline=%g want 14400", base)
 	}

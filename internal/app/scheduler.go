@@ -61,18 +61,19 @@ func startBackgroundJobs(bot *tgbotapi.BotAPI) {
 // Listening must not wait for backups, account lifecycle scans or abuse scans.
 func startListeningBackgroundJobs(bot *tgbotapi.BotAPI) {
 	go runListeningDayCloseScheduler()
+	go game.RunLeaderboardBookCollector()
 	go func() {
-		ticker := time.NewTicker(time.Minute)
+		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
 			func() {
 				defer func() {
 					if r := recover(); r != nil {
-						log.Printf("闭关听书凭据调度异常: %v", r)
+						log.Printf("闭关最终听书采样异常: %v", r)
 					}
 				}()
-				if err := game.RunSectRetreatListeningSyncIfNeeded(time.Now()); err != nil {
-					log.Printf("闭关听书凭据同步失败: %s", textfmt.FormatPlainError(err))
+				if err := game.RunSectRetreatFinalListening(time.Now()); err != nil {
+					log.Printf("闭关最终听书采样失败: %s", textfmt.FormatPlainError(err))
 				}
 			}()
 			<-ticker.C
@@ -119,7 +120,7 @@ func runListeningDayCloseScheduler() {
 		started := time.Now().In(storage.DailyOperationsLocation)
 		next := time.Date(started.Year(), started.Month(), started.Day()+1, 0, 0, 0, 0, started.Location())
 		if err := closePreviousListeningDaySafely(started); err != nil {
-			log.Printf("昨日听书收尾失败: %s", textfmt.FormatPlainError(err))
+			log.Printf("历史听书日账收尾失败: %s", textfmt.FormatPlainError(err))
 			if retryAt := time.Now().Add(time.Minute); retryAt.Before(next) {
 				next = retryAt
 			}
@@ -131,7 +132,7 @@ func runListeningDayCloseScheduler() {
 func closePreviousListeningDaySafely(now time.Time) (err error) {
 	defer func() {
 		if fault := recover(); fault != nil {
-			err = fmt.Errorf("昨日听书收尾调度异常: %v", fault)
+			err = fmt.Errorf("历史听书日账收尾调度异常: %v", fault)
 		}
 	}()
 	return game.ClosePreviousListeningDay(now)

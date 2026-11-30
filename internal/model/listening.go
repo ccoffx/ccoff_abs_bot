@@ -90,6 +90,9 @@ func (ListeningAbuseRecord) TableName() string {
 	return "listening_abuse_records"
 }
 
+// ListeningSourceRetreatBonus marks a settled daily row awaiting its ABS sample.
+const ListeningSourceRetreatBonus = "retreat_bonus_only"
+
 type DailyListeningStat struct {
 	gorm.Model
 
@@ -153,7 +156,7 @@ func (s DailyListeningStat) BonusListeningSeconds() float64 {
 	return math.Max(0, s.OfficialBaselineCreditedSeconds+(s.CappedSeconds-s.OfficialBaselineSeconds))
 }
 
-// ListeningDayClose retains each account/date until its closing sample commits.
+// ListeningDayClose retains each account and date until the closing sample commits.
 type ListeningDayClose struct {
 	ID        uint   `gorm:"primaryKey"`
 	UserID    int64  `gorm:"not null;uniqueIndex:ux_listening_day_close,priority:1"`

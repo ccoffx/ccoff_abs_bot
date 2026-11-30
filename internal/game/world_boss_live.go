@@ -15,7 +15,7 @@ import (
 func worldBossLiveRefreshDue(event model.WorldBossEvent, now time.Time) bool {
 	return event.BossID != "" && event.Status == "active" && !event.IsKilled && event.ListeningCutoffAt == nil &&
 		!now.Before(event.StartAt) && now.Before(event.EndAt) &&
-		(event.LiveRefreshedAt == nil || !listeningTimestampFresh(*event.LiveRefreshedAt, now, worldBossLiveRefreshInterval))
+		activityLiveSampleDue(event.LiveRefreshedAt, event.ClosingSampleStartedAt, event.EndAt, now)
 }
 
 func worldBossLiveRefreshNotice(event model.WorldBossEvent) string {

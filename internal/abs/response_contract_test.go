@@ -6,8 +6,47 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"ccoff-abs-bot/internal/model"
+	"ccoff-abs-bot/internal/storage"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
+
+func TestServerStatsReadsOpenSessionsOnly(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "stats.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&model.User{}, &model.SystemConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	previous := storage.DB
+	storage.DB = db
+	t.Cleanup(func() { storage.DB = previous })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.RawQuery != "" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		switch r.URL.Path {
+		case "/api/users":
+			fmt.Fprint(w, `{"users":[{}]}`)
+		case "/api/sessions/open":
+			fmt.Fprint(w, `{"sessions":[{},{}],"shareSessions":[{}]}`)
+		default:
+			t.Errorf("unexpected endpoint: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := &AbsClient{BaseURL: server.URL, Token: "test", HttpClient: server.Client()}
+	if stats := client.GetServerStats(); !strings.Contains(stats, "活跃听书会话: `2` 个") {
+		t.Fatalf("unexpected monitor output: %s", stats)
+	}
+}
 
 func TestUserUpdatesPatchOnlyRequestedField(t *testing.T) {
 	for _, tc := range []struct {

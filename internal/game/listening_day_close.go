@@ -12,7 +12,6 @@ import (
 	"ccoff-abs-bot/internal/spiritfire"
 	"ccoff-abs-bot/internal/storage"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 var listeningDayCloseMu sync.Mutex
@@ -39,47 +38,35 @@ func seedListeningDayCloses(now time.Time) error {
 			}
 			first = last.AddDate(0, 0, 1)
 		}
-		var users []model.User
-		if err := tx.Where("TRIM(abs_user_id) <> '' AND status <> ?", "unbound").Find(&users).Error; err != nil {
-			return err
-		}
 		for day := first; day.Before(today); day = day.AddDate(0, 0, 1) {
-			for _, user := range users {
-				if !user.CreatedAt.IsZero() && !user.CreatedAt.Before(day.AddDate(0, 0, 1)) {
-					continue
-				}
-				if err := enqueueListeningDayClose(tx, user.TelegramID, user.AbsUserID, SectDayKey(day)); err != nil {
-					return err
-				}
-			}
-		}
-		var open []model.DailyListeningStat
-		if err := tx.Joins("JOIN users ON users.telegram_id = daily_listening_stats.user_id AND users.abs_user_id = daily_listening_stats.abs_user_id AND users.deleted_at IS NULL").
-			Where("daily_listening_stats.day_key < ? AND daily_listening_stats.archived = ? AND daily_listening_stats.official_policy = ?", SectDayKey(today), false, true).Find(&open).Error; err != nil {
-			return err
-		}
-		for _, row := range open {
-			if err := enqueueListeningDayClose(tx, row.UserID, row.AbsUserID, row.DayKey); err != nil {
+			dayKey := SectDayKey(day)
+			if err := tx.Exec(`
+INSERT INTO listening_day_closes (user_id, abs_user_id, day_key, status)
+SELECT u.telegram_id, u.abs_user_id, ?, CASE WHEN s.id IS NULL THEN 'pending' ELSE 'completed' END
+  FROM users AS u
+  LEFT JOIN daily_listening_stats AS s ON s.user_id = u.telegram_id AND s.abs_user_id = u.abs_user_id
+   AND s.day_key = ? AND s.deleted_at IS NULL AND s.archived = 1
+ WHERE u.deleted_at IS NULL AND TRIM(u.abs_user_id) <> '' AND u.status <> 'unbound'
+   AND (u.created_at IS NULL OR julianday(u.created_at) < julianday(?))
+ ON CONFLICT(user_id, abs_user_id, day_key) DO NOTHING`, dayKey, dayKey, day.AddDate(0, 0, 1)).Error; err != nil {
 				return err
 			}
+		}
+		if err := tx.Exec(`
+INSERT INTO listening_day_closes (user_id, abs_user_id, day_key, status)
+SELECT s.user_id, s.abs_user_id, s.day_key, 'pending'
+  FROM daily_listening_stats AS s
+  JOIN users AS u ON u.telegram_id = s.user_id AND u.abs_user_id = s.abs_user_id
+ WHERE s.deleted_at IS NULL AND u.deleted_at IS NULL AND TRIM(u.abs_user_id) <> '' AND u.status <> 'unbound'
+   AND s.day_key < ? AND s.archived = 0 AND (s.official_policy = 1 OR s.source = ?)
+ ON CONFLICT(user_id, abs_user_id, day_key) DO NOTHING`, SectDayKey(today), model.ListeningSourceRetreatBonus).Error; err != nil {
+			return err
 		}
 		if first.Before(today) {
 			return storage.UpsertSystemConfigValueInTx(tx, listeningDayCloseSeedKey, SectDayKey(today.AddDate(0, 0, -1)))
 		}
 		return nil
 	})
-}
-
-func enqueueListeningDayClose(tx *gorm.DB, userID int64, absID, day string) error {
-	var archived int64
-	if err := tx.Model(&model.DailyListeningStat{}).Where("user_id = ? AND abs_user_id = ? AND day_key = ? AND archived = ?", userID, absID, day, true).Count(&archived).Error; err != nil {
-		return err
-	}
-	status := "pending"
-	if archived > 0 {
-		status = "completed"
-	}
-	return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.ListeningDayClose{UserID: userID, AbsUserID: absID, DayKey: day, Status: status}).Error
 }
 
 func ClosePreviousListeningDay(now time.Time) error {
@@ -117,27 +104,17 @@ func closeListeningDay(entry model.ListeningDayClose, day string) error {
 	if bound == 0 {
 		return storage.DB.Model(&entry).Where("user_id = ? AND abs_user_id = ? AND status = ?", entry.UserID, entry.AbsUserID, "pending").Update("status", "cancelled").Error
 	}
-	if !acquireListeningSyncSlot() {
-		return errors.New("LISTENING_DAY_CLOSE_CAPACITY")
-	}
-	defer releaseListeningSyncSlot()
-	fetchedAt := time.Now()
-	if day >= SectDayKey(fetchedAt) {
+	if day >= SectDayKey(time.Now()) {
 		return errors.New("LISTENING_DAY_CLOSE_NOT_PAST")
 	}
-	body, status, err := abs.DefaultClient.SendRequest("GET", abs.AbsUserListeningDaysPath(entry.AbsUserID, day), nil)
+	sample, err := sampleListeningDay(listeningDaySampleRequest{
+		AbsUserID: entry.AbsUserID, Day: day, Priority: listeningRequestNormal, QueueWait: listeningQueryWait,
+	})
 	if err != nil {
 		return err
 	}
-	if status != 200 {
-		return fmt.Errorf("LISTENING_DAY_CLOSE_STATUS_%d", status)
-	}
-	raw, err := abs.ParseListeningDay(body, day)
-	if err != nil {
-		return err
-	}
-	now := time.Now()
-	record := newOfficialDailyListeningRecord(entry.UserID, entry.AbsUserID, day, raw, fetchedAt, now)
+	fetchedAt, now := sample.RequestedAt, sample.CompletedAt
+	record := newOfficialDailyListeningRecord(entry.UserID, entry.AbsUserID, day, sample.Seconds, fetchedAt, now)
 	record.Archived = true
 	err = storage.DB.Transaction(func(tx *gorm.DB) error {
 		if err := spiritfire.Lock(tx); err != nil {
@@ -159,14 +136,15 @@ func closeListeningDay(entry model.ListeningDayClose, day string) error {
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		if exists && (old.Archived || strings.TrimSpace(old.AbsUserID) != entry.AbsUserID) {
+		observed := exists && old.Source != model.ListeningSourceRetreatBonus
+		if observed && (old.Archived || strings.TrimSpace(old.AbsUserID) != entry.AbsUserID) {
 			return tx.Model(&request).Update("status", "completed").Error
 		}
 		if old.LastFetchedAt.After(fetchedAt) && !old.LastFetchedAt.After(now) {
 			return errors.New("LISTENING_DAY_CLOSE_STALE")
 		}
-		mergeOfficialDailyRecord(&record, old, exists, now)
-		if !exists {
+		mergeOfficialDailyRecord(&record, old, observed, now)
+		if !observed {
 			var profile model.Cultivation
 			err := tx.Where("user_id = ?", entry.UserID).First(&profile).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {

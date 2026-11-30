@@ -156,16 +156,11 @@ type SectCaveRetreat struct {
 	EndAt   time.Time `gorm:"index;not null"`
 
 	BaseRawSeconds float64
-	// Durable session observations used to prove playback inside the retreat.
-	// Late playback outside StartAt/EndAt never contributes to the bonus.
-	ListeningEvidenceJSON string
-	// Independent, resumable evidence collection; completed history backfills
-	// must not prevent later retreats from observing new playback.
-	ListeningScanAbsUserID   string
-	ListeningScanPage        int
-	ListeningScanStartedAt   *time.Time
-	ListeningScanAttemptAt   *time.Time `gorm:"index"`
-	ListeningScanCompletedAt *time.Time
+	// Preserve bonuses recorded before daily snapshots replaced session evidence.
+	ListeningEvidenceJSON  string
+	ListeningScanAbsUserID string // Original account, when known, for active legacy retreats.
+	ListeningSnapshotJSON  string
+	ListeningFinalNextAt   *time.Time `gorm:"index"`
 
 	PersonalPrestigeCost int `gorm:"default:0"`
 	SectPrestigeCost     int `gorm:"default:0"`
@@ -356,8 +351,9 @@ type SectSecretRealmEvent struct {
 	SettledAt *time.Time
 
 	// Separate from UpdatedAt, which also changes when the board message is saved.
-	LiveRefreshedAt       *time.Time
-	LiveRefreshIncomplete bool
+	ClosingSampleStartedAt *time.Time
+	LiveRefreshedAt        *time.Time
+	LiveRefreshIncomplete  bool
 
 	BoardChatID    int64
 	BoardMessageID int

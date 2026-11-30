@@ -218,8 +218,15 @@ func TestRetreatBonusSplitsAcrossBeijingDays(t *testing.T) {
 }
 
 func retreatTestEvidence(start, end time.Time, seconds float64) string {
-	session := absListeningSession{SessionKey: "session", StartedAt: start, UpdatedAt: end, ListeningSeconds: seconds, HasListeningTime: true}
-	days := provenSectRetreatSessionDays(model.SectCaveRetreat{StartAt: start, EndAt: end}, session)
+	days := map[string]float64{}
+	for day := sectStartOfDay(start); day.Before(end); day = day.AddDate(0, 0, 1) {
+		windowStart := day
+		if windowStart.Before(start) {
+			windowStart = start
+		}
+		windowEnd := minTime(day.AddDate(0, 0, 1), end)
+		days[SectDayKey(day)] = max(0, seconds-(end.Sub(start)-windowEnd.Sub(windowStart)).Seconds())
+	}
 	data, _ := json.Marshal(sectRetreatListeningEvidence{"session": days})
 	return string(data)
 }

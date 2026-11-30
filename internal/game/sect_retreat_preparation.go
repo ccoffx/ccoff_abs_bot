@@ -1,6 +1,8 @@
 package game
 
 import (
+	"time"
+
 	"ccoff-abs-bot/internal/background"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
@@ -26,4 +28,23 @@ func revalidateRetreatOperator(expected model.SectMember, sectWide bool) (model.
 		return current, storage.ErrSectCaveLocked
 	}
 	return current, nil
+}
+
+// Use the activity entry request budget and bypass the local cache. Persisting
+// the daily result first applies the normal migration and binding checks.
+func refreshSectRetreatListeningBaseline(userID int64, absID, group string) (time.Time, error) {
+	if absID == "" || !listeningRefreshMu.TryRLock() {
+		return time.Time{}, ErrListeningNotFresh
+	}
+	defer listeningRefreshMu.RUnlock()
+	sample, err := sampleListeningDay(listeningDaySampleRequest{
+		AbsUserID: absID, NotBefore: time.Now(), Priority: listeningRequestEntry, Group: group, QueueWait: 5 * time.Second,
+	})
+	if err != nil || SectDayKey(sample.CompletedAt) != sample.Day {
+		return time.Time{}, ErrListeningNotFresh
+	}
+	if _, err := recordCurrentListeningDay(userID, absID, sample.Seconds, sample.RequestedAt); err != nil {
+		return time.Time{}, err
+	}
+	return sample.RequestedAt, nil
 }

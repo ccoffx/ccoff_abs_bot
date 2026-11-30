@@ -257,14 +257,17 @@ func (m *MockTransport) handle(r *http.Request) (int, any) {
 		if len(parts) == 4 && r.Method == "GET" {
 			switch parts[3] {
 			case "listening-days":
-				days := u.Days
-				if day := r.URL.Query().Get("day"); day != "" {
-					days = map[string]float64{day: u.Days[day]}
+				day := r.URL.Query().Get("day")
+				if _, err := time.Parse(time.DateOnly, day); err != nil {
+					return 400, map[string]any{"error": "expected day in YYYY-MM-DD format"}
 				}
-				return 200, map[string]any{"days": days}
-			case "listening-sessions":
-				return 200, map[string]any{"total": 0, "sessions": []any{}}
+				return 200, map[string]any{"days": map[string]float64{day: u.Days[day]}}
 			case "listening-books":
+				start, startErr := time.Parse(time.DateOnly, r.URL.Query().Get("start"))
+				end, endErr := time.Parse(time.DateOnly, r.URL.Query().Get("end"))
+				if startErr != nil || endErr != nil || !end.Equal(start.AddDate(0, 0, 1)) {
+					return 400, map[string]any{"error": "expected YYYY-MM-DD start and exclusive end for one day"}
+				}
 				return 200, map[string]any{"books": []ListeningBookStat{}, "invalidSessions": 0}
 			}
 		}
@@ -306,7 +309,7 @@ func (m *MockTransport) handle(r *http.Request) (int, any) {
 	}
 	if r.Method == "GET" {
 		switch path {
-		case "api/sessions":
+		case "api/sessions/open":
 			return 200, map[string]any{"sessions": []any{}}
 		case "api/libraries":
 			return 200, []any{}

@@ -242,6 +242,9 @@ func TestBossChangedBindingMustNotBlockOtherParticipants(t *testing.T) {
 		t.Fatal(err)
 	}
 	valid := model.WorldBossParticipant{Model: gorm.Model{CreatedAt: event.StartAt}, BossID: event.BossID, UserID: 2, AbsUserID: "abs2", ListeningSnapshot: newActivityListeningSnapshot(nil, event.StartAt)}
+	valid.ListeningSnapshot.Seconds = 3600
+	sampledAt := event.EndAt.Add(-time.Second)
+	valid.ListeningSnapshot.FetchedAt = &sampledAt
 	for _, row := range []any{&model.User{TelegramID: 2, Username: "valid-account", AbsUserID: "abs2"}, &valid} {
 		if err := storage.DB.Create(row).Error; err != nil {
 			t.Fatal(err)

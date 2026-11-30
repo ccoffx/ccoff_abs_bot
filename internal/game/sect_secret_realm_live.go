@@ -13,8 +13,7 @@ import (
 )
 
 func sectSecretRealmLiveRefreshDue(event model.SectSecretRealmEvent, now time.Time) bool {
-	return canJoinSectSecretRealmAt(event, now) && (event.LiveRefreshedAt == nil ||
-		!listeningTimestampFresh(*event.LiveRefreshedAt, now, sectSecretRealmLiveRefreshInterval))
+	return canJoinSectSecretRealmAt(event, now) && activityLiveSampleDue(event.LiveRefreshedAt, event.ClosingSampleStartedAt, event.EndAt, now)
 }
 
 // The caller owns the shared realm barrier and event turn. Recheck freshness so

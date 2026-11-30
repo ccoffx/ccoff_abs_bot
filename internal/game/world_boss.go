@@ -82,7 +82,6 @@ const (
 	worldBossValidDamage              = 3.0
 	worldBossCultivationBonusPerStage = 0.01
 	worldBossCultivationBonusCap      = 0.25
-	worldBossLiveRefreshInterval      = 2 * time.Minute
 	worldBossJoinCloseBeforeEnd       = 15 * time.Minute
 	worldBossSettlementStaleAfter     = 30 * time.Minute
 	worldBossRedPacketPointsPerPerson = 3
@@ -387,10 +386,11 @@ func refreshActiveWorldBosses(bot *tgbotapi.BotAPI, now time.Time) {
 		if !ran {
 			continue
 		}
-		ensureWorldBossLiveBoard(bot, refreshed)
 		if refreshed.IsKilled {
 			settleWorldBoss(bot, refreshed.BossID)
+			continue
 		}
+		ensureWorldBossLiveBoard(bot, refreshed)
 	}
 }
 
@@ -519,15 +519,18 @@ func refreshWorldBossLiveDamageLocked(event model.WorldBossEvent) (model.WorldBo
 		event.IsKilled = totalDamage >= float64(event.MaxHP)
 		event.ParticipantCount = int(count)
 		event.LiveRefreshedAt, event.LiveRefreshIncomplete = &completedAt, incomplete
+		if inActivityClosingSampleWindow(event.EndAt, refreshAt) {
+			event.ClosingSampleStartedAt = &refreshAt
+		}
 		if event.IsKilled {
-			cutoff := minTime(completedAt, event.EndAt)
+			cutoff := minTime(time.Now(), event.EndAt)
 			event.ListeningCutoffAt = &cutoff
 		}
 		res := tx.Model(&model.WorldBossEvent{}).
 			Where("boss_id = ? AND status = ? AND listening_cutoff_at IS NULL", event.BossID, "active").
 			Updates(map[string]interface{}{"max_hp": event.MaxHP, "current_hp": event.CurrentHP, "is_killed": event.IsKilled,
 				"participant_count": event.ParticipantCount, "live_refreshed_at": completedAt, "live_refresh_incomplete": incomplete,
-				"listening_cutoff_at": event.ListeningCutoffAt})
+				"listening_cutoff_at": event.ListeningCutoffAt, "closing_sample_started_at": event.ClosingSampleStartedAt})
 		if res.Error != nil {
 			return res.Error
 		}
@@ -596,15 +599,9 @@ func settleWorldBoss(bot *tgbotapi.BotAPI, bossID string) {
 		if current.Status != "active" || p.AbsUserID == "" || current.AbsUserID != p.AbsUserID {
 			return nil
 		}
-		_, _, err := worldBossListeningHours(p, event, p.AbsUserID, time.Now())
+		_, _, err := worldBossListeningHours(p, event, p.AbsUserID, now)
 		return err
 	})
-
-	for _, err := range snapshotErrors {
-		if errors.Is(err, ErrActivitySnapshotPending) {
-			return
-		}
-	}
 
 	rewardParticipants := make([]model.WorldBossParticipant, 0, len(participants))
 	for i := range participants {

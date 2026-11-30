@@ -20,10 +20,10 @@ func logDailyListeningDiagnostic(event string, userID int64, absUserID string, f
 	log.Printf("ABS listening trace: %s", body)
 }
 
-func logDailyListeningRefresh(userID int64, absUserID string, force bool, startedAt time.Time, statsDuration time.Duration, status int, outcome, failure string) {
+func logDailyListeningRefresh(userID int64, absUserID string, force bool, startedAt, fetchedAt time.Time, statsDuration time.Duration, status int, outcome, failure string) {
 	logDailyListeningDiagnostic("refresh", userID, absUserID, map[string]any{
 		"started_at": startedAt, "duration_ms": time.Since(startedAt).Milliseconds(),
-		"fetched_at": startedAt, "stats_duration_ms": statsDuration.Milliseconds(),
+		"fetched_at": fetchedAt, "stats_duration_ms": statsDuration.Milliseconds(),
 		"force": force, "http_status": status, "outcome": outcome, "error": failure,
 	})
 }

@@ -15,7 +15,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"ccoff-abs-bot/internal/abs"
 	"ccoff-abs-bot/internal/background"
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
@@ -90,7 +89,6 @@ const (
 
 	sectSecretRealmPressureFullHours    = 2.0
 	sectSecretRealmPressureAfterRate    = 0.5
-	sectSecretRealmLiveRefreshInterval  = 2 * time.Minute
 	sectSecretRealmSettlementStaleAfter = 30 * time.Minute
 
 	SectSecretRealmTokenItemName = "秘境信物"
@@ -607,6 +605,9 @@ func refreshSectSecretRealmLiveProgress(event model.SectSecretRealmEvent) (model
 		completedAt := time.Now()
 		event.LiveRefreshedAt = &completedAt
 		event.LiveRefreshIncomplete = incomplete
+		if inActivityClosingSampleWindow(event.EndAt, refreshAt) {
+			event.ClosingSampleStartedAt = &refreshAt
+		}
 		// Entry can commit while ABS sampling is in flight. Count the committed
 		// rows in this publication transaction instead of restoring the old list.
 		var participantCount int64
@@ -625,6 +626,7 @@ func refreshSectSecretRealmLiveProgress(event model.SectSecretRealmEvent) (model
 			Updates(map[string]interface{}{
 				"live_refreshed_at":         completedAt,
 				"live_refresh_incomplete":   incomplete,
+				"closing_sample_started_at": event.ClosingSampleStartedAt,
 				"participant_count":         event.ParticipantCount,
 				"total_delta_hours":         event.TotalDeltaHours,
 				"total_reward_points":       event.TotalRewardPoints,
@@ -1282,6 +1284,7 @@ func settleSectSecretRealm(bot *tgbotapi.BotAPI, realmID string, fallbackChatID 
 		return
 	}
 	defer release()
+	batchAt := time.Now()
 	res := storage.DB.Model(&model.SectSecretRealmEvent{}).
 		Where("realm_id = ? AND status IN ?", realmID, []string{"active", "settling"}).
 		Update("status", "settling")
@@ -1332,15 +1335,9 @@ func settleSectSecretRealm(bot *tgbotapi.BotAPI, realmID string, fallbackChatID 
 		if membership == 0 {
 			return nil
 		}
-		_, _, err := sectSecretRealmListeningSeconds(p, event, p.AbsUserID, time.Now())
+		_, _, err := sectSecretRealmListeningSeconds(p, event, p.AbsUserID, batchAt)
 		return err
 	})
-	for _, err := range snapshotErrors {
-		if errors.Is(err, ErrActivitySnapshotPending) {
-			outcome = "⏳ 宗门秘境正在等待最终听书同步，后台将继续结算，请稍后查看 `宗门秘境排行`。"
-			return
-		}
-	}
 	processed := make(map[uint]bool, len(participants))
 	for i := range participants {
 		p := &participants[i]
@@ -2277,23 +2274,14 @@ func fetchSectSecretRealmListeningSnapshotFromABS(absUserID string) (sectSecretR
 		return sectSecretRealmListeningSnapshot{}, ErrListeningNotFresh
 	}
 	defer listeningRefreshMu.RUnlock()
-	fetchedAt := time.Now()
-	day := SectDayKey(fetchedAt)
-	body, code, err := abs.DefaultClient.SendRequest("GET", abs.AbsUserListeningDaysPath(absUserID, day), nil)
+	sample, err := sampleListeningDay(listeningDaySampleRequest{
+		AbsUserID: absUserID, NotBefore: time.Now(), Priority: listeningRequestEntry, QueueWait: listeningQueryWait,
+	})
 	if err != nil {
 		return sectSecretRealmListeningSnapshot{}, err
 	}
-	if code != 200 {
-		return sectSecretRealmListeningSnapshot{}, fmt.Errorf("ABS_STATUS_%d", code)
-	}
-
-	seconds, err := abs.ParseListeningDay(body, day)
-	if err != nil {
-		return sectSecretRealmListeningSnapshot{}, err
-	}
-
+	day, seconds, fetchedAt, observedAt := sample.Day, sample.Seconds, sample.RequestedAt, sample.CompletedAt
 	effectiveHours := 0.0
-	observedAt := time.Now()
 	if storage.DB != nil {
 		var u model.User
 		readErr := storage.DB.Select("telegram_id", "abs_user_id").Where("abs_user_id = ?", absUserID).First(&u).Error
@@ -2343,7 +2331,7 @@ func secretRealmCultivationTotal(userID int64) (float64, bool) {
 			return err
 		}
 		for _, retreat := range retreats {
-			if _, err := decodeSectRetreatEvidence(retreat); err != nil {
+			if err := validateSectRetreatListening(retreat); err != nil {
 				return err
 			}
 		}

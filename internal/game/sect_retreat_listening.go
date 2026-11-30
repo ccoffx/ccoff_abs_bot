@@ -2,19 +2,20 @@ package game
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
 
 	"ccoff-abs-bot/internal/model"
-	"ccoff-abs-bot/internal/storage"
+	"ccoff-abs-bot/internal/textfmt"
 )
 
-// Session key -> Beijing day -> proven seconds. Keeping the strongest observed
-// lower bound prevents a later, longer session snapshot from erasing playback
-// already proven inside the retreat, without counting that session twice.
+// Legacy evidence stores the proven seconds by session key and Beijing day.
 type sectRetreatListeningEvidence map[string]map[string]float64
 
 func decodeSectRetreatEvidence(retreat model.SectCaveRetreat) (sectRetreatListeningEvidence, error) {
@@ -37,75 +38,10 @@ func decodeSectRetreatEvidence(retreat model.SectCaveRetreat) (sectRetreatListen
 	return evidence, nil
 }
 
-// Observations may arrive after the retreat ends: only playback lower bounds
-// inside its fixed window, with bounded client clock skew, earn a bonus.
-// Session identity prevents refreshes and pagination from awarding it twice.
-func recordSectRetreatListeningSessionsInTx(tx *gorm.DB, userID int64, absUserID string, incoming []absListeningSession) error {
-	if err := lockCurrentListeningBindingInTx(tx, userID, absUserID); err != nil {
-		return err
-	}
-	var retreats []model.SectCaveRetreat
-	if err := tx.Where("user_id = ?", userID).Find(&retreats).Error; err != nil {
-		return err
-	}
-	for _, retreat := range retreats {
-		evidence, err := decodeSectRetreatEvidence(retreat)
-		if err != nil {
-			return err
-		}
-		changed := false
-		for _, session := range incoming {
-			if session.SessionKey == "" || !session.StartedAt.Before(retreat.EndAt) || !session.UpdatedAt.After(retreat.StartAt) {
-				continue
-			}
-			key := absUserID + ":" + session.SessionKey
-			for day, seconds := range provenSectRetreatSessionDays(retreat, session) {
-				if seconds <= evidence[key][day] {
-					continue
-				}
-				if evidence[key] == nil {
-					evidence[key] = make(map[string]float64)
-				}
-				evidence[key][day] = seconds
-				changed = true
-			}
-		}
-		if !changed {
-			continue
-		}
-		encoded, err := json.Marshal(evidence)
-		if err != nil {
-			return err
-		}
-		if err := tx.Model(&model.SectCaveRetreat{}).Where("id = ?", retreat.ID).UpdateColumn("listening_evidence_json", string(encoded)).Error; err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func provenSectRetreatSessionDays(retreat model.SectCaveRetreat, session absListeningSession) map[string]float64 {
-	days := make(map[string]float64)
-	for day := range splitDurationByBeijingDay(retreat.StartAt, retreat.EndAt) {
-		start, err := time.ParseInLocation("2006-01-02", day, storage.DailyOperationsLocation)
-		if err != nil {
-			continue
-		}
-		end := start.AddDate(0, 0, 1)
-		if start.Before(retreat.StartAt) {
-			start = retreat.StartAt
-		}
-		if end.After(retreat.EndAt) {
-			end = retreat.EndAt
-		}
-		if seconds := rewardSessionSeconds(session, start, end); seconds > 0 {
-			days[day] = seconds
-		}
-	}
-	return days
-}
-
 func provenSectRetreatSecondsForDay(retreat model.SectCaveRetreat, day time.Time) (float64, error) {
+	if retreat.ListeningEvidenceJSON == "" {
+		return 0, nil
+	}
 	evidence, err := decodeSectRetreatEvidence(retreat)
 	if err != nil {
 		return 0, err
@@ -125,4 +61,173 @@ func provenSectRetreatSecondsForDay(retreat model.SectCaveRetreat, day time.Time
 		total += days[SectDayKey(day)]
 	}
 	return math.Min(total, end.Sub(start).Seconds()), nil
+}
+
+// The activity projection already handles Beijing day rollover and retained
+// daily high-water marks. Retreats keep the individual days for bonus rates.
+type sectRetreatListeningSnapshot struct {
+	AbsUserID string
+	StartedAt time.Time
+	model.ActivityListeningSnapshot
+}
+
+func startSectRetreatListeningInTx(tx *gorm.DB, userID int64, absID string, requestedAt, at time.Time) (float64, string, error) {
+	absID = strings.TrimSpace(absID)
+	if absID == "" {
+		return 0, "", ErrListeningNotFresh
+	}
+	var stat model.DailyListeningStat
+	day := SectDayKey(at)
+	if err := tx.Where("user_id = ? AND abs_user_id = ? AND day_key = ? AND archived = ?", userID, absID, day, false).First(&stat).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, "", ErrListeningNotFresh
+		}
+		return 0, "", err
+	}
+	if requestedAt.IsZero() || stat.LastFetchedAt.Before(requestedAt) || SectDayKey(requestedAt) != day || !listeningDailyTimestampFresh(stat.LastFetchedAt, at, ListeningMaxAge) {
+		return 0, "", ErrListeningNotFresh
+	}
+	base := stat.BonusListeningSeconds()
+	snapshot := sectRetreatListeningSnapshot{
+		AbsUserID:                 absID,
+		StartedAt:                 at,
+		ActivityListeningSnapshot: newActivityListeningSnapshot(map[string]float64{day: base}, at),
+	}
+	encoded, err := json.Marshal(snapshot)
+	return base, string(encoded), err
+}
+
+func decodeSectRetreatListeningSnapshot(retreat model.SectCaveRetreat) (sectRetreatListeningSnapshot, error) {
+	var snapshot sectRetreatListeningSnapshot
+	if err := json.Unmarshal([]byte(retreat.ListeningSnapshotJSON), &snapshot); err != nil {
+		return snapshot, fmt.Errorf("retreat %d listening snapshot: %w", retreat.ID, err)
+	}
+	lastSampleAt := retreat.EndAt
+	if snapshot.Finalized {
+		lastSampleAt = lastSampleAt.Add(activityFinalSnapshotGrace)
+	}
+	if snapshot.AbsUserID == "" || snapshot.StartedAt.Before(retreat.StartAt) || !snapshot.StartedAt.Before(retreat.EndAt) ||
+		snapshot.FetchedAt == nil || snapshot.FetchedAt.Before(snapshot.StartedAt) || snapshot.FetchedAt.After(lastSampleAt) || (!snapshot.Finalized && snapshot.FetchedAt.Equal(lastSampleAt)) ||
+		snapshot.BaselineDay != SectDayKey(snapshot.StartedAt) || snapshot.BaselineSeconds < 0 || math.IsNaN(snapshot.BaselineSeconds) || math.IsInf(snapshot.BaselineSeconds, 0) {
+		return snapshot, fmt.Errorf("retreat %d invalid listening snapshot", retreat.ID)
+	}
+	return snapshot, nil
+}
+
+// Run inside the ordinary listening transaction, before the shared settlement.
+// An archived day or a response completed at/after the deadline cannot
+// replace a previously accepted observation.
+func advanceSectRetreatListeningInTx(tx *gorm.DB, stat model.DailyListeningStat, at time.Time) error {
+	if stat.Archived || stat.DayKey != SectDayKey(at) || stat.LastFetchedAt.After(at) {
+		return nil
+	}
+	var retreats []model.SectCaveRetreat
+	if err := tx.Where("user_id = ? AND status = ?", stat.UserID, sectRetreatStatusActive).
+		Where("julianday(start_at) <= julianday(?) AND julianday(end_at) >= julianday(?)", stat.LastFetchedAt, at).
+		Find(&retreats).Error; err != nil {
+		return err
+	}
+	for _, retreat := range retreats {
+		if stat.LastFetchedAt.Before(retreat.StartAt) || !at.Before(retreat.EndAt) {
+			continue
+		}
+		days := map[string]float64{stat.DayKey: stat.BonusListeningSeconds()}
+		var snapshot sectRetreatListeningSnapshot
+		if retreat.ListeningSnapshotJSON == "" {
+			// Existing retreats resume from their first ordinary sample. The
+			// former session evidence remains available for earlier playback.
+			if retreat.ListeningScanAbsUserID != "" && retreat.ListeningScanAbsUserID != stat.AbsUserID {
+				continue
+			}
+			snapshot = sectRetreatListeningSnapshot{
+				AbsUserID:                 stat.AbsUserID,
+				StartedAt:                 at,
+				ActivityListeningSnapshot: newActivityListeningSnapshot(days, at),
+			}
+		} else {
+			var err error
+			snapshot, err = decodeSectRetreatListeningSnapshot(retreat)
+			if err != nil {
+				log.Printf("闭关听书快照读取失败: %s", textfmt.FormatPlainError(err))
+				continue
+			}
+			if snapshot.Finalized || snapshot.AbsUserID != stat.AbsUserID || !at.After(*snapshot.FetchedAt) {
+				continue
+			}
+			seconds, err := projectSectRetreatListeningDays(days, stat.LastFetchedAt, at, snapshot.StartedAt, snapshot.Seconds, &snapshot.ActivityListeningSnapshot)
+			if err != nil {
+				log.Printf("闭关听书快照计算失败: %s", textfmt.FormatPlainError(err))
+				continue
+			}
+			snapshot.Seconds, snapshot.FetchedAt = seconds, &at
+		}
+		encoded, err := json.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
+		nextAt := retreat.ListeningFinalNextAt
+		if nextAt == nil {
+			nextAt = &retreat.EndAt
+		}
+		if err := tx.Model(&retreat).UpdateColumns(map[string]any{
+			"listening_snapshot_json": string(encoded), "listening_final_next_at": nextAt,
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func projectSectRetreatListeningDays(days map[string]float64, requestedAt, capAt, start time.Time, savedSeconds float64, snapshot *model.ActivityListeningSnapshot) (float64, error) {
+	// Cap each day's increment separately so a subsequent day's observation
+	// cannot increase the earlier day's progress.
+	day := SectDayKey(requestedAt)
+	if raw, ok := days[day]; ok && day == SectDayKey(capAt) {
+		dayStart := sectStartOfDay(capAt)
+		if dayStart.Before(start) {
+			dayStart = start
+		}
+		limit := capAt.Sub(dayStart).Seconds()
+		if day == snapshot.BaselineDay {
+			limit += snapshot.BaselineSeconds
+		}
+		days[day] = min(raw, limit)
+	}
+	return advanceActivityListeningDays(days, requestedAt, capAt, start, savedSeconds, snapshot)
+}
+
+func sectRetreatSnapshotSecondsForDay(retreat model.SectCaveRetreat, day time.Time) (float64, error) {
+	if retreat.ListeningSnapshotJSON == "" {
+		return 0, nil
+	}
+	snapshot, err := decodeSectRetreatListeningSnapshot(retreat)
+	if err != nil {
+		return 0, err
+	}
+	inputs, err := decodeActivityDailyListeningInputs(&snapshot.ActivityListeningSnapshot, SectDayKey(*snapshot.FetchedAt))
+	if err != nil {
+		return 0, err
+	}
+	dayKey := SectDayKey(day)
+	seconds := inputs[dayKey].Seconds
+	if dayKey == snapshot.BaselineDay {
+		seconds -= snapshot.BaselineSeconds
+	}
+	start := day
+	if start.Before(snapshot.StartedAt) {
+		start = snapshot.StartedAt
+	}
+	end := minTime(day.AddDate(0, 0, 1), minTime(retreat.EndAt, *snapshot.FetchedAt))
+	return min(max(0, seconds), max(0, end.Sub(start).Seconds())), nil
+}
+
+func validateSectRetreatListening(retreat model.SectCaveRetreat) error {
+	if _, err := decodeSectRetreatEvidence(retreat); err != nil {
+		return err
+	}
+	if retreat.ListeningSnapshotJSON == "" {
+		return nil
+	}
+	_, err := sectRetreatSnapshotSecondsForDay(retreat, sectStartOfDay(retreat.StartAt))
+	return err
 }

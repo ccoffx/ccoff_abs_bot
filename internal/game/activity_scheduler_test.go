@@ -2,7 +2,6 @@ package game
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -16,53 +15,59 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestActivityFinalCapacityWaitDoesNotFreezeInput(t *testing.T) {
+func TestActivityFinalCapacityFailureFreezesSavedInput(t *testing.T) {
 	event, participant := bossEvidenceFixture(t)
 	event.Status = "settling"
 	contributionMust(t, storage.DB.Save(&event).Error)
 	participant.DeltaHours = .25
 	contributionMust(t, storage.DB.Save(&participant).Error)
 	oldGate := listeningSyncSlots
-	gate := newListeningRequestGate(4, 8)
-	listeningSyncSlots = gate
+	listeningSyncSlots = newListeningRequestGate(4, 0)
 	t.Cleanup(func() { listeningSyncSlots = oldGate })
-	for range 4 {
-		gate.acquire(listeningRequestNormal, "", 0)
-	}
 	var calls atomic.Int32
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{"days": map[string]float64{SectDayKey(time.Now()): 1800}})
 	})
-	_, complete, err := worldBossListeningHours(&participant, event, participant.AbsUserID, time.Now())
-	for range 4 {
-		gate.release("")
-	}
-	if !errors.Is(err, ErrActivitySnapshotPending) || complete || participant.ListeningSnapshot.Finalized || calls.Load() != 0 || participant.ListeningSnapshot.FinalLastError != "capacity_timeout" {
-		t.Fatalf("capacity wait froze the final input: %+v complete=%t err=%v calls=%d", participant, complete, err, calls.Load())
-	}
-	contributionMust(t, storage.DB.First(&participant, participant.ID).Error)
-	participant.ListeningSnapshot.FinalNextRetryAt = nil
-	contributionMust(t, storage.DB.Save(&participant).Error)
 	hours, complete, err := worldBossListeningHours(&participant, event, participant.AbsUserID, time.Now())
-	if err != nil || !complete || hours != .5 || calls.Load() != 1 || participant.ListeningSnapshot.FinalFallbackReason != "" {
-		t.Fatalf("capacity recovery lost new progress: hours=%v complete=%t err=%v calls=%d", hours, complete, err, calls.Load())
+	if err != nil || !complete || hours != .25 || !participant.ListeningSnapshot.Finalized || calls.Load() != 0 ||
+		participant.ListeningSnapshot.FinalFallbackReason != "no_preclose_sample" || participant.ListeningSnapshot.FinalNextRetryAt != nil {
+		t.Fatalf("capacity failure did not freeze saved progress: %+v complete=%t err=%v calls=%d", participant, complete, err, calls.Load())
+	}
+	listeningSyncSlots = oldGate
+	contributionMust(t, storage.DB.First(&participant, participant.ID).Error)
+	hours, complete, err = worldBossListeningHours(&participant, event, participant.AbsUserID, time.Now())
+	if err != nil || !complete || hours != .25 || calls.Load() != 0 {
+		t.Fatalf("capacity recovery changed settled progress: hours=%v complete=%t err=%v calls=%d", hours, complete, err, calls.Load())
 	}
 }
 
-func TestActivitySettlementRetriesDurablePendingInputBeforePaying(t *testing.T) {
+func TestActivitySettlementFallsBackOnceOnSamplingFailure(t *testing.T) {
 	for _, kind := range []string{"boss", "realm"} {
 		for _, failure := range []string{"ABS", "capacity"} {
 			t.Run(kind+"/"+failure, func(t *testing.T) {
 				var settle func()
+				var preclose func() error
+				end := time.Now().Add(20 * time.Second)
 				var table, eventID, eventColumn, eventTable string
 				if kind == "boss" {
 					event := worldBossLiveFixture(t, 1)
-					contributionMust(t, storage.DB.Model(&event).Update("end_at", time.Now().Add(-time.Second)).Error)
+					event.EndAt = end
+					contributionMust(t, storage.DB.Model(&event).Update("end_at", end).Error)
+					preclose = func() error {
+						_, _, err := tryRefreshWorldBossLiveDamage(event)
+						return err
+					}
 					eventID, eventColumn, eventTable, table = event.BossID, "boss_id", "world_boss_events", "world_boss_participants"
 					settle = func() { settleExpiredWorldBosses(nil, time.Now()) }
 				} else {
 					event := secretRealmSettlementFixture(t, 1)
+					event.EndAt = end
+					contributionMust(t, storage.DB.Model(&event).Update("end_at", end).Error)
+					preclose = func() error {
+						_, _, err := tryRefreshSectSecretRealmLiveProgress(event)
+						return err
+					}
 					eventID, eventColumn, eventTable, table = event.RealmID, "realm_id", "sect_secret_realm_events", "sect_secret_realm_participants"
 					settle = func() { settleExpiredSectSecretRealms(nil, time.Now()) }
 				}
@@ -81,6 +86,9 @@ func TestActivitySettlementRetriesDurablePendingInputBeforePaying(t *testing.T) 
 				if failure == "capacity" {
 					listeningSyncSlots = newListeningRequestGate(4, 0)
 				}
+				contributionMust(t, preclose())
+				contributionMust(t, storage.DB.Table(eventTable).Where(eventColumn+" = ?", eventID).
+					UpdateColumn("end_at", time.Now().Add(-time.Second)).Error)
 				settle()
 				var snapshot struct {
 					ListeningSnapshot model.ActivityListeningSnapshot `gorm:"embedded;embeddedPrefix:listening_snapshot_"`
@@ -89,31 +97,16 @@ func TestActivitySettlementRetriesDurablePendingInputBeforePaying(t *testing.T) 
 				contributionMust(t, storage.DB.Table(table).Where(eventColumn+" = ?", eventID).First(&snapshot).Error)
 				var event struct{ Status string }
 				contributionMust(t, storage.DB.Table(eventTable).Where(eventColumn+" = ?", eventID).First(&event).Error)
-				if event.Status != "settling" || snapshot.IsRewarded || snapshot.ListeningSnapshot.Finalized || snapshot.ListeningSnapshot.FinalNextRetryAt == nil || snapshot.ListeningSnapshot.FinalAttempts != 1 {
-					t.Fatalf("temporary failure froze or paid input: event=%+v participant=%+v", event, snapshot)
+				if event.Status != "settled" || !snapshot.ListeningSnapshot.Finalized || snapshot.ListeningSnapshot.FinalNextRetryAt != nil ||
+					snapshot.ListeningSnapshot.FinalFallbackReason == "" || snapshot.ListeningSnapshot.FinalAttempts != 0 {
+					t.Fatalf("sampling failure did not finalize saved input: event=%+v participant=%+v", event, snapshot)
 				}
 				before := calls.Load()
-				settle() // A new pass reads retry eligibility from the database, as after restart.
-				if calls.Load() != before {
-					t.Fatal("retry ignored durable backoff")
-				}
-				if failure == "capacity" && before != 0 {
-					t.Fatal("capacity failure unexpectedly requested ABS")
+				if failure == "capacity" && before != 0 || failure == "ABS" && before != 1 {
+					t.Fatalf("unexpected final request count: %d", before)
 				}
 				listeningSyncSlots = oldGate
 				available.Store(true)
-				contributionMust(t, storage.DB.Table(table).Where(eventColumn+" = ?", eventID).Update("listening_snapshot_final_next_retry_at", nil).Error)
-				settle()
-				snapshot = struct {
-					ListeningSnapshot model.ActivityListeningSnapshot `gorm:"embedded;embeddedPrefix:listening_snapshot_"`
-					IsRewarded        bool
-				}{}
-				contributionMust(t, storage.DB.Table(table).Where(eventColumn+" = ?", eventID).First(&snapshot).Error)
-				contributionMust(t, storage.DB.Table(eventTable).Where(eventColumn+" = ?", eventID).First(&event).Error)
-				if event.Status != "settled" || !snapshot.IsRewarded || !snapshot.ListeningSnapshot.Finalized || snapshot.ListeningSnapshot.Seconds != 1800 || snapshot.ListeningSnapshot.FinalAttempts != 2 || snapshot.ListeningSnapshot.FinalFallbackReason != "" {
-					t.Fatalf("recovery did not finish with fresh input: event=%+v participant=%+v", event, snapshot)
-				}
-				before = calls.Load()
 				var user model.User
 				contributionMust(t, storage.DB.First(&user, "telegram_id = ?", 1).Error)
 				points := user.Points
@@ -147,7 +140,7 @@ func TestBossAndRealmRefreshConcurrentlyWithoutMixingBaselines(t *testing.T) {
 				}).Error)
 			}
 			if phase == "final" {
-				realm.EndAt = time.Now().Add(-time.Second)
+				realm.EndAt = time.Now().Add(20 * time.Second)
 				contributionMust(t, storage.DB.Model(&realm).Update("end_at", realm.EndAt).Error)
 			}
 			contributionMust(t, storage.DB.AutoMigrate(&model.WorldBossEvent{}, &model.WorldBossParticipant{}, &model.SectTechnology{}, &model.RankTitleHolder{}, &model.RankTitleHistory{}, &model.TitleEquipment{}))
@@ -182,20 +175,10 @@ func TestBossAndRealmRefreshConcurrentlyWithoutMixingBaselines(t *testing.T) {
 			})
 			results := make(chan error, 2)
 			go func() {
-				if phase == "final" {
-					settleWorldBoss(nil, boss.BossID)
-					results <- nil
-					return
-				}
 				_, _, err := tryRefreshWorldBossLiveDamage(boss)
 				results <- err
 			}()
 			go func() {
-				if phase == "final" {
-					settleSectSecretRealm(nil, realm.RealmID, 0)
-					results <- nil
-					return
-				}
 				_, _, err := tryRefreshSectSecretRealmLiveProgress(realm)
 				results <- err
 			}()
@@ -207,8 +190,18 @@ func TestBossAndRealmRefreshConcurrentlyWithoutMixingBaselines(t *testing.T) {
 					t.Fatal("combined refresh blocked")
 				}
 			}
-			if calls.Load() != 14 || maximum.Load() > 4 || maximum.Load() < 2 {
-				t.Fatalf("requests=%d peak=%d", calls.Load(), maximum.Load())
+			requests := calls.Load()
+			// Overlapping windows can share each account's source sample.
+			if requests < 7 || requests > 14 || maximum.Load() > 4 || maximum.Load() < 2 {
+				t.Fatalf("requests=%d peak=%d", requests, maximum.Load())
+			}
+			if phase == "final" {
+				contributionMust(t, storage.DB.Model(&realm).Update("end_at", time.Now()).Error)
+				settleWorldBoss(nil, boss.BossID)
+				settleSectSecretRealm(nil, realm.RealmID, 0)
+				if calls.Load() != requests {
+					t.Fatal("settlement issued a new ABS request")
+				}
 			}
 			var bp []model.WorldBossParticipant
 			var rp []model.SectSecretRealmParticipant
@@ -227,7 +220,7 @@ func TestBossAndRealmRefreshConcurrentlyWithoutMixingBaselines(t *testing.T) {
 			if phase == "final" {
 				settleWorldBoss(nil, boss.BossID)
 				settleSectSecretRealm(nil, realm.RealmID, 0)
-				if calls.Load() != 14 {
+				if calls.Load() != requests {
 					t.Fatal("settled activities refetched input")
 				}
 			}
@@ -237,6 +230,8 @@ func TestBossAndRealmRefreshConcurrentlyWithoutMixingBaselines(t *testing.T) {
 
 func TestSlowRealmDoesNotBlockAnotherClosingRealm(t *testing.T) {
 	first := secretRealmSettlementFixture(t, 2)
+	first.EndAt = time.Now().Add(20 * time.Second)
+	contributionMust(t, storage.DB.Save(&first).Error)
 	pool, err := storage.DB.DB()
 	contributionMust(t, err)
 	pool.SetMaxOpenConns(1)
@@ -256,7 +251,7 @@ func TestSlowRealmDoesNotBlockAnotherClosingRealm(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"days": map[string]float64{SectDayKey(time.Now()): 1800}})
 	})
 	done := make(chan struct{})
-	go func() { defer close(done); settleExpiredSectSecretRealms(nil, time.Now()) }()
+	go func() { defer close(done); refreshActiveSectSecretRealms(nil, time.Now()) }()
 	defer func() {
 		close(release)
 		select {
@@ -273,8 +268,13 @@ func TestSlowRealmDoesNotBlockAnotherClosingRealm(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		contributionMust(t, storage.DB.First(&second, second.ID).Error)
-		if second.Status == "settled" {
-			return
+		if second.LiveRefreshedAt != nil {
+			contributionMust(t, storage.DB.Model(&second).Update("end_at", time.Now()).Error)
+			settleSectSecretRealm(nil, second.RealmID, 0)
+			contributionMust(t, storage.DB.First(&second, second.ID).Error)
+			if second.Status == "settled" {
+				return
+			}
 		}
 		time.Sleep(time.Millisecond)
 	}
