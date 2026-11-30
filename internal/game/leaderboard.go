@@ -1,7 +1,6 @@
 package game
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -45,6 +44,7 @@ type bookKV struct {
 var lastDailyRun, lastWeeklyRun, lastMonthlyRun string
 
 var leaderboardLocation = time.FixedZone("CST", 8*3600)
+var leaderboardBookRequests = make(chan struct{}, 5)
 
 // ⏱️ 启动纯原生定时调度器 (无第三方依赖)
 func StartLeaderboardScheduler(bot *tgbotapi.BotAPI) {
@@ -88,6 +88,10 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 		return // 未配置大群，终止发送
 	}
 	localNow := now.In(leaderboardLocation)
+	bookStart, bookEnd := leaderboardBookDates(timeframe, localNow)
+	if bookStart == "" {
+		return
+	}
 
 	var users []model.User
 	// 提取所有绑定了 ABS 账号的真实用户
@@ -160,7 +164,7 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 				dataMu.Unlock()
 			}
 
-			localBookMap, invalidSessions, err := fetchLeaderboardBookStats(user.AbsUserID, timeframe, validDates, monthPrefix)
+			localBookMap, invalidSessions, err := fetchLeaderboardBookStats(user.AbsUserID, bookStart, bookEnd)
 			if err != nil {
 				dataMu.Lock()
 				bookStatsFailures++
@@ -261,93 +265,48 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 	}
 }
 
-// ABS only offers pagination sorted by update time. A session updated recently
-// may belong to an older date, so use the session date to select the reporting period.
-func fetchLeaderboardBookStats(absUserID, timeframe string, validDates map[string]bool, monthPrefix string) (map[string]*BookStat, int, error) {
-	books := make(map[string]*BookStat)
-	seen := make(map[string]bool)
-	invalidSessions := 0
-	for page := 0; ; page++ {
-		body, err := fetchLeaderboardSessionPage(absUserID, page)
-		if err != nil {
-			return nil, 0, fmt.Errorf("book sessions page %d: %w", page, err)
-		}
-		var payload struct {
-			Sessions []struct {
-				ID            string          `json:"id"`
-				Date          string          `json:"date"`
-				TimeListening json.RawMessage `json:"timeListening"`
-				MediaMetadata struct {
-					Title string `json:"title"`
-				} `json:"mediaMetadata"`
-			} `json:"sessions"`
-		}
-		if err := json.Unmarshal(body, &payload); err != nil {
-			return nil, 0, fmt.Errorf("decode book sessions page %d: %w", page, err)
-		}
-		if payload.Sessions == nil {
-			return nil, 0, fmt.Errorf("ABS_SESSIONS_FIELD_MISSING")
-		}
-		added := 0
-		for _, session := range payload.Sessions {
-			if strings.TrimSpace(session.ID) == "" {
-				return nil, 0, fmt.Errorf("ABS_BOOK_SESSION_ID_MISSING")
-			}
-			if seen[session.ID] {
-				continue
-			}
-			seen[session.ID] = true
-			added++
-			if !isLeaderboardDateValid(session.Date, timeframe, validDates, monthPrefix) || session.MediaMetadata.Title == "" {
-				continue
-			}
-
-			var seconds float64
-			if len(session.TimeListening) > 0 {
-				if err := json.Unmarshal(session.TimeListening, &seconds); err != nil {
-					invalidSessions++
-					continue
-				}
-			}
-			if seconds == 0 {
-				continue
-			}
-			if !finitePositiveListeningSeconds(seconds) {
-				invalidSessions++
-				continue
-			}
-			title := session.MediaMetadata.Title
-			if books[title] == nil {
-				books[title] = &BookStat{}
-			}
-			books[title].ListenCount++
-			books[title].TotalTime += seconds
-		}
-		if len(payload.Sessions) < dailyListeningSessionPageSize {
-			return books, invalidSessions, nil
-		}
-		if added == 0 {
-			return nil, 0, fmt.Errorf("ABS_BOOK_SESSIONS_PAGINATION_STALLED")
-		}
+func leaderboardBookDates(timeframe string, now time.Time) (string, string) {
+	now = now.In(leaderboardLocation)
+	switch timeframe {
+	case "daily":
+		return now.AddDate(0, 0, -1).Format(time.DateOnly), now.Format(time.DateOnly)
+	case "weekly":
+		return now.AddDate(0, 0, -7).Format(time.DateOnly), now.Format(time.DateOnly)
+	case "monthly":
+		monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		return monthStart.AddDate(0, -1, 0).Format(time.DateOnly), monthStart.Format(time.DateOnly)
 	}
+	return "", ""
 }
 
-func fetchLeaderboardSessionPage(absUserID string, page int) ([]byte, error) {
-	const timeout = 15 * time.Second
-	path := abs.AbsUserListeningSessionsPath(absUserID, page, dailyListeningSessionPageSize)
-	body, code, err := abs.DefaultClient.SendRequestWithTimeout(http.MethodGet, path, nil, timeout)
-	var networkErr net.Error
-	if (errors.As(err, &networkErr) && networkErr.Timeout()) || (code >= 500 && code <= 599) {
-		time.Sleep(500 * time.Millisecond)
-		body, code, err = abs.DefaultClient.SendRequestWithTimeout(http.MethodGet, path, nil, timeout)
+func fetchLeaderboardBookStats(absUserID, start, end string) (map[string]*BookStat, int, error) {
+	const attempts = 3
+	path := abs.AbsUserListeningBooksPath(absUserID, start, end)
+	for attempt := 1; ; attempt++ {
+		leaderboardBookRequests <- struct{}{}
+		body, code, err := abs.DefaultClient.SendRequest(http.MethodGet, path, nil)
+		<-leaderboardBookRequests
+		if err == nil && code == http.StatusOK {
+			rows, invalid, parseErr := abs.ParseListeningBooks(body)
+			if parseErr != nil {
+				return nil, 0, fmt.Errorf("decode ABS listening-books: %w", parseErr)
+			}
+			books := make(map[string]*BookStat, len(rows))
+			for _, row := range rows {
+				books[row.Title] = &BookStat{ListenCount: row.ListenCount, TotalTime: row.TotalTime}
+			}
+			return books, invalid, nil
+		}
+		var networkErr net.Error
+		retryable := (errors.As(err, &networkErr) && networkErr.Timeout()) || (code >= 500 && code <= 599)
+		if !retryable || attempt == attempts {
+			if err != nil {
+				return nil, 0, err
+			}
+			return nil, 0, fmt.Errorf("ABS_LISTENING_BOOKS_STATUS_%d", code)
+		}
+		time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
 	}
-	if err != nil {
-		return nil, err
-	}
-	if code != http.StatusOK {
-		return nil, fmt.Errorf("ABS_BOOK_SESSIONS_STATUS_%d", code)
-	}
-	return body, nil
 }
 
 func normalizeLeaderboardDateKey(date string) string {

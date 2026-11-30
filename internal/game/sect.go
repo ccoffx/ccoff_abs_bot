@@ -4383,7 +4383,7 @@ func handleSettleSectWeeklyTaskReward(bot *tgbotapi.BotAPI, msg *tgbotapi.Messag
 
 func settleSectWeeklyTaskReward(now time.Time, actorID int64, actorName string, requireOperatorPermission bool) (SectWeeklyTaskSettlementResult, error) {
 	var result SectWeeklyTaskSettlementResult
-	err := storage.DB.Transaction(func(tx *gorm.DB) error {
+	err := storage.RetrySQLiteTransaction(storage.DB, func(tx *gorm.DB) error {
 		var member model.SectMember
 		if err := loadSectMemberByUserInTx(tx, actorID, &member, false); err != nil {
 			return err

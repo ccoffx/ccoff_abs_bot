@@ -340,6 +340,22 @@ func checkListeningDaysEndpoint(client *abs.AbsClient, userID string, now time.T
 	return nil
 }
 
+func checkListeningBooksEndpoint(client *abs.AbsClient, userID string, now time.Time) error {
+	today := now.In(storage.DailyOperationsLocation)
+	start, end := today.AddDate(0, 0, -1).Format(time.DateOnly), today.Format(time.DateOnly)
+	body, status, err := client.SendRequest("GET", abs.AbsUserListeningBooksPath(userID, start, end), nil)
+	if err != nil {
+		return fmt.Errorf("ABS listening-books preflight: %w", err)
+	}
+	if status != 200 {
+		return fmt.Errorf("ABS listening-books preflight: HTTP %d", status)
+	}
+	if _, _, err := abs.ParseListeningBooks(body); err != nil {
+		return fmt.Errorf("ABS listening-books preflight: %w", err)
+	}
+	return nil
+}
+
 // RunCLI returns handled=false for the normal Bot entry point.
 func RunCLI(args []string) (handled bool, err error) {
 	if len(args) == 0 {
@@ -372,7 +388,11 @@ func RunCLI(args []string) (handled bool, err error) {
 		if config.AppConfig.IsTest() || config.AppConfig.DbURL != "data/bot_data.db" {
 			return true, fmt.Errorf("deployment requires production and DATABASE_URL=data/bot_data.db")
 		}
-		return true, checkListeningDaysEndpoint(abs.NewAbsClient(), strings.TrimSpace(config.AppConfig.AbsTemplateID), time.Now())
+		client, templateID, now := abs.NewAbsClient(), strings.TrimSpace(config.AppConfig.AbsTemplateID), time.Now()
+		if err := checkListeningDaysEndpoint(client, templateID, now); err != nil {
+			return true, err
+		}
+		return true, checkListeningBooksEndpoint(client, templateID, now)
 	case "health":
 		return true, Health(database, time.Now())
 	case "check-db":

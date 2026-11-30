@@ -264,6 +264,8 @@ func (m *MockTransport) handle(r *http.Request) (int, any) {
 				return 200, map[string]any{"days": days}
 			case "listening-sessions":
 				return 200, map[string]any{"total": 0, "sessions": []any{}}
+			case "listening-books":
+				return 200, map[string]any{"books": []ListeningBookStat{}, "invalidSessions": 0}
 			}
 		}
 		if len(parts) == 3 {

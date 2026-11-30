@@ -1,119 +1,84 @@
 package game
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
-func TestLeaderboardBooksScansBeyondRecentAndFivePageLimits(t *testing.T) {
-	for _, period := range []string{"daily", "weekly", "monthly"} {
-		t.Run(period, func(t *testing.T) {
-			sessions := make([]map[string]any, 0, 613)
-			for i := 0; i < 612; i++ {
-				day, title := "2026-12-01", "outside period"
-				if i >= 600 {
-					day, title = "2026-11-13", "older book"
-				}
-				sessions = append(sessions, map[string]any{"id": fmt.Sprint(i), "date": day, "timeListening": 600, "mediaMetadata": map[string]string{"title": title}})
-			}
-			// Pagination overlap must not duplicate a listen or its seconds.
-			sessions = append(sessions, sessions[600])
+func TestLeaderboardBooksRequestsOnlyTheReportWindow(t *testing.T) {
+	for _, test := range []struct {
+		period, start, end string
+	}{
+		{"daily", "2026-11-30", "2026-12-01"},
+		{"weekly", "2026-11-24", "2026-12-01"},
+		{"monthly", "2026-11-01", "2026-12-01"},
+	} {
+		t.Run(test.period, func(t *testing.T) {
 			var requests atomic.Int64
 			bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {
-				if !strings.HasSuffix(r.URL.Path, "/listening-sessions") {
-					t.Errorf("unexpected path: %s", r.URL.Path)
-					w.WriteHeader(404)
-					return
-				}
-				page, err := strconv.Atoi(r.URL.Query().Get("page"))
-				if err != nil {
-					t.Error(err)
-				}
-				if r.URL.Query().Get("itemsPerPage") != "100" {
-					t.Error("unexpected page size")
-				}
 				requests.Add(1)
-				start := page * 100
-				if start > len(sessions) {
-					t.Errorf("unexpected page %d", page)
-					w.WriteHeader(400)
-					return
+				query := r.URL.Query()
+				if r.Method != http.MethodGet || r.URL.Path != "/api/users/abs1/listening-books" ||
+					query.Get("start") != test.start || query.Get("end") != test.end || len(query) != 2 {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"sessions": sessions[start:min(start+100, len(sessions))]})
+				fmt.Fprint(w, `{"books":[{"title":"book","listenCount":6720,"totalTime":403200}],"invalidSessions":2}`)
 			})
-			books, invalid, err := fetchLeaderboardBookStats("abs1", period, map[string]bool{"2026-11-13": true}, "2026-11")
-			if err != nil {
-				t.Fatal(err)
-			}
-			book := books["older book"]
-			if invalid != 0 || len(books) != 1 || book == nil || book.ListenCount != 12 || book.TotalTime != 7200 || requests.Load() != 7 {
-				t.Fatalf("history missing or duplicated: books=%+v book=%+v requests=%d", books, book, requests.Load())
+			now := time.Date(2026, time.November, 30, 16, 0, 0, 0, time.UTC)
+			start, end := leaderboardBookDates(test.period, now)
+			books, invalid, err := fetchLeaderboardBookStats("abs1", start, end)
+			if err != nil || requests.Load() != 1 || invalid != 2 || len(books) != 1 || books["book"] == nil ||
+				books["book"].ListenCount != 6720 || books["book"].TotalTime != 403200 {
+				t.Fatalf("unexpected aggregates: books=%+v invalid=%d requests=%d err=%v", books, invalid, requests.Load(), err)
 			}
 		})
 	}
 }
 
-func TestLeaderboardBooksDiscardsPartialOrStalledHistory(t *testing.T) {
-	for _, failure := range []string{"later_page_fails", "repeated_page", "missing_sessions"} {
-		t.Run(failure, func(t *testing.T) {
-			var requests atomic.Int64
-			bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {
-				page := requests.Add(1) - 1
-				if page > 2 {
-					t.Error("pagination did not stop")
-					w.WriteHeader(500)
-					return
-				}
-				if failure == "later_page_fails" && page >= 1 {
-					w.WriteHeader(503)
-					return
-				}
-				if failure == "missing_sessions" {
-					fmt.Fprint(w, `{}`)
-					return
-				}
-				sessions := make([]map[string]any, 100)
-				for i := range sessions {
-					sessions[i] = map[string]any{"id": fmt.Sprint(i), "date": "2026-11-13", "timeListening": 60, "mediaMetadata": map[string]string{"title": "partial book"}}
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"sessions": sessions})
-			})
-			books, invalid, err := fetchLeaderboardBookStats("abs1", "monthly", nil, "2026-11")
-			if err == nil || books != nil || invalid != 0 {
-				t.Fatalf("incomplete history escaped: books=%+v err=%v", books, err)
-			}
-		})
-	}
-}
-
-func TestDailyLeaderboardFiltersDatesBeforeValidatingSeconds(t *testing.T) {
+func TestLeaderboardBooksRetriesTemporaryFailure(t *testing.T) {
 	var requests atomic.Int64
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if requests.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		fmt.Fprint(w, `{"sessions":[
-			{"id":"old-negative","date":"2026-11-16","timeListening":-118.799,"mediaMetadata":{"title":"older book"}},
-			{"id":"old-malformed","date":"2026-11-23","timeListening":{},"mediaMetadata":{"title":"older book"}},
-			{"id":"today","date":"2026-11-25","timeListening":7200,"mediaMetadata":{"title":"today's book"}},
-			{"id":"invalid","date":"2026-11-24","timeListening":-10,"mediaMetadata":{"title":"yesterday's book"}},
-			{"id":"invalid","date":"2026-11-24","timeListening":-10,"mediaMetadata":{"title":"yesterday's book"}},
-			{"id":"valid","date":"2026-11-24","timeListening":600,"mediaMetadata":{"title":"yesterday's book"}}
-		]}`)
+		fmt.Fprint(w, `{"books":[],"invalidSessions":0}`)
 	})
-
-	books, invalid, err := fetchLeaderboardBookStats("abs1", "daily", map[string]bool{"2026-11-24": true}, "")
-	if err != nil {
-		t.Fatal(err)
+	books, invalid, err := fetchLeaderboardBookStats("abs1", "2026-11-29", "2026-11-30")
+	if err != nil || books == nil || len(books) != 0 || invalid != 0 || requests.Load() != 2 {
+		t.Fatalf("books=%+v invalid=%d requests=%d err=%v", books, invalid, requests.Load(), err)
 	}
-	book := books["yesterday's book"]
-	if len(books) != 1 || book == nil || book.ListenCount != 1 || book.TotalTime != 600 || invalid != 1 || requests.Load() != 2 {
-		t.Fatalf("wrong daily book totals or retry: books=%v yesterday=%+v invalid=%d requests=%d", books, book, invalid, requests.Load())
+}
+
+func TestLeaderboardBooksRejectsMissingOrInvalidAggregatesWithoutFallback(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		code int
+		body string
+	}{
+		{"missing route", 404, ""},
+		{"missing books", 200, `{"invalidSessions":0}`},
+		{"missing invalid count", 200, `{"books":[]}`},
+		{"invalid seconds", 200, `{"books":[{"title":"book","listenCount":1,"totalTime":-1}],"invalidSessions":0}`},
+		{"duplicate title", 200, `{"books":[{"title":"book","listenCount":1,"totalTime":60},{"title":"book","listenCount":1,"totalTime":60}],"invalidSessions":0}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requests atomic.Int64
+			bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path != "/api/users/abs1/listening-books" {
+					t.Errorf("unexpected fallback: %s", r.URL)
+				}
+				w.WriteHeader(test.code)
+				fmt.Fprint(w, test.body)
+			})
+			books, invalid, err := fetchLeaderboardBookStats("abs1", "2026-11-29", "2026-11-30")
+			if err == nil || books != nil || invalid != 0 || requests.Load() != 1 {
+				t.Fatalf("books=%+v invalid=%d requests=%d err=%v", books, invalid, requests.Load(), err)
+			}
+		})
 	}
 }

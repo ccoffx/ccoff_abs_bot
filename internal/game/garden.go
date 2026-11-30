@@ -1201,7 +1201,7 @@ func gardenPlantSeed(userID int64, plotNo int, seedKey string) error {
 	if !ok {
 		return storage.ErrGardenSeedUnknown
 	}
-	return gardenPlantTransaction(func(tx *gorm.DB) error {
+	return storage.RetrySQLiteTransaction(storage.DB, func(tx *gorm.DB) error {
 		var plot model.GardenPlot
 		if err := tx.Where("user_id = ? AND plot_no = ?", userID, plotNo).First(&plot).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

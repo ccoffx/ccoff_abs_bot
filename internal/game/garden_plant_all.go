@@ -9,7 +9,6 @@ import (
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
-	"github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 
 	"ccoff-abs-bot/internal/model"
@@ -35,22 +34,6 @@ func gardenEmptyPlots(tx *gorm.DB, userID int64) ([]model.GardenPlot, error) {
 	return plots, err
 }
 
-// Retry the entire planting transaction with a fresh SQLite snapshot. Retrying
-// just the write cannot recover a deferred transaction's stale read snapshot.
-// The callback must only change database state and reset any captured result.
-func gardenPlantTransaction(fn func(*gorm.DB) error) error {
-	const attempts = 8
-	for attempt := 0; ; attempt++ {
-		err := storage.DB.Transaction(fn)
-		var sqliteErr sqlite3.Error
-		if err == nil || attempt == attempts-1 || !errors.As(err, &sqliteErr) ||
-			(sqliteErr.Code != sqlite3.ErrBusy && sqliteErr.Code != sqlite3.ErrLocked) {
-			return err
-		}
-		time.Sleep(5 * time.Millisecond * time.Duration(1<<min(attempt, 4)))
-	}
-}
-
 type gardenPlantAllResult struct {
 	HerbName  string
 	PlotNos   []int
@@ -72,7 +55,7 @@ func gardenPlantAll(userID int64, seedKey string) (gardenPlantAllResult, error) 
 	if !ok {
 		return result, storage.ErrGardenSeedUnknown
 	}
-	err := gardenPlantTransaction(func(tx *gorm.DB) error {
+	err := storage.RetrySQLiteTransaction(storage.DB, func(tx *gorm.DB) error {
 		result = gardenPlantAllResult{}
 		plots, err := gardenEmptyPlots(tx, userID)
 		if err != nil {

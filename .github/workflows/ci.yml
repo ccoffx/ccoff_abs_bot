@@ -33,6 +33,11 @@ jobs:
       - run: go test ./...
       - run: go test -race ./...
       - run: go vet ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Audiobookshelf statistics integration
+        run: node --test scripts/audiobookshelf/listening-days.test.cjs
       - name: Deployment failure and rollback rehearsal
         run: python3 scripts/test_deploy.py
       - name: Release promotion failure and retry rehearsal

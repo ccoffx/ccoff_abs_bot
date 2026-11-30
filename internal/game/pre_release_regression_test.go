@@ -16,6 +16,7 @@ import (
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 )
 
@@ -54,6 +55,38 @@ func setupSectRegressionTest(t *testing.T) *tgbotapi.BotAPI {
 		t.Fatal(err)
 	}
 	return bot
+}
+
+func TestSectWeeklySettlementRetriesBusyWithoutDuplicateRewards(t *testing.T) {
+	setupSectRegressionTest(t)
+	db := storage.DB
+	contributionMust(t, db.AutoMigrate(&model.SectDailyTaskClaim{}, &model.SectWeeklyTaskSettlement{}, &model.SignInLog{}))
+	contributionMust(t, db.Model(&model.SectMember{}).Where("user_id = ?", 1).Update("role", SectRoleOwner).Error)
+	now := time.Date(2026, 11, 30, 8, 0, 0, 0, storage.DailyOperationsLocation)
+	contributionMust(t, db.Create(&model.DailyListeningStat{UserID: 1, DayKey: SectWeekKey(now), EffectiveHours: SectWeeklyListenHourTarget}).Error)
+	var before, after model.Sect
+	contributionMust(t, db.First(&before, 1).Error)
+	logInserts := 0
+	contributionMust(t, db.Callback().Create().Before("gorm:create").Register("test:weekly_settlement_lock", func(tx *gorm.DB) {
+		if tx.Statement.Table == "sect_contribution_logs" {
+			logInserts++
+			if logInserts == 2 {
+				tx.AddError(sqlite3.Error{Code: sqlite3.ErrBusy, ExtendedCode: sqlite3.ErrBusySnapshot})
+			}
+		}
+	}))
+
+	result, err := settleSectWeeklyTaskReward(now, 1, "owner", true)
+	if err != nil || result.Reward.Funds <= 0 || result.Reward.Prestige <= 0 {
+		t.Fatalf("settlement=%+v err=%v", result, err)
+	}
+	contributionMust(t, db.First(&after, 1).Error)
+	var settlements, logs int64
+	contributionMust(t, db.Model(&model.SectWeeklyTaskSettlement{}).Count(&settlements).Error)
+	contributionMust(t, db.Model(&model.SectContributionLog{}).Where("ref_id = ?", SectWeekKey(now)).Count(&logs).Error)
+	if logInserts != 4 || settlements != 1 || logs != 2 || after.Funds-before.Funds != result.Reward.Funds || after.Prestige-before.Prestige != result.Reward.Prestige {
+		t.Fatalf("inserts=%d settlements=%d logs=%d funds delta=%d prestige delta=%d", logInserts, settlements, logs, after.Funds-before.Funds, after.Prestige-before.Prestige)
+	}
 }
 
 func TestSectRenewMustNotEnableAdministratorBannedABS(t *testing.T) {

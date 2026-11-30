@@ -477,7 +477,7 @@ func autoSettleSectWeeklyTaskRewards(bot *tgbotapi.BotAPI, targetWeek time.Time)
 	failed := 0
 	for _, sect := range sects {
 		var result game.SectWeeklyTaskSettlementResult
-		err := storage.DB.Transaction(func(tx *gorm.DB) error {
+		err := storage.RetrySQLiteTransaction(storage.DB, func(tx *gorm.DB) error {
 			return game.SettleSectWeeklyTaskRewardForSectTx(tx, int64(sect.ID), targetWeek, 0, "系统自动结算", &result)
 		})
 		if err != nil {

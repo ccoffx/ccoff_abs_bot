@@ -162,3 +162,33 @@ func TestListeningDaysPreflight(t *testing.T) {
 		})
 	}
 }
+
+func TestListeningBooksPreflight(t *testing.T) {
+	now := time.Date(2026, 11, 28, 16, 30, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name, body, wantError string
+		status                int
+	}{
+		{"valid empty window", `{"books":[],"invalidSessions":0}`, "", http.StatusOK},
+		{"incomplete data", `{"books":[]}`, "invalid listening-books response", http.StatusOK},
+		{"missing route", "", "HTTP 404", http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/users/template/listening-books" ||
+					r.URL.Query().Get("start") != "2026-11-28" || r.URL.Query().Get("end") != "2026-11-29" ||
+					r.Header.Get("Authorization") != "Bearer test-token" {
+					t.Errorf("unexpected preflight request: %s %s", r.Method, r.URL)
+				}
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			client := &abs.AbsClient{BaseURL: server.URL, Token: "test-token", HttpClient: server.Client()}
+			err := checkListeningBooksEndpoint(client, "template", now)
+			if test.wantError == "" && err != nil || test.wantError != "" && (err == nil || !strings.Contains(err.Error(), test.wantError)) {
+				t.Fatalf("want %q, got %v", test.wantError, err)
+			}
+		})
+	}
+}

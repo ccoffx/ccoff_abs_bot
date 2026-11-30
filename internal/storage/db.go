@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattn/go-sqlite3"
 	cache "github.com/patrickmn/go-cache"
 	"gorm.io/gorm"
 
@@ -22,6 +24,21 @@ const RedPacketWorldBossEffectiveClaimVersion = 1
 var DB *gorm.DB
 
 var GoCacheInstance *cache.Cache
+
+// RetrySQLiteTransaction restarts the full transaction with a fresh snapshot on lock contention.
+// The callback must not perform side effects outside the transaction.
+func RetrySQLiteTransaction(db *gorm.DB, fn func(*gorm.DB) error) error {
+	const attempts = 8
+	for attempt := 0; ; attempt++ {
+		err := db.Transaction(fn)
+		var sqliteErr sqlite3.Error
+		if err == nil || attempt == attempts-1 || !errors.As(err, &sqliteErr) ||
+			(sqliteErr.Code != sqlite3.ErrBusy && sqliteErr.Code != sqlite3.ErrLocked) {
+			return err
+		}
+		time.Sleep(5 * time.Millisecond * time.Duration(1<<min(attempt, 4)))
+	}
+}
 
 func EnsureSQLiteDatabaseDir(dsn string) {
 	dir := SqliteDatabaseDir(dsn)
