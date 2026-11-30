@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattn/go-sqlite3"
@@ -25,12 +26,14 @@ var DB *gorm.DB
 
 var GoCacheInstance *cache.Cache
 
+var sqliteWriteTransactionMu sync.Mutex
+
 // RetrySQLiteTransaction restarts the full transaction with a fresh snapshot on lock contention.
 // The callback must not perform side effects outside the transaction.
 func RetrySQLiteTransaction(db *gorm.DB, fn func(*gorm.DB) error) error {
 	const attempts = 8
 	for attempt := 0; ; attempt++ {
-		err := db.Transaction(fn)
+		err := runSQLiteWriteTransaction(db, fn)
 		var sqliteErr sqlite3.Error
 		if err == nil || attempt == attempts-1 || !errors.As(err, &sqliteErr) ||
 			(sqliteErr.Code != sqlite3.ErrBusy && sqliteErr.Code != sqlite3.ErrLocked) {
@@ -38,6 +41,12 @@ func RetrySQLiteTransaction(db *gorm.DB, fn func(*gorm.DB) error) error {
 		}
 		time.Sleep(5 * time.Millisecond * time.Duration(1<<min(attempt, 4)))
 	}
+}
+
+func runSQLiteWriteTransaction(db *gorm.DB, fn func(*gorm.DB) error) error {
+	sqliteWriteTransactionMu.Lock()
+	defer sqliteWriteTransactionMu.Unlock()
+	return db.Transaction(fn)
 }
 
 func EnsureSQLiteDatabaseDir(dsn string) {

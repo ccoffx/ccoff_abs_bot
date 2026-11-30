@@ -202,7 +202,7 @@ func TestGardenPlantAllConcurrentDifferentUsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	sqlDB.SetMaxOpenConns(10)
-	const users = 12
+	const users = 24
 	for id := int64(1); id <= users; id++ {
 		for no := 1; no <= 6; no++ {
 			if err := db.Create(&model.GardenPlot{UserID: id, PlotNo: no}).Error; err != nil {
