@@ -1,10 +1,8 @@
 package game
 
 import (
-	"fmt"
 	"math"
 	"testing"
-	"time"
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
@@ -64,21 +62,5 @@ func TestCultivationHistoryUsesBoundedQueriesAndRetainsCorrections(t *testing.T)
 	contributionMust(t, storage.DB.First(&corrected, stats[0].ID).Error)
 	if math.Abs(corrected.SpiritFireHours-.4) > 1e-9 || math.Abs(corrected.SectOwnerBonusHours-.096) > 1e-9 || corrected.BaseCultivationHours != 3.2 {
 		t.Fatalf("historical correction lost components: %+v", corrected)
-	}
-}
-
-func BenchmarkDailyListeningValidationHistory(b *testing.B) {
-	now := time.Date(2026, 11, 17, 12, 0, 0, 0, storage.DailyOperationsLocation)
-	days := make(map[string]float64, 730)
-	sessions := make([]absListeningSession, 730)
-	for i := range sessions {
-		start := now.AddDate(0, 0, -i-1)
-		day := SectDayKey(start)
-		days[day] = 3600
-		sessions[i] = absListeningSession{SessionKey: fmt.Sprint(i), DateKey: day, StartedAt: start, UpdatedAt: start.Add(time.Hour), ListeningSeconds: 3600, HasListeningTime: true}
-	}
-	b.ResetTimer()
-	for b.Loop() {
-		validateDailyListeningCredit(days, days, sessions, now)
 	}
 }

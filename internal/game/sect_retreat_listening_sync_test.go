@@ -23,8 +23,6 @@ func setupRetreatListeningSync(t *testing.T) (model.SectCaveRetreat, time.Time) 
 	retreat := model.SectCaveRetreat{UserID: 1, StartAt: start, EndAt: start.Add(2 * time.Hour), BaseRawSeconds: 14400, Status: "expired"}
 	contributionMust(t, storage.DB.Create(&retreat).Error)
 	writeOfficial(t, map[string]float64{SectDayKey(start): 21600})
-	// Reproduce the production state: the one-time history scan has finished.
-	contributionMust(t, storage.DB.Create(&model.ABSCrossDaySessionScanCursor{UserID: 1, AbsUserID: "abs1", Completed: true, DailyValidationVersion: dailyListeningValidationVersion}).Error)
 	return retreat, now
 }
 
@@ -35,7 +33,7 @@ func retreatListeningSyncStat(t *testing.T, retreat model.SectCaveRetreat) model
 	return saved
 }
 
-func TestRetreatListeningSyncAfterHistoryCompleted(t *testing.T) {
+func TestRetreatListeningSyncWithoutHistoryCursor(t *testing.T) {
 	retreat, now := setupRetreatListeningSync(t)
 	requests := 0
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {

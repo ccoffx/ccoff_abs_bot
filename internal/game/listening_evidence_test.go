@@ -13,6 +13,7 @@ import (
 	"ccoff-abs-bot/internal/abs"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
+	"gorm.io/gorm"
 )
 
 func TestGuaranteedPlaybackWindowBounds(t *testing.T) {
@@ -63,15 +64,10 @@ func TestRewardPlaybackWindowClockSkew(t *testing.T) {
 	}
 }
 
-func TestListeningAbuseDoesNotUseToleratedClockSkew(t *testing.T) {
-	start, _ := time.Parse(time.RFC3339, "2026-11-07T13:00:00+08:00")
-	session := absListeningSession{SessionKey: "skewed", StartedAt: start, UpdatedAt: start.Add(2 * time.Hour), ListeningSeconds: 7219, HasListeningTime: true}
-	if seconds := guaranteedSessionSeconds(session, start, session.UpdatedAt); seconds != 0 {
-		t.Fatalf("client clock skew became strict evidence: %f", seconds)
-	}
-	if days := listeningAbuseProvenDays([]absListeningSession{session}, []string{SectDayKey(start)}); len(days) != 0 {
-		t.Fatalf("client clock skew became penalty evidence: %v", days)
-	}
+func recordSectRetreatListeningSessions(userID int64, absUserID string, incoming []absListeningSession) error {
+	return storage.DB.Transaction(func(tx *gorm.DB) error {
+		return recordSectRetreatListeningSessionsInTx(tx, userID, absUserID, incoming)
+	})
 }
 
 func TestRetreatIgnoresLatePlaybackAndPersistsProvenEvidence(t *testing.T) {

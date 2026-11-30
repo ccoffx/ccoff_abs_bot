@@ -238,27 +238,6 @@ func cultivationContributionHighWater(hours float64) float64 {
 	return math.Max(hours, math.Floor(hours+cultivationHoursEpsilon))
 }
 
-// persistCultivationAudioTime 只更新 total_audio_time 列。
-// 听书时长同步多由后台批量任务触发（不持用户级锁），必须避免全行
-// DB.Save(cul) 用陈旧快照覆盖用户并发突破写入的 major_realm /
-// minor_realm / consolidate_until / tribulation_fails / pill_audio_time。
-func persistCultivationAudioTime(userID int64, totalAudioTime float64) {
-	if userID == 0 {
-		return
-	}
-	if totalAudioTime < 0 {
-		totalAudioTime = 0
-	}
-	res := storage.DB.Model(&model.Cultivation{}).
-		Where("user_id = ?", userID).
-		UpdateColumn("total_audio_time", totalAudioTime)
-	if res.Error != nil {
-		log.Printf("⚠️ 更新累计听书时长失败: user=%d err=%s", userID, textfmt.FormatPlainError(res.Error))
-	} else if res.RowsAffected == 0 {
-		log.Printf("⚠️ 更新累计听书时长未命中: user=%d total_audio_time=%.2f", userID, totalAudioTime)
-	}
-}
-
 type BreakthroughSetting struct {
 	FromMajorRealm int
 	ToMajorRealm   int

@@ -57,14 +57,6 @@ var UserSessions sync.Map
 
 var SweeperOnce sync.Once
 
-var groupMemberCache sync.Map
-
-const (
-	groupMemberPositiveTTL = 5 * time.Minute
-	groupMemberNegativeTTL = 1 * time.Minute
-	groupMemberFreshTTL    = 30 * time.Second
-)
-
 func GetSession(userID int64) *SessionState {
 	val, _ := UserSessions.LoadOrStore(userID, &SessionState{
 		step:      "IDLE",

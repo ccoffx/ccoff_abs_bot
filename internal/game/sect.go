@@ -3335,101 +3335,6 @@ func cappedListeningSeconds(seconds float64) float64 {
 	return seconds
 }
 
-func recordDailyListeningStatsFromABSDays(userID int64, absUserID string, days map[string]float64, fetchedAt time.Time) error {
-	listeningRefreshMu.RLock()
-	defer listeningRefreshMu.RUnlock()
-	return recordDailyListeningStatsFromABSDaysUnlocked(userID, absUserID, days, fetchedAt)
-}
-
-// Callers must hold listeningRefreshMu from before the ABS request through
-// persistence. Do not acquire a second read lock: a queued batch writer would
-// block recursive RLock calls while waiting for the caller's first read lock.
-func recordDailyListeningStatsFromABSDaysUnlocked(userID int64, absUserID string, days map[string]float64, fetchedAt time.Time) error {
-	_, err := recordOfficialDailyListeningStats(userID, absUserID, days, fetchedAt)
-	return err
-}
-
-// Do not replace an already corrected day with source-day totals when session
-// data is unavailable or comes from a different ABS snapshot.
-func prepareDailyListeningDaysChecked(userID int64, absUserID string, days map[string]float64, fetchedAt time.Time) (map[string]float64, map[string]bool, []absListeningSession, *dailyListeningValidation, error) {
-	if days == nil || abs.DefaultClient == nil || strings.TrimSpace(absUserID) == "" {
-		return nil, nil, nil, nil, fmt.Errorf("ABS_CROSS_DAY_NOT_READY")
-	}
-	startedAt := time.Now()
-	snapshot, err := fetchABSCrossDayListeningSessions(absUserID)
-	sessions := snapshot.Sessions
-	if err != nil {
-		logDailyListeningObservation(userID, absUserID, days, nil, nil, sessions, startedAt, fetchedAt, err)
-		return nil, nil, nil, nil, err
-	}
-	persistedSessions, err := persistAndLoadABSCrossDaySessions(userID, absUserID, days, snapshot)
-	if err != nil {
-		scheduleABSListeningSnapshotRepair(userID, absUserID, snapshot, err)
-		logDailyListeningObservation(userID, absUserID, days, nil, nil, sessions, startedAt, fetchedAt, err)
-		return nil, nil, nil, nil, err
-	}
-	if err := validateABSCrossDaySnapshot(days, persistedSessions); err != nil {
-		if scheduleErr := scheduleABSCrossDayReconciliation(userID, absUserID, days, snapshot, persistedSessions); scheduleErr != nil {
-			log.Printf("ABS cross-day reconciliation schedule failed: user=%d err=%s", userID, textfmt.FormatPlainError(scheduleErr))
-		}
-		logDailyListeningObservation(userID, absUserID, days, nil, nil, sessions, startedAt, fetchedAt, err)
-		return nil, nil, sessions, nil, err
-	}
-	adjusted, corrected := rebalanceABSDaysForCrossDaySessions(days, persistedSessions)
-	validationSessions, err := loadDailyListeningValidationSessions(userID, absUserID, snapshot, persistedSessions)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-	validationErr := validateABSCrossDaySnapshot(days, latestDailyListeningSessions(validationSessions))
-	if evidence := missingABSListeningSessionEvidence(days, snapshot, validationSessions); len(evidence.MissingSessions) > 0 {
-		if err := scheduleABSCrossDayReconciliation(userID, absUserID, days, snapshot, validationSessions); err != nil {
-			return nil, nil, nil, nil, err
-		}
-		// Keep the source-budget error for evidence-only abuse scans while
-		// historical omissions are reconciled. Daily credit remains blocked.
-		if validationErr == nil {
-			validationErr = fmt.Errorf("ABS_DAILY_HISTORY_SNAPSHOT_MISMATCH")
-		}
-	}
-	// Same-day observations must agree with the source-day budget too. Never
-	// truncate an individual session before deduplication to fit an older total.
-	if validationErr != nil {
-		// Missing source-day totals must not discard current session proof
-		// needed by the evidence-only abuse scan.
-		return nil, nil, sessions, nil, validationErr
-	}
-	if err := validateABSListeningSourceRemainders(userID, absUserID, days, validationSessions); err != nil {
-		scheduleABSListeningSnapshotRepair(userID, absUserID, snapshot, err)
-		return nil, nil, nil, nil, err
-	}
-	// Validation can credit physical dates absent from both the official days
-	// and AllocationJSON (for example, an overstated uncertain session). Always
-	// recompute cached dates for this binding, including after the session is
-	// cleared or its timestamps change, so omitted dates cannot retain credit.
-	var recordedDays []string
-	if err := storage.DB.Model(&model.DailyListeningStat{}).
-		Where("user_id = ? AND abs_user_id = ?", userID, strings.TrimSpace(absUserID)).
-		Pluck("day_key", &recordedDays).Error; err != nil {
-		return nil, nil, nil, nil, err
-	}
-	for _, day := range recordedDays {
-		if _, exists := adjusted[day]; !exists {
-			adjusted[day] = 0
-		}
-	}
-	validation := validateDailyListeningCredit(days, adjusted, validationSessions, time.Now())
-	for day := range validation.Seconds {
-		if _, exists := adjusted[day]; !exists {
-			adjusted[day] = 0
-		}
-	}
-	logDailyListeningObservation(userID, absUserID, days, adjusted, corrected, sessions, startedAt, fetchedAt, nil)
-	if err := recordSectRetreatListeningSessions(userID, absUserID, sessions); err != nil {
-		return nil, nil, nil, nil, err
-	}
-	return adjusted, corrected, sessions, validation, nil
-}
-
 func buildOfficialDailyListeningRecords(userID int64, absUserID string, days map[string]float64, fetchedAt, recordedAt time.Time) []model.DailyListeningStat {
 	if userID == 0 {
 		return nil
@@ -3664,10 +3569,6 @@ func fetchDailyListeningStatsFromABSUnlocked(userID int64, absUserID string, for
 }
 
 func refreshSectMembersDailyListeningStats(sectID int64, limit int) int {
-	return refreshSectMembersDailyListeningStatsWithOptions(sectID, limit, false)
-}
-
-func refreshSectMembersDailyListeningStatsWithOptions(sectID int64, limit int, force bool) int {
 	if storage.DB == nil || abs.DefaultClient == nil || sectID == 0 {
 		return 0
 	}
@@ -3688,7 +3589,7 @@ func refreshSectMembersDailyListeningStatsWithOptions(sectID int64, limit int, f
 
 	success := 0
 	for _, u := range users {
-		if _, ok := refreshDailyListeningStatsFromABS(u.TelegramID, u.AbsUserID, force); ok {
+		if _, ok := refreshDailyListeningStatsFromABS(u.TelegramID, u.AbsUserID, true); ok {
 			if _, syncOK := syncCultivationFromDailyListeningStats(u.TelegramID); !syncOK {
 				continue
 			}

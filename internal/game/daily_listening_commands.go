@@ -308,7 +308,7 @@ func handleRefreshSectDailyListeningStatsCommand(bot *tgbotapi.BotAPI, msg *tgbo
 			telegram.ReplyText(bot, msg.Chat.ID, "❌ 宗门刷新权限已变化，任务已取消。")
 			return
 		}
-		count := refreshSectMembersDailyListeningStatsWithOptions(member.SectID, 100, true)
+		count := refreshSectMembersDailyListeningStats(member.SectID, 100)
 		telegram.ReplyText(bot, msg.Chat.ID, fmt.Sprintf("✅ 宗门净修为后台刷新完成：成功 `%d` 名成员。", count))
 	})
 	replyBackgroundSubmission(bot, msg.Chat.ID, result, "宗门净修为刷新")

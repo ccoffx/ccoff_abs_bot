@@ -64,19 +64,6 @@ func StartMessageSweeper(bot *tgbotapi.BotAPI) {
 			time.Sleep(1 * time.Hour)
 			now := time.Now()
 
-			// 清理过期的群成员鉴权缓存
-			groupMemberCache.Range(func(key, value interface{}) bool {
-				if entry, ok := value.(*groupMemberCacheEntry); ok {
-					if now.After(entry.expireAt) {
-						groupMemberCache.CompareAndDelete(key, value)
-					}
-				} else {
-					// 清理类型异常的缓存数据
-					groupMemberCache.CompareAndDelete(key, value)
-				}
-				return true
-			})
-
 			sweepIdleSessions(now)
 			sweepIdleUserLocks(now)
 		}

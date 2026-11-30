@@ -7,10 +7,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// ABSCrossDaySessionScanCursor records progressive historical scanning. A
-// batch is bounded, but there is deliberately no total page limit: the cursor
-// resumes until ABS returns a short page, so histories deeper than 500 sessions
-// are eventually observed without blocking normal requests.
+// ABSCrossDaySessionScanCursor retains the retired scan table for existing
+// account maintenance. No background worker consumes these cursors.
 type ABSCrossDaySessionScanCursor struct {
 	ID        uint `gorm:"primaryKey"`
 	CreatedAt time.Time
@@ -28,13 +26,9 @@ type ABSCrossDaySessionScanCursor struct {
 	NextRetryAt      *time.Time `gorm:"index"`
 	LastErrorCode    string
 
-	// A repair scan confirms missing historical sessions without lifting the
-	// normal five-page request limit. Evidence and page advancement commit together.
-	ReconcileStartedAt     *time.Time
-	ReconcileEvidenceJSON  string
-	DailyValidationVersion int
-	// Only reductions are deferred; additions still commit page by page. Pending
-	// observations retain their original timestamps across restarts and retries.
+	ReconcileStartedAt      *time.Time
+	ReconcileEvidenceJSON   string
+	DailyValidationVersion  int
 	PendingObservationsJSON string
 }
 
@@ -42,6 +36,7 @@ func (ABSCrossDaySessionScanCursor) TableName() string {
 	return "abs_cross_day_session_scan_cursors"
 }
 
+// ABSCrossDaySessionAdjustment retains retired observations for account maintenance.
 type ABSCrossDaySessionAdjustment struct {
 	ID        uint `gorm:"primaryKey"`
 	CreatedAt time.Time

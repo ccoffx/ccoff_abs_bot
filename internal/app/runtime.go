@@ -143,7 +143,6 @@ func run(loadConfig func()) {
 	}
 
 	abs.DefaultClient = abs.NewAbsClient()
-	game.StartABSCrossDaySessionBackfill()
 	books.StartBookLibraryEventCollector()
 
 	telegramClient := newTelegramHTTPClient()

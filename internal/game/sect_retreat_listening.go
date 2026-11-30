@@ -40,14 +40,6 @@ func decodeSectRetreatEvidence(retreat model.SectCaveRetreat) (sectRetreatListen
 // Observations may arrive after the retreat ends: only playback lower bounds
 // inside its fixed window, with bounded client clock skew, earn a bonus.
 // Session identity prevents refreshes and pagination from awarding it twice.
-func recordSectRetreatListeningSessions(userID int64, absUserID string, incoming []absListeningSession) error {
-	return storage.DB.Transaction(func(tx *gorm.DB) error {
-		return recordSectRetreatListeningSessionsInTx(tx, userID, absUserID, incoming)
-	})
-}
-
-// Historical scanning shares this transaction with cross-day observations and
-// cursor advancement: a page is never marked consumed before its evidence is saved.
 func recordSectRetreatListeningSessionsInTx(tx *gorm.DB, userID int64, absUserID string, incoming []absListeningSession) error {
 	if err := lockCurrentListeningBindingInTx(tx, userID, absUserID); err != nil {
 		return err

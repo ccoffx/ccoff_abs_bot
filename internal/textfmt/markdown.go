@@ -25,16 +25,6 @@ func EscapeMarkdownPreservingEscapes(text string) string {
 	return b.String()
 }
 
-func TelegramUsernameMentionMarkdown(username string) string {
-	username = strings.TrimSpace(username)
-	username = strings.TrimPrefix(username, "@")
-	username = strings.TrimSpace(username)
-	if username == "" {
-		return ""
-	}
-	return "@" + EscapeMarkdown(username)
-}
-
 func InventoryItemMarkdownName(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if ContainsDisallowedControl(string(r), false) {

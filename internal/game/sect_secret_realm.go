@@ -2226,16 +2226,6 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 	))
 }
 
-func getSectSecretRealmListeningSnapshot(absUserID string) (sectSecretRealmListeningSnapshot, error) {
-	if absUserID == "" {
-		return sectSecretRealmListeningSnapshot{}, storage.ErrAbsUserIDEmpty
-	}
-
-	// Entry requires a current baseline, otherwise playback before joining could
-	// be counted as activity progress. Live/final updates have their own fallback.
-	return fetchSectSecretRealmListeningSnapshotFromABS(absUserID)
-}
-
 // freshSectSecretRealmSnapshotFromLocalDailyStats 复用宗门任务路径的 10 分钟新鲜度口径
 // （dailyListeningABSFetchMinInterval），用本地每日统计汇总出与 ABS 直读同语义的快照。
 func freshSectSecretRealmSnapshotFromLocalDailyStats(absUserID string) (sectSecretRealmListeningSnapshot, bool) {

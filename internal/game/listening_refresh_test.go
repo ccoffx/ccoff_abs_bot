@@ -81,41 +81,6 @@ func TestListeningBatchIsolatesConcurrentPersonalRefreshUntilPublication(t *test
 	}
 }
 
-func TestListeningReportWriteWaitsForBatch(t *testing.T) {
-	// Report/secret-realm paths receive ABS days externally rather than going
-	// through refreshDailyListeningStatsFromABS. They must obey the same barrier.
-	listeningRefreshMu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			listeningRefreshMu.Unlock()
-		}
-	}()
-	started := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		close(started)
-		done <- recordDailyListeningStatsFromABSDays(1, "abs1", nil, time.Now())
-	}()
-	<-started
-	select {
-	case <-done:
-		t.Fatal("report write bypassed the active batch")
-	case <-time.After(50 * time.Millisecond):
-	}
-	listeningRefreshMu.Unlock()
-	locked = false
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("invalid payload unexpectedly succeeded")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("report write did not resume after the batch")
-	}
-
-}
-
 func TestListeningBatchPublishesOnlyAfterAllAccountsSucceed(t *testing.T) {
 	setupRetreatBackfillDB(t)
 	if err := storage.DB.AutoMigrate(&model.Cultivation{}, &model.CultivationUpgradeEvent{}, &model.SectMember{}, &model.Sect{}, &model.RankTitleHolder{}, &model.RankTitleHistory{}, &model.TitleEquipment{}, &model.WorldBossEvent{}, &model.WorldBossParticipant{}, &model.GardenPlanting{}, &model.GardenAlchemyRecord{}); err != nil {

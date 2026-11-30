@@ -17,35 +17,6 @@ type officialListeningStats struct {
 	Days map[string]float64
 }
 
-// Decode all ordinary daily inputs consistently before any caller can write
-// them. JSON null is unknown data, not a numeric correction to zero.
-func parseOfficialListeningStats(body []byte) (officialListeningStats, error) {
-	var wire struct {
-		Days map[string]json.RawMessage `json:"days"`
-	}
-	if err := json.Unmarshal(body, &wire); err != nil {
-		return officialListeningStats{}, err
-	}
-	if wire.Days == nil {
-		return officialListeningStats{}, fmt.Errorf("ABS_LISTENING_DAYS_MISSING")
-	}
-	stats := officialListeningStats{Days: make(map[string]float64, len(wire.Days))}
-	for day, value := range wire.Days {
-		if strings.TrimSpace(string(value)) == "null" {
-			return officialListeningStats{}, fmt.Errorf("ABS_DAILY_NULL_VALUE: %s", day)
-		}
-		var seconds float64
-		if err := json.Unmarshal(value, &seconds); err != nil {
-			return officialListeningStats{}, fmt.Errorf("ABS_DAILY_INVALID_VALUE: %s: %w", day, err)
-		}
-		if !validDailyListeningDayKey(day) || seconds < 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
-			return officialListeningStats{}, fmt.Errorf("ABS_DAILY_INVALID_VALUE: %s", day)
-		}
-		stats.Days[day] = seconds
-	}
-	return stats, nil
-}
-
 type officialListeningInput struct {
 	Raw    float64 `json:"r"`
 	Credit float64 `json:"c"`
@@ -54,16 +25,6 @@ type officialListeningInput struct {
 type officialListeningInputCache struct {
 	Version int                               `json:"v"`
 	Days    map[string]officialListeningInput `json:"days"`
-}
-
-// Ordinary cultivation deliberately trusts ABS calendar totals. Session evidence
-// remains independent, for abuse and retreat windows only.
-func recordOfficialDailyListeningStats(userID int64, absID string, days map[string]float64, fetchedAt time.Time) (map[string]float64, error) {
-	return recordOfficialDailyListeningStatsAt(userID, absID, days, fetchedAt, time.Now())
-}
-
-func recordOfficialDailyListeningStatsAt(userID int64, absID string, days map[string]float64, fetchedAt, now time.Time) (map[string]float64, error) {
-	return recordListeningDays(userID, absID, days, fetchedAt, now, false)
 }
 
 func recordCurrentListeningDay(userID int64, absID string, seconds float64, fetchedAt time.Time) (map[string]float64, error) {
@@ -271,7 +232,7 @@ func recordListeningDays(userID int64, absID string, days map[string]float64, fe
 	if err != nil {
 		return nil, err
 	}
-	logDailyListeningWrite(userID, absID, previous, written, fetchedAt, false)
+	logDailyListeningWrite(userID, absID, previous, written, fetchedAt)
 	return credited, nil
 }
 

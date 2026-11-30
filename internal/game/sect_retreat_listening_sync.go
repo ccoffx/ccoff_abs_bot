@@ -3,6 +3,7 @@ package game
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,10 +14,15 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	dailyListeningSessionPageSize = 100
+	dailyListeningSessionMaxPages = 5
+)
+
 var sectRetreatListeningSyncMu sync.Mutex
 
 // RunSectRetreatListeningSyncIfNeeded collects proof independently of ordinary
-// daily totals, abuse scans and the one-time historical backfill. Each retreat
+// daily totals and abuse scans. Each retreat
 // gets at most five pages per five minutes, with progress committed per page.
 func RunSectRetreatListeningSyncIfNeeded(now time.Time) error {
 	if !sectRetreatListeningSyncMu.TryLock() {
@@ -74,7 +80,7 @@ func syncSectRetreatListening(retreat model.SectCaveRetreat, absID string, now t
 		startedAt = &now
 	}
 	for fetched := 0; fetched < dailyListeningSessionMaxPages; fetched++ {
-		sessions, count, fetchErr := fetchABSCrossDayListeningSessionPage(absID, page)
+		sessions, count, fetchErr := fetchSectRetreatListeningSessionPage(absID, page)
 		if fetchErr != nil {
 			return fetchErr
 		}
@@ -119,4 +125,42 @@ func syncSectRetreatListening(retreat model.SectCaveRetreat, absID string, now t
 		page++
 	}
 	return nil
+}
+
+func fetchSectRetreatListeningSessionPage(absID string, page int) ([]absListeningSession, int, error) {
+	if abs.DefaultClient == nil || strings.TrimSpace(absID) == "" || page < 0 {
+		return nil, 0, fmt.Errorf("SECT_RETREAT_LISTENING_PAGE_ARGUMENT_INVALID")
+	}
+	body, code, err := abs.DefaultClient.SendRequest("GET", abs.AbsUserListeningSessionsPath(absID, page, dailyListeningSessionPageSize), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if code != 200 {
+		return nil, 0, &abs.AbsAPIError{Operation: "读取 ABS 用户历史会话失败", StatusCode: code, Message: "响应: " + abs.AbsResponseSnippet(body)}
+	}
+	rawSessions, err := parseABSSessionsPayload(body)
+	if err != nil {
+		return nil, 0, err
+	}
+	sessions := make([]absListeningSession, 0, len(rawSessions))
+	seen := make(map[string]struct{}, len(rawSessions))
+	for _, raw := range rawSessions {
+		if !absSessionBelongsToUser(raw, absID) {
+			continue
+		}
+		session, ok := parseABSListeningSession(raw)
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(session.SessionKey)
+		if key == "" {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		sessions = append(sessions, session)
+	}
+	return sessions, len(rawSessions), nil
 }

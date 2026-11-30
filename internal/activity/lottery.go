@@ -1627,12 +1627,6 @@ func sendLotteryPlainText(bot *tgbotapi.BotAPI, chatID int64, text string) error
 	return err
 }
 
-func SendLotteryGroupPlainText(bot *tgbotapi.BotAPI, chatID int64, text string) error {
-	msg := tgbotapi.NewMessage(chatID, text)
-	_, err := telegram.SendAutoDelete(bot, msg)
-	return err
-}
-
 func sendLotteryReplyPlainText(bot *tgbotapi.BotAPI, sourceMsg *tgbotapi.Message, text string) {
 	if bot == nil || sourceMsg == nil || sourceMsg.Chat == nil {
 		return

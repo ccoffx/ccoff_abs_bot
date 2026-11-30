@@ -1089,13 +1089,6 @@ type bookAnnouncementPublishError struct {
 	DeliveryMayHaveSucceeded bool
 }
 
-func (e *bookAnnouncementPublishError) Error() string {
-	if e == nil || e.Err == nil {
-		return ""
-	}
-	return e.Err.Error()
-}
-
 func definiteTelegramRejection(err error) bool {
 	if err == nil {
 		return false

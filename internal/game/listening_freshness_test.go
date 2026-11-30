@@ -196,7 +196,8 @@ func TestFutureListeningTimestampsCanRecover(t *testing.T) {
 	if snapshot.StatsFetchedAt.After(time.Now()) {
 		t.Fatalf("future report timestamp blocked recovery: %+v", snapshot)
 	}
-	contributionMust(t, recordPreparedDailyListeningStats(1, "abs1", map[string]float64{day: 3600}, nil, time.Now()))
+	_, err := recordOfficialDailyListeningStats(1, "abs1", map[string]float64{day: 3600}, time.Now())
+	contributionMust(t, err)
 	var stat model.DailyListeningStat
 	contributionMust(t, storage.DB.Where("user_id=1 AND day_key=?", day).First(&stat).Error)
 	if stat.RawSeconds != 3600 || stat.LastFetchedAt.After(time.Now()) {
