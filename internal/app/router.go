@@ -66,6 +66,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		}
 	}
 
+	var pastedCashoutSession *telegram.SessionState
 	if msg.Chat.IsPrivate() {
 		if telegram.IsTelegramCommandText(text, "/start") {
 			telegram.ClearSession(userID)
@@ -129,7 +130,13 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return
 		}
 
-		if text == "取消" || strings.Contains(text, "返回") {
+		if strings.ContainsRune(text, '\n') {
+			session := telegram.GetSession(userID)
+			if session.GetStep() == codeCashoutInputStep {
+				pastedCashoutSession = session
+			}
+		}
+		if text == "取消" || (pastedCashoutSession == nil && strings.Contains(text, "返回")) {
 			telegram.ClearSession(userID)
 			telegram.SendUserMainMenu(bot, chatID, "✅ 已为您切换至主菜单：")
 			return
@@ -140,6 +147,11 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		if msg.Chat.IsPrivate() {
 			telegram.ReplyText(bot, chatID, "⚠️ **访问受限：您尚未加入官方交流群！**\n\n为了保障社群的健康生态，本机器人系统仅对官方群成员开放。\n👉 您必须先加入我们的官方大群，才能解锁各项功能。")
 		}
+		return
+	}
+
+	if pastedCashoutSession != nil {
+		quoteCodeCashout(bot, msg, pastedCashoutSession, text)
 		return
 	}
 
@@ -554,9 +566,9 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 				telegram.SendPlainText(bot, chatID, "❌ 钱包初始化失败，请稍后重试。")
 				return
 			}
-			session.SetStep("WAITING_CODE_CASHOUT_INPUT")
+			session.SetStep(codeCashoutInputStep)
 			telegram.UserSessions.Store(userID, session)
-			telegram.SendPlainText(bot, chatID, "♻️ 本服卡密回收\n\n仅支持本 Bot 生成且当前真实可用的邀请码或续期卡，按当前系统定价的 60% 回收。回收后卡密永久失效且不可恢复。\n\n请发送需要回收的完整卡密，或发送“"+textfmt.Copyable("取消")+"”退出。")
+			telegram.SendPlainText(bot, chatID, fmt.Sprintf("♻️ 本服卡密回收\n\n支持本 Bot 生成且尚未使用的邀请码和续期卡，按当前系统定价的 60%% 回收。回收后卡密永久失效。\n\n请发送完整卡密，每行一张。可混合提交，单次最多 %d 张。\n发送“"+textfmt.Copyable("取消")+"”退出。", market.MaxCodeCashoutBatchSize))
 			return
 		}
 
@@ -1594,77 +1606,11 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	case "WAITING_CONFIRM_BREAKTHROUGH":
 		game.HandleBreakthroughConfirmation(bot, msg, session, text)
 
-	case "WAITING_CODE_CASHOUT_INPUT":
-		quote, err := market.InspectCodeCashout(text, userID)
-		if err != nil {
-			if errors.Is(err, market.ErrCodeCashoutDisabled) {
-				sendCodeCashoutUnavailable(bot, msg, err)
-				telegram.ClearSession(userID)
-				return
-			}
-			if errors.Is(err, storage.ErrCodeOwnerMismatch) {
-				telegram.SendPlainText(bot, chatID, "❌ 该卡密仅限当前持有人使用、回收或上架。")
-				return
-			}
-			if errors.Is(err, market.ErrCodeCashoutInvalid) {
-				telegram.SendPlainText(bot, chatID, "❌ 该卡密不是本服真实可用的邀请码或续期卡，或已经被使用/回收。请核对后重试。")
-				return
-			}
-			if errors.Is(err, market.ErrCodeCashoutPriceInvalid) {
-				telegram.SendPlainText(bot, chatID, "❌ 当前系统定价无法计算有效回收积分，本次回收已中止。")
-				telegram.ClearSession(userID)
-				return
-			}
-			log.Printf("❌ 卡密回收预检失败: user=%d err=%s", userID, textfmt.FormatPlainError(err))
-			telegram.SendPlainText(bot, chatID, "❌ 卡密状态或回收价格读取失败，请稍后重试。")
-			telegram.ClearSession(userID)
-			return
-		}
-		session.SetTemp("cashout_kind", quote.Kind)
-		session.SetTemp("cashout_record_id", strconv.FormatUint(uint64(quote.RecordID), 10))
-		session.SetTemp("cashout_hash", quote.Hash)
-		session.SetTemp("cashout_preview", quote.Preview)
-		session.SetTemp("cashout_name", quote.Name)
-		session.SetTemp("cashout_points", strconv.Itoa(quote.Points))
-		session.SetStep("WAITING_CODE_CASHOUT_CONFIRM")
-		telegram.UserSessions.Store(userID, session)
-		telegram.SendPlainText(bot, chatID, fmt.Sprintf("♻️ 本服卡密回收确认\n\n类型：%s\n卡密：%s\n回收所得：%d 积分\n\n确认后该卡密将永久失效，无法充值、交易或恢复。\n\n确认请回复："+textfmt.Copyable("确认回收卡密")+"\n取消请回复："+textfmt.Copyable("取消"), quote.Name, quote.Preview, quote.Points))
+	case codeCashoutInputStep:
+		quoteCodeCashout(bot, msg, session, text)
 
-	case "WAITING_CODE_CASHOUT_CONFIRM":
-		if text != "确认回收卡密" {
-			telegram.SendPlainText(bot, chatID, "请回复“"+textfmt.Copyable("确认回收卡密")+"”，或发送“"+textfmt.Copyable("取消")+"”退出。")
-			return
-		}
-		recordID, idErr := strconv.ParseUint(session.GetTemp("cashout_record_id"), 10, 64)
-		points, pointsErr := strconv.Atoi(session.GetTemp("cashout_points"))
-		quote := market.CodeCashoutQuote{Kind: session.GetTemp("cashout_kind"), RecordID: uint(recordID), Hash: session.GetTemp("cashout_hash"), Preview: session.GetTemp("cashout_preview"), Name: session.GetTemp("cashout_name"), Points: points}
-		if idErr != nil || pointsErr != nil || quote.RecordID == 0 || quote.Points <= 0 || quote.Hash == "" {
-			telegram.SendPlainText(bot, chatID, "❌ 回收确认会话已失效，请重新发起卡密回收。")
-			telegram.ClearSession(userID)
-			return
-		}
-		awarded, err := market.ExecuteCodeCashout(userID, quote)
-		if err != nil {
-			switch {
-			case errors.Is(err, market.ErrCodeCashoutDisabled):
-				sendCodeCashoutUnavailable(bot, msg, err)
-			case errors.Is(err, storage.ErrCodeOwnerMismatch):
-				telegram.SendPlainText(bot, chatID, "❌ 该卡密仅限当前持有人回收，未发放积分。")
-			case errors.Is(err, market.ErrCodeCashoutInvalid):
-				telegram.SendPlainText(bot, chatID, "❌ 卡密已被使用、回收或状态发生变化，本次未发放积分。")
-			case errors.Is(err, market.ErrCodeCashoutPriceChanged):
-				telegram.SendPlainText(bot, chatID, "⚠️ 系统定价在确认期间发生变化，本次未回收。请重新发起以确认最新回收价。")
-			case errors.Is(err, market.ErrCodeCashoutPriceInvalid):
-				telegram.SendPlainText(bot, chatID, "❌ 当前系统定价无法计算有效回收积分，本次回收已中止。")
-			default:
-				log.Printf("❌ 卡密回收事务失败: user=%d kind=%s record=%d err=%s", userID, textfmt.FormatPlainValue(quote.Kind), quote.RecordID, textfmt.FormatPlainError(err))
-				telegram.SendPlainText(bot, chatID, "❌ 卡密回收失败，本次未发放积分且卡密状态未改变，请稍后重试。")
-			}
-			telegram.ClearSession(userID)
-			return
-		}
-		telegram.SendPlainText(bot, chatID, fmt.Sprintf("✅ 卡密回收成功\n\n类型：%s\n卡密：%s\n获得：%d 积分\n\n该卡密已永久失效。", quote.Name, quote.Preview, awarded))
-		telegram.ClearSession(userID)
+	case codeCashoutConfirmStep:
+		confirmCodeCashout(bot, msg, session, text)
 
 	case "WAITING_CONFIRM_BLIND_BOX":
 		if text == "确认开启权益盲盒" {
