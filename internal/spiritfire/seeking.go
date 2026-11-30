@@ -186,6 +186,9 @@ func confirmSeeking(tx *gorm.DB, q model.SpiritFireQuote, now time.Time, roll fu
 		return errors.New("焚诀残页不足10张")
 	}
 	for _, f := range result.Fires {
+		if err := queueFireAnnouncement(tx, q.UserID, f.Name, "异火寻缘", 0); err != nil {
+			return err
+		}
 		if err := tx.Create(&model.SpiritFireNotice{UserID: q.UserID, Text: fmt.Sprintf("🔥 异火寻缘获得全服唯一【%s】！发送“我的异火”查看并选择启用。", f.Name)}).Error; err != nil {
 			return err
 		}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"ccoff-abs-bot/internal/activity"
+	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
 	"gorm.io/driver/sqlite"
@@ -49,6 +50,8 @@ func TestTreasureFireSettlementAtomicityAndRestart(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			path := setupTreasureTestDB(t)
+			const groupID int64 = -200
+			config.AppConfig.NoticeGroupID = groupID
 			treasureFireEligibleUser(t)
 			if err := storage.DB.Create(&model.SystemConfig{Key: "fusion_pool_points", Value: "299"}).Error; err != nil {
 				t.Fatal(err)
@@ -86,8 +89,13 @@ func TestTreasureFireSettlementAtomicityAndRestart(t *testing.T) {
 			if err := storage.DB.First(&round, round.ID).Error; err != nil || round.FireID <= 1 || round.FireOwnerID != 1 || round.FireName == "" {
 				t.Fatal("settlement lost fire receipt", err)
 			}
-			if treasureTestBalance(t, 1) != 108 || treasureTestCount(t, &model.SpiritFireNotice{}) != 1 || treasureTestCount(t, &model.AuditLog{}) != 1 || treasureTestCount(t, &model.RedPacket{}) != 1 {
+			if treasureTestBalance(t, 1) != 108 || treasureTestCount(t, &model.SpiritFireNotice{}) != 2 || treasureTestCount(t, &model.AuditLog{}) != 1 || treasureTestCount(t, &model.RedPacket{}) != 1 {
 				t.Fatal("fire changed jackpot points or created duplicate rewards")
+			}
+			var notice model.SpiritFireNotice
+			if err := storage.DB.Where("user_id = ?", groupID).First(&notice).Error; err != nil ||
+				!strings.Contains(notice.Text, "群内寻宝") || !strings.Contains(notice.Text, round.FireName) {
+				t.Fatalf("missing treasure announcement: %+v, %v", notice, err)
 			}
 			var picks []model.TreasurePick
 			if err := storage.DB.Where("round_id = ?", round.ID).Find(&picks).Error; err != nil {
@@ -111,7 +119,7 @@ func TestTreasureFireSettlementAtomicityAndRestart(t *testing.T) {
 			storage.DB = reopened
 			t.Cleanup(func() { sqlDB, _ := reopened.DB(); _ = sqlDB.Close(); storage.DB = previousDB })
 			closed, burst, err = activity.CloseTreasureRound(round.ID, time.Now())
-			if err != nil || closed || burst || treasureFireOwnedCount(t) != 1 || treasureTestCount(t, &model.SpiritFireNotice{}) != 1 || treasureTestCount(t, &model.AuditLog{}) != 1 || treasureTestPool(t) != 0 {
+			if err != nil || closed || burst || treasureFireOwnedCount(t) != 1 || treasureTestCount(t, &model.SpiritFireNotice{}) != 2 || treasureTestCount(t, &model.AuditLog{}) != 1 || treasureTestPool(t) != 0 {
 				t.Fatal("restart replay duplicated fire or settlement", err)
 			}
 		})

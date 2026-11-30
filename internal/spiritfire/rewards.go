@@ -5,6 +5,7 @@ import (
 	"sort"
 	"time"
 
+	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/security"
 	"gorm.io/gorm"
@@ -33,6 +34,21 @@ type AwardResult struct {
 	FireID      uint
 	OwnerID     int64
 	ScrollUsers []int64
+}
+
+func queueFireAnnouncement(tx *gorm.DB, owner int64, fireName, source string, activityChatID int64) error {
+	text := fmt.Sprintf("🔥 异火出世！道友 %d 通过%s获得全服唯一的【%s】。发送“异火榜”查看归属。", owner, source, fireName)
+	var notices []model.SpiritFireNotice
+	if activityChatID != 0 {
+		notices = append(notices, model.SpiritFireNotice{UserID: activityChatID, Text: text})
+	}
+	if cfg := config.AppConfig; cfg != nil && cfg.NoticeGroupID != 0 && cfg.NoticeGroupID != activityChatID {
+		notices = append(notices, model.SpiritFireNotice{UserID: cfg.NoticeGroupID, Text: text})
+	}
+	if len(notices) == 0 {
+		return nil
+	}
+	return tx.Create(&notices).Error
 }
 
 // Activity callers supply only participants meeting their original effective
@@ -72,8 +88,10 @@ func AwardInTx(tx *gorm.DB, key string, candidates []int64, boss bool, now time.
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	result := AwardResult{}
 	chance := rules.RealmChance
+	source := "高阶宗门秘境"
 	if boss {
 		chance = rules.BossChance
+		source = "击败世界 Boss"
 	}
 	if len(ids) > 0 {
 		fireRoll, err := security.RandomIntRange(1, 100)
@@ -108,10 +126,8 @@ func AwardInTx(tx *gorm.DB, key string, candidates []int64, boss bool, now time.
 				if err := MarkHoldings(tx, owner, now); err != nil {
 					return err
 				}
-				if event.ChatID != 0 {
-					if err := tx.Create(&model.SpiritFireNotice{UserID: event.ChatID, Text: fmt.Sprintf("🔥 异火出世！全服唯一的【%s】已认主道友 %d。发送“异火榜”查看归属。", f.Name, owner)}).Error; err != nil {
-						return err
-					}
+				if err := queueFireAnnouncement(tx, owner, f.Name, source, event.ChatID); err != nil {
+					return err
 				}
 				if err := tx.Create(&model.SpiritFireNotice{UserID: owner, Text: fmt.Sprintf("🔥 异火出世！你获得了全服唯一的【%s】。私聊发送“我的异火”查看并选择启用。", f.Name)}).Error; err != nil {
 					return err

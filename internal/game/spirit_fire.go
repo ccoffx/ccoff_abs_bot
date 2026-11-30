@@ -236,22 +236,46 @@ func spiritFireBoard(holders bool, now time.Time) (string, error) {
 	}
 	var b strings.Builder
 	if !holders {
-		b.WriteString("🔥 全服异火榜\n每种唯一，编号与原著榜位一致。\n\n")
+		var owned, unowned []model.SpiritFire
+		var special string
 		for _, f := range fs {
-			if f.Rank == 1 {
-				b.WriteString("#1 帝炎｜特殊｜暂未开放\n")
-				continue
+			switch {
+			case f.Rank == 1:
+				special = "#1 帝炎｜特殊｜暂未开放"
+			case f.OwnerID != 0:
+				owned = append(owned, f)
+			default:
+				unowned = append(unowned, f)
 			}
-			status := "未认主"
-			if f.OwnerID != 0 {
-				status = ownerName(f.OwnerID)
-			}
-			if f.ListingID != 0 {
-				status += fmt.Sprintf("｜交易中 #%d", f.ListingID)
-			}
-			fmt.Fprintf(&b, "#%d %s｜%s阶｜+%d%%｜基价%d｜%s\n", f.ID, f.Name, spiritfire.GradeName(f.Grade), r.Percents[f.Grade], r.Prices[f.Grade], status)
 		}
-		return b.String(), nil
+		b.WriteString("🔥 全服异火榜\n每种唯一，编号与原著榜位一致。\n\n")
+		for _, section := range []struct {
+			title, empty string
+			fires        []model.SpiritFire
+		}{
+			{"已认主", "尚无异火认主。", owned},
+			{"未认主", "所有已开放异火均已认主。", unowned},
+		} {
+			fmt.Fprintf(&b, "%s（%d）\n", section.title, len(section.fires))
+			if len(section.fires) == 0 {
+				fmt.Fprintln(&b, section.empty)
+			}
+			for _, f := range section.fires {
+				fmt.Fprintf(&b, "#%d %s｜%s阶｜+%d%%｜基价%d", f.ID, f.Name, spiritfire.GradeName(f.Grade), r.Percents[f.Grade], r.Prices[f.Grade])
+				if f.OwnerID != 0 {
+					fmt.Fprintf(&b, "｜%s", ownerName(f.OwnerID))
+				}
+				if f.ListingID != 0 {
+					fmt.Fprintf(&b, "｜交易中 #%d", f.ListingID)
+				}
+				b.WriteByte('\n')
+			}
+			b.WriteByte('\n')
+		}
+		if special != "" {
+			b.WriteString(special)
+		}
+		return strings.TrimRight(b.String(), "\n"), nil
 	}
 	type entry struct {
 		ID           int64

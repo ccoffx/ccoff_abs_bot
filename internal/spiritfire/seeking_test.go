@@ -40,6 +40,8 @@ func seekingState(t *testing.T, db *gorm.DB, user int64) (model.User, model.Spir
 
 func TestSeekingTenAndReplay(t *testing.T) {
 	db, now := fixture(t)
+	const groupID int64 = -100
+	setNoticeGroup(t, groupID)
 	q, err := SeekingQuote(db, 1, "seek", 10, now)
 	must(t, err)
 	// Both independent chances miss; every draw still earns a fragment.
@@ -54,6 +56,10 @@ func TestSeekingTenAndReplay(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("duplicate debits: %d", n)
 	}
+	must(t, db.Model(&model.SpiritFireNotice{}).Where("user_id = ?", groupID).Count(&n).Error)
+	if n != 0 {
+		t.Fatalf("a draw without a fire queued %d group notices", n)
+	}
 	merge, err := SeekingQuote(db, 1, "scroll_merge", 1, now)
 	must(t, err)
 	must(t, Confirm(db, 1, merge.ID, now))
@@ -61,6 +67,29 @@ func TestSeekingTenAndReplay(t *testing.T) {
 	u, w = seekingState(t, db, 1)
 	if u.Points != 99000 || w.Fragments != 0 || w.Scrolls != 101 || w.SeekingSpent != 1000 {
 		t.Fatal(u.Points, w)
+	}
+}
+
+func TestSeekingAnnouncesEachFireOnce(t *testing.T) {
+	db, now := fixture(t)
+	const groupID int64 = -100
+	setNoticeGroup(t, groupID)
+	must(t, db.Model(&model.SpiritFire{}).Where("rank > 1 AND id NOT IN (12, 23)").Update("owner_id", 2).Error)
+	q, err := SeekingQuote(db, 1, "seek", 10, now)
+	must(t, err)
+	must(t, seekConfirmWithRoll(db, q, now, func(lo, hi int) int { return lo }))
+	must(t, Confirm(db, 1, q.ID, now))
+
+	var notices []model.SpiritFireNotice
+	must(t, db.Where("user_id = ?", groupID).Order("id").Find(&notices).Error)
+	if len(notices) != 2 {
+		t.Fatalf("expected one group notice per fire: %+v", notices)
+	}
+	for i, name := range []string{"九龙雷罡火", "玄黄炎"} {
+		if text := notices[i].Text; !strings.Contains(text, name) || !strings.Contains(text, "异火寻缘") ||
+			!strings.Contains(text, "道友 1") {
+			t.Fatalf("unexpected seeking announcement: %q", text)
+		}
 	}
 }
 

@@ -56,6 +56,9 @@ func awardTreasureInTx(tx *gorm.DB, pick model.TreasurePick, now time.Time, roll
 	if err := MarkHoldings(tx, pick.UserID, now); err != nil {
 		return empty, err
 	}
+	if err := queueFireAnnouncement(tx, pick.UserID, f.Name, "群内寻宝", 0); err != nil {
+		return empty, err
+	}
 	if err := tx.Create(&model.SpiritFireNotice{UserID: pick.UserID, Text: fmt.Sprintf("🔥 寻宝奇遇！你的 10 积分宝箱额外开出全服唯一【%s】。私聊发送“我的异火”查看并选择启用。", f.Name)}).Error; err != nil {
 		return empty, err
 	}

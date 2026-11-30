@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -48,6 +50,13 @@ func must(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func setNoticeGroup(t *testing.T, chatID int64) {
+	t.Helper()
+	previous := config.AppConfig
+	config.AppConfig = &config.Config{NoticeGroupID: chatID}
+	t.Cleanup(func() { config.AppConfig = previous })
 }
 
 func TestRequiredSchemaCannotBeSkipped(t *testing.T) {
@@ -351,6 +360,49 @@ func TestEventSnapshotAndIdempotentAwards(t *testing.T) {
 		t.Fatal(w)
 	}
 }
+
+func TestActivityFireAnnouncements(t *testing.T) {
+	const groupID int64 = -100
+	for _, tc := range []struct {
+		event        string
+		boss         bool
+		activityChat int64
+		source       string
+		wantChats    []int64
+	}{
+		{"boss:same-group", true, groupID, "世界 Boss", []int64{groupID}},
+		{"realm:other-group", false, -200, "高阶宗门秘境", []int64{-200, groupID}},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			db, now := fixture(t)
+			setNoticeGroup(t, groupID)
+			rules := DefaultRules()
+			rules.BossChance, rules.RealmChance, rules.ScrollChance = 100, 100, 0
+			must(t, db.Model(&model.SpiritFireRules{}).Where("effective_day = ?", Day(now)).Update("json", Encode(rules)).Error)
+			must(t, PrepareEvent(db, tc.event, now, tc.activityChat))
+			for i := 0; i < 2; i++ {
+				must(t, db.Transaction(func(tx *gorm.DB) error {
+					return AwardInTx(tx, tc.event, []int64{1}, tc.boss, now)
+				}))
+			}
+
+			var fire model.SpiritFire
+			must(t, db.Where("owner_id = ?", 1).First(&fire).Error)
+			var notices []model.SpiritFireNotice
+			must(t, db.Where("user_id < 0").Order("id").Find(&notices).Error)
+			if len(notices) != len(tc.wantChats) {
+				t.Fatalf("unexpected group notices: %+v", notices)
+			}
+			for i, notice := range notices {
+				if notice.UserID != tc.wantChats[i] || !strings.Contains(notice.Text, tc.source) ||
+					!strings.Contains(notice.Text, fire.Name) || !strings.Contains(notice.Text, "道友 1") {
+					t.Fatalf("unexpected group notice: %+v", notice)
+				}
+			}
+		})
+	}
+}
+
 func TestCashoutAndInactiveLifecycle(t *testing.T) {
 	db, now := fixture(t)
 	own(t, db, 19, 1, now)
