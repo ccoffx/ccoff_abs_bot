@@ -13,12 +13,14 @@ import (
 )
 
 const SeekingCost = 100
+const SeekingDailyLimit = 10
 const ScrollBuyCost = 500
 const FragmentsPerScroll = 10
 const SeekingFireChance = 3
 const SeekingScrollChance = 10
 
 var ErrSeekingEmpty = errors.New("未认主异火已耗尽，寻缘暂停；可购买焚诀古卷，等待异火回归天地后再寻缘")
+var ErrSeekingDailyLimit = errors.New("今日异火寻缘次数已用完，北京时间 00:00 重置")
 
 type SeekingResult struct {
 	Count     int
@@ -26,6 +28,32 @@ type SeekingResult struct {
 	Fragments int
 	Scrolls   int
 	Fires     []model.SpiritFire
+}
+
+// Successful draws already record their actual cost in the points ledger.
+func SeekingRemaining(db *gorm.DB, user int64, now time.Time) (int, error) {
+	local := now.In(Location)
+	start := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, Location)
+	var spent int
+	err := db.Model(&model.PointTransaction{}).
+		Where("user_id = ? AND type = ? AND delta < 0", user, "spirit_fire_seek").
+		Where("julianday(created_at) >= julianday(?) AND julianday(created_at) < julianday(?)", start, start.AddDate(0, 0, 1)).
+		Select("COALESCE(SUM(-delta), 0)").Scan(&spent).Error
+	return max(0, SeekingDailyLimit-spent/SeekingCost), err
+}
+
+func checkSeekingLimit(tx *gorm.DB, user int64, quantity int, now time.Time) error {
+	remaining, err := SeekingRemaining(tx, user, now)
+	if err != nil {
+		return err
+	}
+	if remaining == 0 {
+		return ErrSeekingDailyLimit
+	}
+	if quantity > remaining {
+		return fmt.Errorf("今日异火寻缘还可抽 %d 次，请使用单抽", remaining)
+	}
+	return nil
 }
 
 // SeekingQuote always requires an explicit confirmation, including single draws.
@@ -47,6 +75,9 @@ func SeekingQuote(db *gorm.DB, user int64, action string, quantity int, now time
 		case "seek":
 			if quantity != 1 && quantity != 10 {
 				return errors.New("寻缘仅支持单次或十次")
+			}
+			if err := checkSeekingLimit(tx, user, quantity, now); err != nil {
+				return err
 			}
 			var n int64
 			if err := tx.Model(&model.SpiritFire{}).Where("owner_id = 0 AND listing_id = 0 AND rank > 1").Count(&n).Error; err != nil {
@@ -84,6 +115,14 @@ func confirmSeeking(tx *gorm.DB, q model.SpiritFireQuote, now time.Time, roll fu
 	if !ok {
 		return ErrIneligible
 	}
+	if q.Action == "seek" {
+		if (q.Quantity != 1 && q.Quantity != 10) || q.Points != q.Quantity*SeekingCost {
+			return ErrChanged
+		}
+		if err := checkSeekingLimit(tx, q.UserID, q.Quantity, now); err != nil {
+			return err
+		}
+	}
 	// Require the full quoted budget before rolling. A low balance must never
 	// let a caller retry rolled-back batches until a cheaper outcome appears.
 	if q.Points > 0 {
@@ -98,9 +137,6 @@ func confirmSeeking(tx *gorm.DB, q model.SpiritFireQuote, now time.Time, roll fu
 	result := SeekingResult{}
 	switch q.Action {
 	case "seek":
-		if (q.Quantity != 1 && q.Quantity != 10) || q.Points != q.Quantity*SeekingCost {
-			return ErrChanged
-		}
 		var free []model.SpiritFire
 		if err := tx.Where("owner_id = 0 AND listing_id = 0 AND rank > 1").Order("id").Find(&free).Error; err != nil {
 			return err
@@ -161,7 +197,13 @@ func confirmSeeking(tx *gorm.DB, q model.SpiritFireQuote, now time.Time, roll fu
 	default:
 		return ErrChanged
 	}
-	if err := storage.ApplyPointDeltaInTx(tx, q.UserID, -result.Points, "spirit_fire_"+q.Action, fmt.Sprintf("异火寻缘：%s ×%d", q.Action, result.Count), "spirit_fire", q.ID); err != nil {
+	ledger := tx
+	if q.Action == "seek" {
+		// SQLite's date conversion rounds fractional seconds. Persist the
+		// confirmation time at second precision to keep midnight unambiguous.
+		ledger = tx.Session(&gorm.Session{NowFunc: func() time.Time { return now.Truncate(time.Second) }})
+	}
+	if err := storage.ApplyPointDeltaInTx(ledger, q.UserID, -result.Points, "spirit_fire_"+q.Action, fmt.Sprintf("异火寻缘：%s ×%d", q.Action, result.Count), "spirit_fire", q.ID); err != nil {
 		return err
 	}
 	// MarkHoldings upserts the wallet without replacing scrolls or fragments.

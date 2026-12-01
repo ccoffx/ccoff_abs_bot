@@ -70,6 +70,78 @@ func TestSeekingTenAndReplay(t *testing.T) {
 	}
 }
 
+func TestSeekingDailyLimit(t *testing.T) {
+	db, now := fixture(t)
+	local := now.In(Location)
+	midnight := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, Location)
+	before := midnight.Add(-time.Nanosecond).UTC()
+	first, err := SeekingQuote(db, 1, "seek", 10, before)
+	must(t, err)
+	second, err := SeekingQuote(db, 1, "seek", 10, before)
+	must(t, err)
+	miss := func(lo, hi int) int { return hi }
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, quote := range []model.SpiritFireQuote{first, second} {
+		wg.Add(1)
+		go func(q model.SpiritFireQuote) {
+			defer wg.Done()
+			errs <- seekConfirmWithRoll(db, q, before, miss)
+		}(quote)
+	}
+	wg.Wait()
+	close(errs)
+	wins, limited := 0, 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			wins++
+		case errors.Is(err, ErrSeekingDailyLimit):
+			limited++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if wins != 1 || limited != 1 {
+		t.Fatalf("successful confirmations=%d, limited=%d", wins, limited)
+	}
+	if _, err := SeekingQuote(db, 1, "seek", 1, before); !errors.Is(err, ErrSeekingDailyLimit) {
+		t.Fatalf("single draw after ten draws: %v", err)
+	}
+	_, err = SeekingQuote(db, 2, "seek", 10, before)
+	must(t, err)
+	u, w := seekingState(t, db, 1)
+	if u.Points != 99000 || w.Fragments != 10 {
+		t.Fatalf("points=%d fragments=%d", u.Points, w.Fragments)
+	}
+
+	remaining, err := SeekingRemaining(db, 1, midnight)
+	must(t, err)
+	if remaining != SeekingDailyLimit {
+		t.Fatalf("remaining at Beijing midnight: %d", remaining)
+	}
+	one, err := SeekingQuote(db, 1, "seek", 1, midnight)
+	must(t, err)
+	must(t, seekConfirmWithRoll(db, one, midnight, miss))
+	remaining, err = SeekingRemaining(db, 1, midnight)
+	must(t, err)
+	if remaining != SeekingDailyLimit-1 {
+		t.Fatalf("remaining after one draw: %d", remaining)
+	}
+	if _, err := SeekingQuote(db, 1, "seek", 10, midnight); err == nil {
+		t.Fatal("ten-draw quote accepted with nine draws left")
+	}
+	buy, err := SeekingQuote(db, 1, "scroll_buy", 10, midnight)
+	must(t, err)
+	must(t, Confirm(db, 1, buy.ID, midnight))
+	remaining, err = SeekingRemaining(db, 1, midnight)
+	must(t, err)
+	if remaining != SeekingDailyLimit-1 {
+		t.Fatalf("scroll purchase changed remaining draws: %d", remaining)
+	}
+}
+
 func TestSeekingAnnouncesEachFireOnce(t *testing.T) {
 	db, now := fixture(t)
 	const groupID int64 = -100
@@ -114,6 +186,11 @@ func TestSeekingLastFireStopsBatch(t *testing.T) {
 	must(t, json.Unmarshal([]byte(receipt.ResultJSON), &result))
 	if result.Count != 1 || len(result.Fires) != 1 || result.Fires[0].ID != 23 {
 		t.Fatal(result)
+	}
+	remaining, err := SeekingRemaining(db, 1, now)
+	must(t, err)
+	if remaining != SeekingDailyLimit-1 {
+		t.Fatalf("partial ten-draw batch used %d draws", SeekingDailyLimit-remaining)
 	}
 	_, err = SeekingQuote(db, 1, "seek", 1, now)
 	if !errors.Is(err, ErrSeekingEmpty) {

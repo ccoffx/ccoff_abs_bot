@@ -57,7 +57,7 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 	switch cmd {
 	case "异火寻缘", "购买焚诀", "合成焚诀":
 		if cmd == "异火寻缘" && len(fields) == 1 {
-			panel, markup, err := spiritFireSeekingPanel(user)
+			panel, markup, err := spiritFireSeekingPanel(user, now)
 			if err != nil {
 				fail(err)
 				break
