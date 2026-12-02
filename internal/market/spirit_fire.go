@@ -40,21 +40,7 @@ func handleSpiritFireListingCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 		return true
 	}
 	if len(fields) == 2 {
-		var fire model.SpiritFire
-		var pricing marketplacePricing
-		err := storage.DB.Transaction(func(tx *gorm.DB) error {
-			var err error
-			fire, err = spiritfire.Owned(tx, msg.From.ID, uint(id))
-			if err != nil {
-				return err
-			}
-			rules, err := spiritfire.RulesAt(tx, spiritfire.Day(time.Now()))
-			if err != nil {
-				return err
-			}
-			pricing = marketplacePricingForValue(rules.Prices[fire.Grade])
-			return nil
-		})
+		fire, pricing, err := spiritFireListingTerms(storage.DB, msg.From.ID, uint(id), time.Now())
 		if err != nil {
 			telegram.SendPlainText(bot, msg.Chat.ID, "查询失败："+textfmt.FormatPlainError(err))
 			return true
@@ -87,40 +73,52 @@ func createSpiritFireListing(db *gorm.DB, user int64, name string, id uint, pric
 		if err := spiritfire.Lock(tx); err != nil {
 			return err
 		}
-		f, err := spiritfire.Owned(tx, user, id)
+		fire, pricing, err := spiritFireListingTerms(tx, user, id, now)
 		if err != nil {
 			return err
 		}
-		var account model.User
-		if err := tx.Where("telegram_id = ?", user).First(&account).Error; err != nil {
+		if err := pricing.validate(price); err != nil {
 			return err
 		}
-		r, err := spiritfire.RulesAt(tx, spiritfire.Day(now))
-		if err != nil {
-			return err
-		}
-		base := r.Prices[f.Grade]
-		if err := marketplacePricingForValue(base).validate(price); err != nil {
-			return err
-		}
-		listing = model.MarketplaceListing{SellerID: user, SellerName: marketplaceStoredSellerName(name), Name: f.Name, ItemName: f.Name, ListingType: spiritfire.ListingType, Price: price, Status: marketplaceStatusActive, ExpiresAt: marketplaceListingExpiresAtPtr(now)}
-		if err := createMarketplaceListingInTx(tx, &listing); err != nil {
-			return err
-		}
-		if err := createMarketplaceSecretInTx(tx, &model.MarketplaceSecret{ListingID: listing.ID, SellerID: user, CodeHash: fmt.Sprintf("fire:%d:%d", f.ID, listing.ID), CodeEnc: spiritfire.ListingType, Preview: f.Name, Status: marketplaceSecretAvailable}); err != nil {
-			return err
-		}
-		res := tx.Model(&model.SpiritFire{}).Where("id = ? AND owner_id = ? AND listing_id = 0", id, user).Update("listing_id", listing.ID)
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected != 1 {
-			return spiritfire.ErrChanged
-		}
-		if err := spiritfire.RemoveFromLoadout(tx, user, id, now); err != nil {
-			return err
-		}
-		return spiritfire.Audit(tx, user, "LIST", id, fmt.Sprintf("listing=%d price=%d", listing.ID, price))
+		listing, err = insertSpiritFireListing(tx, user, name, fire, price, now)
+		return err
 	})
 	return listing, err
+}
+
+func spiritFireListingTerms(tx *gorm.DB, user int64, id uint, now time.Time) (model.SpiritFire, marketplacePricing, error) {
+	fire, err := spiritfire.Owned(tx, user, id)
+	if err != nil {
+		return fire, marketplacePricing{}, err
+	}
+	rules, err := spiritfire.RulesAt(tx, spiritfire.Day(now))
+	if err != nil {
+		return fire, marketplacePricing{}, err
+	}
+	return fire, marketplacePricingForValue(rules.Prices[fire.Grade]), nil
+}
+
+func insertSpiritFireListing(tx *gorm.DB, user int64, name string, fire model.SpiritFire, price int, now time.Time) (model.MarketplaceListing, error) {
+	var account model.User
+	if err := tx.Where("telegram_id = ?", user).First(&account).Error; err != nil {
+		return model.MarketplaceListing{}, err
+	}
+	listing := model.MarketplaceListing{SellerID: user, SellerName: marketplaceStoredSellerName(name), Name: fire.Name, ItemName: fire.Name, ListingType: spiritfire.ListingType, Price: price, Status: marketplaceStatusActive, ExpiresAt: marketplaceListingExpiresAtPtr(now)}
+	if err := createMarketplaceListingInTx(tx, &listing); err != nil {
+		return listing, err
+	}
+	if err := createMarketplaceSecretInTx(tx, &model.MarketplaceSecret{ListingID: listing.ID, SellerID: user, CodeHash: fmt.Sprintf("fire:%d:%d", fire.ID, listing.ID), CodeEnc: spiritfire.ListingType, Preview: fire.Name, Status: marketplaceSecretAvailable}); err != nil {
+		return listing, err
+	}
+	result := tx.Model(&model.SpiritFire{}).Where("id = ? AND owner_id = ? AND listing_id = 0", fire.ID, user).Update("listing_id", listing.ID)
+	if result.Error != nil {
+		return listing, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return listing, spiritfire.ErrChanged
+	}
+	if err := spiritfire.RemoveFromLoadout(tx, user, fire.ID, now); err != nil {
+		return listing, err
+	}
+	return listing, spiritfire.Audit(tx, user, "LIST", fire.ID, fmt.Sprintf("listing=%d price=%d", listing.ID, price))
 }

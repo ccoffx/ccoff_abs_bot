@@ -138,7 +138,17 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		}
 		if text == "取消" || (pastedCashoutSession == nil && strings.Contains(text, "返回")) {
 			telegram.ClearSession(userID)
-			telegram.SendUserMainMenu(bot, chatID, "✅ 已为您切换至主菜单：")
+			notice := "✅ 已为您切换至主菜单："
+			if text == "取消" && chatID == userID && storage.DB != nil {
+				cancelled, err := game.CancelPendingSpiritFireCards(userID, time.Now())
+				if err != nil {
+					log.Printf("取消异火确认单失败: user=%d err=%s", userID, textfmt.FormatPlainError(err))
+					notice = "已返回主菜单，但未能撤销异火确认单。请稍后重试，暂勿点击旧卡片上的确认。"
+				} else if cancelled > 0 {
+					notice = "✅ 已取消待确认的异火操作，并返回主菜单："
+				}
+			}
+			telegram.SendUserMainMenu(bot, chatID, notice)
 			return
 		}
 	}
@@ -153,6 +163,16 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if pastedCashoutSession != nil {
 		quoteCodeCashout(bot, msg, pastedCashoutSession, text)
 		return
+	}
+	if msg.Chat.IsPrivate() {
+		if textfmt.IsReservedBotInput(text) {
+			market.LeaveSpiritFireListing(userID)
+			game.LeaveSpiritFireLoadout(userID)
+			game.LeaveGardenSellFlow(userID)
+			game.LeaveGardenOpenFlow(userID)
+		} else if market.HandleSpiritFirePriceReply(bot, msg, text) || game.HandleGardenSellReply(bot, msg, text) {
+			return
+		}
 	}
 
 	if telegram.HandleRedPacketNoticeRecoveryCommand(bot, msg, text) {
@@ -1071,33 +1091,6 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 
 	switch session.GetStep() {
-	case "WAITING_GARDEN_SELL_QTY":
-		seedKey := strings.TrimSpace(session.GetTemp("garden_sell_seed_key"))
-		herbName := strings.TrimSpace(session.GetTemp("garden_sell_herb_name"))
-		if seedKey == "" {
-			telegram.SendPlainText(bot, chatID, "药铺回收状态已失效，请重新进入药铺。")
-			telegram.ClearSession(userID)
-			return
-		}
-		qty, err := strconv.Atoi(strings.TrimSpace(text))
-		if err != nil || qty <= 0 {
-			telegram.SendPlainText(bot, chatID, "回收数量必须是正整数，请重新发送数量，或发送“"+textfmt.Copyable("取消")+"”退出。")
-			return
-		}
-		points, soldQty, err := game.GardenSellHerbQuantity(userID, seedKey, qty)
-		if err != nil {
-			telegram.ReplyText(bot, chatID, game.GardenActionErrorText(err))
-			return
-		}
-		if herbName == "" {
-			if cfg, ok := game.GardenSeedByKey(seedKey); ok {
-				herbName = cfg.HerbName
-			}
-		}
-		telegram.ReplyText(bot, chatID, fmt.Sprintf("✅ 药铺回收【%s】x%d，获得 %d 积分。", textfmt.InventoryItemMarkdownName(herbName), soldQty, points))
-		telegram.ClearSession(userID)
-		return
-
 	case "WAITING_CONFIRM_SECT_HORN":
 		game.HandleSectHornSession(bot, msg, session, text)
 

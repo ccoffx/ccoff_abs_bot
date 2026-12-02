@@ -1,8 +1,10 @@
 package game
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,6 +56,14 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 	fail := func(err error) { send("❌ 异火操作未完成：" + textfmt.FormatPlainError(err)) }
 	now := time.Now()
 	user := msg.From.ID
+	if msg.Chat.IsPrivate() {
+		LeaveSpiritFireLoadout(user)
+	}
+	show := func(text string, keys tgbotapi.InlineKeyboardMarkup) {
+		if _, err := telegram.ShowHTMLCard(bot, msg.Chat.ID, 0, text, keys); err != nil {
+			send("异火卡片发送失败，请重试。")
+		}
+	}
 	switch cmd {
 	case "异火寻缘", "购买焚诀", "合成焚诀":
 		if cmd == "异火寻缘" && len(fields) == 1 {
@@ -62,11 +72,7 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 				fail(err)
 				break
 			}
-			out := tgbotapi.NewMessage(msg.Chat.ID, panel)
-			out.ReplyMarkup = markup
-			if _, err := bot.Send(out); err != nil {
-				send("面板发送失败，请重新发送“异火寻缘”。")
-			}
+			show(panel, markup)
 			break
 		}
 		quantity := 1
@@ -76,23 +82,27 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 				break
 			}
 		} else {
+			usage := " 1 或 " + cmd + " 10"
+			if cmd == "异火寻缘" {
+				usage = " 次数（1–10）"
+			}
 			if len(fields) != 2 {
-				send("用法：" + cmd + " 1 或 " + cmd + " 10")
+				send("用法：" + cmd + usage)
 				break
 			}
 			n, err := strconv.Atoi(fields[1])
-			if err != nil || (n != 1 && n != 10) {
-				send("数量仅支持1或10。")
+			if err != nil || n < 1 || n > spiritfire.SeekingDailyLimit || (cmd == "购买焚诀" && n != 1 && n != 10) {
+				send("用法：" + cmd + usage)
 				break
 			}
 			quantity = n
 		}
 		action := map[string]string{"异火寻缘": "seek", "购买焚诀": "scroll_buy", "合成焚诀": "scroll_merge"}[cmd]
-		q, err := spiritfire.SeekingQuote(storage.DB, user, action, quantity, now)
+		q, err := fireSeekQuote(user, action, quantity, now)
 		if err != nil {
 			fail(err)
 		} else {
-			send(seekingQuoteText(q))
+			show(seekingQuoteText(q), fireQuoteKeyboard(q))
 		}
 	case "异火榜", "异火持有榜":
 		text, err := spiritFireBoard(cmd == "异火持有榜", now)
@@ -102,15 +112,11 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 			send(text)
 		}
 	case "我的异火", "焚诀":
-		freshness := CachedListeningFreshness(user)
-		text, err := spiritFirePanel(user, now)
-		if freshness.Notice != "" {
-			text += "\n" + freshness.Notice
-		}
+		text, keys, err := renderFireCard(user, "home", 0, now)
 		if err != nil {
 			fail(err)
 		} else {
-			send(text)
+			show(text, keys)
 		}
 	case "启用异火":
 		if len(fields) < 2 {
@@ -149,19 +155,17 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 			break
 		}
 		action := map[string]string{"学习异火": "learn", "回收异火": "cashout", "放弃异火": "release"}[cmd]
+		fire, err := spiritfire.Owned(storage.DB, user, uint(id))
+		if err != nil {
+			fail(err)
+			break
+		}
 		q, err := spiritfire.Quote(storage.DB, user, uint(id), action, now)
 		if err != nil {
 			fail(err)
 			break
 		}
-		detail := fmt.Sprintf("消耗%d积分、焚诀古卷%d本；永久掌控记录不会随交易重置。", q.Points, q.Scrolls)
-		if action == "cashout" {
-			detail = fmt.Sprintf("回收到账%d积分，异火回归天地；掌控记录保留。", q.Points)
-		}
-		if action == "release" {
-			detail = "无偿放弃，异火回归天地；掌控记录保留。"
-		}
-		send(fmt.Sprintf("请确认%s #%d\n%s\n确认单15分钟有效。\n回复：确认异火 %s", cmd, id, detail, q.ID))
+		show(fireAssetQuoteText(q, fire.Name), fireQuoteKeyboard(q))
 	case "确认异火":
 		if len(fields) != 2 {
 			send("请回复：确认异火 确认单编号")
@@ -206,7 +210,7 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 			fail(err)
 			break
 		}
-		send("异火配置将于北京时间次日生效：\n" + q.RulesJSON + "\n回复：确认异火 " + q.ID)
+		send("异火配置将于北京时间次日生效：\n" + q.RulesJSON + "\n回复：" + textfmt.Copyable("确认异火 "+q.ID))
 	}
 	return true
 }
@@ -335,71 +339,73 @@ func spiritFireBoard(holders bool, now time.Time) (string, error) {
 }
 func spiritFirePanel(user int64, now time.Time) (string, error) {
 	var fs []model.SpiritFire
-	var masters []model.SpiritFireMastery
+	var masters int64
 	var w model.SpiritFireWallet
 	var today model.SpiritFireDaily
 	var next []uint
-	var r spiritfire.Rules
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
 		if err := spiritfire.Lock(tx); err != nil {
 			return err
 		}
-		if err := tx.Where("owner_id = ?", user).Order("rank").Find(&fs).Error; err != nil {
+		if err := tx.Order("rank").Find(&fs).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("user_id = ?", user).Order("created_at").Find(&masters).Error; err != nil {
+		var err error
+		masters, err = spiritfire.MasteryCount(tx, user)
+		if err != nil {
 			return err
 		}
 		if err := tx.Where("user_id = ?", user).First(&w).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		var err error
 		today, err = spiritfire.Snapshot(tx, user, spiritfire.Day(now))
 		if err != nil {
 			return err
 		}
 		next, err = spiritfire.LoadoutAt(tx, user, spiritfire.Tomorrow(now))
-		if err != nil {
-			return err
-		}
-		r, err = spiritfire.RulesAt(tx, spiritfire.Day(now))
 		return err
 	})
 	if err != nil {
 		return "", err
 	}
-	learned := map[uint]bool{}
-	for _, m := range masters {
-		learned[m.FireID] = true
+	var todayIDs []uint
+	if err := json.Unmarshal([]byte(today.FireIDs), &todayIDs); err != nil {
+		return "", err
+	}
+	var holdings, listed int
+	names := map[uint]string{}
+	for _, fire := range fs {
+		names[fire.ID] = html.EscapeString(fire.Name)
+		if fire.OwnerID == user {
+			holdings++
+			if fire.ListingID != 0 {
+				listed++
+			}
+		}
+	}
+	formatLoadout := func(ids []uint) string {
+		if len(ids) == 0 {
+			return "未启用"
+		}
+		labels := make([]string, 0, len(ids))
+		for _, id := range ids {
+			labels = append(labels, names[id])
+		}
+		return strings.Join(labels, "、")
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "🔥 我的异火与焚诀\n持有%d种｜历史掌控%d种｜古卷%d本\n下一种掌控：%d积分＋%d本古卷\n\n", len(fs), len(masters), w.Scrolls, len(masters)*1500, len(masters))
-	fmt.Fprintf(&b, "焚诀残页：%d张｜累计寻缘及古卷购买消耗：%d积分\n", w.Fragments, w.SeekingSpent)
-	for _, f := range fs {
-		status := "未掌控"
-		if learned[f.ID] {
-			status = "已掌控"
-		}
-		if f.ListingID != 0 {
-			status += fmt.Sprintf("｜已上架 #%d", f.ListingID)
-		}
-		fmt.Fprintf(&b, "#%d %s｜%s阶｜+%d%%｜%s\n", f.ID, f.Name, spiritfire.GradeName(f.Grade), r.Percents[f.Grade], status)
-	}
-	fmt.Fprintf(&b, "\n永久掌控编号：")
-	for _, m := range masters {
-		fmt.Fprintf(&b, "%d ", m.FireID)
-	}
-	fmt.Fprintf(&b, "\n今日启用：%s｜合计%d%%\n次日搭配：%v\n", today.FireIDs, today.Percent, next)
+	fmt.Fprintf(&b, "🔥 <b>我的异火与焚诀</b>\n\n<b>今日生效</b> · +%d%%\n%s\n\n<b>明日搭配</b> · %s\n%s\n\n<b>收藏与焚诀</b>\n持有 %d 种 · 在售 %d 种 · 历史掌控 %d 种\n古卷 %d 本 · 残页 %d 张\n下一种掌控：%d 积分 + %d 本古卷\n累计寻缘及购卷消耗：%d 积分\n\n<b>今日修为</b>\n", today.Percent, formatLoadout(todayIDs), spiritfire.Tomorrow(now), formatLoadout(next), holdings, listed, masters, w.Scrolls, w.Fragments, masters*1500, masters, w.SeekingSpent)
 	stat, ok, err := GetTodayDailyListeningStatChecked(user, now)
 	if err != nil {
 		return "", err
 	}
 	if ok && !DailyListeningCultivationSettled(stat) {
-		b.WriteString("\n今日净修为：待结算，可发送「刷新我的今日净修为」重试。\n")
+		b.WriteString("今日净修为：待结算，可发送「刷新我的今日净修为」重试。\n")
 	} else if ok {
-		fmt.Fprintf(&b, "\n今日基础净修为：%.2f小时\n异火额外修为：%.2f小时\n最终净修为：%.2f小时\n", stat.BaseCultivationHours, stat.SpiritFireHours, stat.BaseCultivationHours+stat.SpiritFireHours+stat.SectOwnerBonusHours)
-		b.WriteString(SectOwnerDailyBonusLine(stat))
+		fmt.Fprintf(&b, "今日基础净修为：%.2f小时\n异火额外修为：%.2f小时\n最终净修为：%.2f小时\n", stat.BaseCultivationHours, stat.SpiritFireHours, stat.BaseCultivationHours+stat.SpiritFireHours+stat.SectOwnerBonusHours)
+		b.WriteString(html.EscapeString(SectOwnerDailyBonusLine(stat)))
+	} else {
+		b.WriteString("暂无今日修为记录。")
 	}
-	b.WriteString("\n操作：\n异火寻缘\n购买焚诀 1\n合成焚诀\n学习异火 编号\n启用异火 编号 编号…\n启用异火 无\n上架异火 编号（查看原价与可填单价范围）\n上架异火 编号 单价\n回收异火 编号\n放弃异火 编号\n\n单火无需掌控；融合须每种都已掌控。搭配次日生效，掌控记录永久保留。")
-	return b.String(), nil
+	return strings.TrimSpace(b.String()), nil
 }

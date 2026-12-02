@@ -432,7 +432,7 @@ func formatDailyListeningStat(title string, stat model.DailyListeningStat, total
 	}
 
 	return fmt.Sprintf(
-		"%s\n\n日期：`%s`\n分日听书统计：`%.2f` 小时\n有效计入听书：`%.2f` 小时\n今日净修为：%s%s\n总净修为：`%.2f` 小时\n更新时间：`%s`\n来源：`%s`\n刷新状态：`%s`\n刷新原因：`%s`",
+		"%s\n\n日期：`%s`\n听书时长：`%.2f` 小时\n有效计入听书：`%.2f` 小时\n今日净修为：%s%s\n总净修为：`%.2f` 小时\n更新时间：`%s`\n来源：`%s`\n刷新状态：`%s`\n刷新原因：`%s`",
 		title,
 		stat.DayKey,
 		stat.RawSeconds/3600.0,

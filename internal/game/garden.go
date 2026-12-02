@@ -39,6 +39,8 @@ var gardenPlotCosts = map[int]int{
 	6: 300,
 }
 
+var errGardenPlotQuoteStale = errors.New("GARDEN_PLOT_QUOTE_STALE")
+
 type gardenSeedConfig struct {
 	Key          string
 	SeedName     string
@@ -306,6 +308,7 @@ func HandleGardenEntry(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		telegram.SendPlainText(bot, msg.Chat.ID, "道友的药园需静心打理，请私聊我进入药园。")
 		return
 	}
+	LeaveGardenOpenFlow(msg.From.ID)
 	if _, _, err := storage.EnsureUserWallet(msg.From); err != nil {
 		log.Printf("⚠️ 药园钱包初始化失败: user=%d err=%s", msg.From.ID, textfmt.FormatPlainError(err))
 		telegram.ReplyText(bot, msg.Chat.ID, "❌ 钱包初始化失败，请稍后再试。")
@@ -373,7 +376,7 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 		telegram.AnswerCallback(bot, cb.ID, "药园入口已失效，请重新发送“药园”")
 		return true
 	}
-	if !cb.Message.Chat.IsPrivate() {
+	if !cb.Message.Chat.IsPrivate() || cb.Message.Chat.ID != cb.From.ID {
 		telegram.AnswerCallback(bot, cb.ID, "请私聊打理药园")
 		return true
 	}
@@ -399,6 +402,12 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 		telegram.AnswerCallback(bot, cb.ID, "未知药园操作")
 		return true
 	}
+	if parts[1] != "sellcustom" && parts[1] != "sellconfirm" {
+		LeaveGardenSellFlow(userID)
+	}
+	if parts[1] != "openconfirm" {
+		LeaveGardenOpenFlow(userID)
+	}
 
 	switch parts[1] {
 	case "home":
@@ -413,14 +422,8 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 		telegram.AnswerCallback(bot, cb.ID, "灵田已刷新")
 		text, markup := renderGardenFields(userID)
 		editGardenScreen(bot, chatID, messageID, text, markup)
-	case "open":
-		if err := gardenOpenNextPlot(userID); err != nil {
-			telegram.AnswerCallback(bot, cb.ID, GardenActionErrorText(err))
-		} else {
-			telegram.AnswerCallback(bot, cb.ID, "灵田开垦成功")
-		}
-		text, markup := renderGardenFields(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+	case "open", "openconfirm":
+		handleGardenOpenCallback(bot, cb, parts, userID, messageID)
 	case "plantalllist":
 		telegram.AnswerCallback(bot, cb.ID, "请选择批量种植的种子")
 		text, markup := renderGardenPlantAllList(userID)
@@ -489,6 +492,7 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 		text, markup := renderGardenFields(userID)
 		if err == nil {
 			text = result.text() + "\n\n" + text
+			markup = gardenAfterHarvestMarkup(markup)
 		}
 		editGardenScreen(bot, chatID, messageID, text, markup)
 	case "harvestall":
@@ -501,6 +505,7 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 		text, markup := renderGardenFields(userID)
 		if err == nil {
 			text = result.text() + "\n\n" + text
+			markup = gardenAfterHarvestMarkup(markup)
 		}
 		editGardenScreen(bot, chatID, messageID, text, markup)
 	case "shop":
@@ -512,12 +517,17 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 			telegram.AnswerCallback(bot, cb.ID, "种子参数异常")
 			return true
 		}
-		if err := gardenBuySeed(userID, parts[2]); err != nil {
+		err := gardenBuySeed(userID, parts[2])
+		if err != nil {
 			telegram.AnswerCallback(bot, cb.ID, GardenActionErrorText(err))
 		} else {
 			telegram.AnswerCallback(bot, cb.ID, "种子已入袋")
 		}
 		text, markup := renderGardenSeedShop(userID)
+		if err == nil {
+			cfg, _ := GardenSeedByKey(parts[2])
+			text = fmt.Sprintf("✅ 已购入 %s ×1，花费 `%d` 积分。\n\n", textfmt.InventoryItemMarkdownName(cfg.SeedName), cfg.Price) + text
+		}
 		editGardenScreen(bot, chatID, messageID, text, markup)
 	case "herbs":
 		telegram.AnswerCallback(bot, cb.ID, "草药背包已刷新")
@@ -532,16 +542,22 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 			telegram.AnswerCallback(bot, cb.ID, "药草参数异常")
 			return true
 		}
-		points, _, err := GardenSellHerbQuantity(userID, parts[2], 1)
+		cfg, ok := GardenSeedByKey(parts[2])
+		if !ok {
+			telegram.AnswerCallback(bot, cb.ID, "药草参数异常")
+			return true
+		}
+		points, sold, err := GardenSellHerbQuantity(userID, cfg.Key, 1)
 		if err != nil {
 			telegram.AnswerCallback(bot, cb.ID, GardenActionErrorText(err))
+			text, markup := renderGardenHerbMarket(userID)
+			editGardenScreen(bot, chatID, messageID, text, markup)
 		} else {
 			telegram.AnswerCallback(bot, cb.ID, fmt.Sprintf("药铺回收 +%d 积分", points))
+			showGardenSaleResult(bot, userID, messageID, cfg, sold, points)
 		}
-		text, markup := renderGardenHerbMarket(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
 	case "sellqty":
-		if len(parts) < 3 {
+		if len(parts) != 3 {
 			telegram.AnswerCallback(bot, cb.ID, "药草参数异常")
 			return true
 		}
@@ -550,13 +566,10 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 			telegram.AnswerCallback(bot, cb.ID, "药草参数异常")
 			return true
 		}
-		session := telegram.GetSession(userID)
-		session.SetStep("WAITING_GARDEN_SELL_QTY")
-		session.SetTemp("garden_sell_seed_key", cfg.Key)
-		session.SetTemp("garden_sell_herb_name", cfg.HerbName)
-		telegram.UserSessions.Store(userID, session)
-		telegram.AnswerCallback(bot, cb.ID, "请发送回收数量")
-		telegram.SendPlainText(bot, chatID, fmt.Sprintf("药铺准备回收【%s】。\n请发送要回收的数量，例如："+textfmt.Copyable("3")+"\n发送“"+textfmt.Copyable("取消")+"”可退出。", cfg.HerbName))
+		telegram.AnswerCallback(bot, cb.ID, "请选择回收数量")
+		showGardenSellPicker(bot, userID, messageID, cfg)
+	case "sellcustom", "sellconfirm":
+		handleGardenSellCallback(bot, cb, parts, userID, messageID)
 	case "recipes":
 		telegram.AnswerCallback(bot, cb.ID, "丹方已刷新")
 		text, markup := renderGardenRecipes(userID)
@@ -585,6 +598,10 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 			telegram.AnswerCallback(bot, cb.ID, product+" 炼成")
 		}
 		text, markup := renderGardenRecipes(userID)
+		if err == nil {
+			cfg, _ := gardenRecipeByKey(parts[2])
+			text = fmt.Sprintf("✅ 炼成 %s ×1，花费 `%d` 积分。\n\n", textfmt.InventoryItemMarkdownName(product), cfg.AlchemyCost) + text
+		}
 		editGardenScreen(bot, chatID, messageID, text, markup)
 	default:
 		telegram.AnswerCallback(bot, cb.ID, "未知药园操作")
@@ -667,7 +684,20 @@ func renderGardenHome(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 			tgbotapi.NewInlineKeyboardButtonData("等级说明", "garden:level"),
 		),
 	)
+	if readyErr == nil && readyCount > 0 {
+		markup.InlineKeyboard = append([][]tgbotapi.InlineKeyboardButton{gardenHarvestAllRow(readyCount)}, markup.InlineKeyboard...)
+	}
 	return text, markup
+}
+
+func gardenHarvestAllRow(readyCount int64) []tgbotapi.InlineKeyboardButton {
+	label := "🌾 收获成熟药草 · 1 块"
+	if readyCount > 1 {
+		label = fmt.Sprintf("🌾 收获全部成熟药草 · %d 块", readyCount)
+	}
+	return tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData(label, "garden:harvestall"),
+	)
 }
 
 func GardenCountText(count int64, available bool) string {
@@ -710,6 +740,15 @@ func renderGardenFields(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 
 	rows := make([][]tgbotapi.InlineKeyboardButton, 0)
 	if plotErr == nil && plantingErr == nil {
+		var readyCount int64
+		for _, planting := range active {
+			if !planting.MaturesAt.After(now) {
+				readyCount++
+			}
+		}
+		if readyCount > 1 {
+			rows = append(rows, gardenHarvestAllRow(readyCount))
+		}
 		for _, plot := range plots {
 			if planting, ok := active[plot.ID]; ok {
 				if !planting.MaturesAt.After(now) {
@@ -729,18 +768,16 @@ func renderGardenFields(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 				tgbotapi.NewInlineKeyboardButtonData("🌱 一键种植", "garden:plantalllist"),
 			))
 		}
-		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("一键收获成熟", "garden:harvestall"),
-		))
 		if len(plots) < gardenMaxPlots {
 			nextNo := len(plots) + 1
 			cost := gardenPlotCosts[nextNo]
 			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("开垦第 %d 块田（%d积分）", nextNo, cost), "garden:open"),
+				tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("开垦第 %d 块田 · %d 积分", nextNo, cost), fmt.Sprintf("garden:open:%d:%d", nextNo, cost)),
 			))
 		}
 	}
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("刷新灵田", "garden:fields"),
 		tgbotapi.NewInlineKeyboardButtonData("返回药园", "garden:home"),
 	))
 	return b.String(), tgbotapi.NewInlineKeyboardMarkup(rows...)
@@ -823,15 +860,15 @@ func renderGardenSeedShop(userID int64) (string, tgbotapi.InlineKeyboardMarkup) 
 		heldText := GardenCountText(int64(inv[cfg.SeedName]), invErr == nil)
 		b.WriteString(fmt.Sprintf("%s：`%d` 积分，产量 `%s`，成熟 `%s`，今日剩余 `%s`，持有 `%s`\n",
 			textfmt.InventoryItemMarkdownName(cfg.SeedName), cfg.Price, gardenYieldText(cfg), gardenDurationPreview(cfg, experience, progressErr), leftText, heldText))
-		label := fmt.Sprintf("买 %s（%d）", cfg.HerbName, cfg.Price)
-		if purchaseErr != nil {
-			label = fmt.Sprintf("%s 额度读取失败", cfg.HerbName)
-		} else if left <= 0 {
-			label = fmt.Sprintf("%s 已售罄", cfg.HerbName)
-		}
-		if purchaseErr == nil {
+		switch {
+		case purchaseErr != nil || !pointsAvailable:
+		case left <= 0:
+			b.WriteString("  今日额度已用完\n")
+		case points < cfg.Price:
+			fmt.Fprintf(&b, "  还差 `%d` 积分\n", cfg.Price-points)
+		default:
 			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData(label, fmt.Sprintf("garden:buy:%s", cfg.Key)),
+				tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("买 %s · %d 积分", cfg.HerbName, cfg.Price), fmt.Sprintf("garden:buy:%s", cfg.Key)),
 			))
 		}
 	}
@@ -840,6 +877,7 @@ func renderGardenSeedShop(userID int64) (string, tgbotapi.InlineKeyboardMarkup) 
 		tgbotapi.NewInlineKeyboardButtonData("灵田管理", "garden:fields"),
 	))
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("刷新商店", "garden:shop"),
 		tgbotapi.NewInlineKeyboardButtonData("返回药园", "garden:home"),
 	))
 	return b.String(), tgbotapi.NewInlineKeyboardMarkup(rows...)
@@ -897,7 +935,12 @@ func renderGardenHerbMarket(userID int64) (string, tgbotapi.InlineKeyboardMarkup
 	}
 
 	var b strings.Builder
-	b.WriteString("🏪 **【药铺回收】**\n\n药铺回收会直接兑换积分，急收额度按北京时间每日 22:00 刷新。\n")
+	b.WriteString("🏪 **【药铺回收】**\n\n药草可兑换积分；超出急收额度的部分按基础价结算。\n急收额度于北京时间每日 22:00 刷新。\n")
+	var wallet model.User
+	if err := storage.DB.Select("points").Where("telegram_id = ?", userID).Take(&wallet).Error; err == nil {
+		fmt.Fprintf(&b, "当前积分：`%d`\n", wallet.Points)
+	}
+	b.WriteString("\n")
 	if len(offers) > 0 {
 		b.WriteString("今日药市急收：\n")
 		for _, offer := range offers {
@@ -915,6 +958,7 @@ func renderGardenHerbMarket(userID int64) (string, tgbotapi.InlineKeyboardMarkup
 	b.WriteString("\n")
 
 	rows := make([][]tgbotapi.InlineKeyboardButton, 0)
+	hasHerbs := false
 	if invErr != nil {
 		b.WriteString("药草库存读取失败，请稍后再试。\n")
 	} else {
@@ -923,6 +967,7 @@ func renderGardenHerbMarket(userID int64) (string, tgbotapi.InlineKeyboardMarkup
 			if qty <= 0 {
 				continue
 			}
+			hasHerbs = true
 			basePrice := GardenHerbBaseSellPrice(cfg)
 			line := fmt.Sprintf("%s：`%d` 株，基础回收 `%d` 积分/株", textfmt.InventoryItemMarkdownName(cfg.HerbName), qty, basePrice)
 			if offer, ok := offerBySeed[cfg.Key]; ok && offer.Price > basePrice {
@@ -939,16 +984,20 @@ func renderGardenHerbMarket(userID int64) (string, tgbotapi.InlineKeyboardMarkup
 			b.WriteString(line + "\n")
 			if marketSalesErr == nil {
 				rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-					tgbotapi.NewInlineKeyboardButtonData("回收1株 "+cfg.HerbName, "garden:sellone:"+cfg.Key),
-					tgbotapi.NewInlineKeyboardButtonData("指定数量", "garden:sellqty:"+cfg.Key),
+					tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("回收 %s · 持有 %d 株", cfg.HerbName, qty), "garden:sellqty:"+cfg.Key),
 				))
 			}
 		}
-		if len(rows) == 0 {
+		if !hasHerbs {
 			b.WriteString("暂未收获可回收药草。\n")
+		} else if marketSalesErr != nil {
+			b.WriteString("急收额度暂不可用，请刷新后重试。\n")
 		}
 	}
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("刷新药铺", "garden:market"),
+		tgbotapi.NewInlineKeyboardButtonData("返回灵田", "garden:fields"),
+	), tgbotapi.NewInlineKeyboardRow(
 		tgbotapi.NewInlineKeyboardButtonData("草药背包", "garden:herbs"),
 		tgbotapi.NewInlineKeyboardButtonData("返回药园", "garden:home"),
 	))
@@ -964,9 +1013,14 @@ func renderGardenRecipes(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 	if invErr != nil {
 		log.Printf("⚠️ 读取丹方炼丹库存失败: user=%d err=%s", userID, textfmt.FormatPlainError(invErr))
 	}
+	var wallet model.User
+	walletErr := storage.DB.Select("points").Where("telegram_id = ?", userID).Take(&wallet).Error
+	if walletErr != nil {
+		log.Printf("⚠️ 读取炼丹钱包失败: user=%d err=%s", userID, textfmt.FormatPlainError(walletErr))
+	}
 
 	var b strings.Builder
-	b.WriteString("🧪 **【丹方炼丹】**\n\n丹方永久解锁，炼丹当前为必成。\n\n")
+	fmt.Fprintf(&b, "🧪 **【丹方炼丹】**\n\n当前积分：`%s`\n丹方永久解锁，炼丹当前为必成。\n\n", GardenCountText(int64(wallet.Points), walletErr == nil))
 	if unlockedErr != nil {
 		b.WriteString("丹方解锁状态读取失败，请稍后再试。\n\n")
 	}
@@ -989,29 +1043,49 @@ func renderGardenRecipes(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 		productCountText := GardenCountText(int64(inv[cfg.ProductName]), invErr == nil)
 		b.WriteString(fmt.Sprintf("解锁 `%d` 积分，炼丹 `%d` 积分，持有成丹 `%s`\n", cfg.UnlockPrice, cfg.AlchemyCost, productCountText))
 		b.WriteString("材料：")
+		var missing []string
 		for i, mat := range cfg.Materials {
 			if i > 0 {
 				b.WriteString("，")
 			}
 			matCountText := GardenCountText(int64(inv[mat.ItemName]), invErr == nil)
 			b.WriteString(fmt.Sprintf("%s x%d（有%s）", textfmt.InventoryItemMarkdownName(mat.ItemName), mat.Quantity, matCountText))
+			if deficit := mat.Quantity - inv[mat.ItemName]; invErr == nil && deficit > 0 {
+				missing = append(missing, fmt.Sprintf("%s ×%d", textfmt.InventoryItemMarkdownName(mat.ItemName), deficit))
+			}
 		}
-		b.WriteString("\n\n")
+		b.WriteString("\n")
 
-		if unlockedErr != nil || invErr != nil {
+		if unlockedErr != nil || walletErr != nil {
+			b.WriteString("\n")
 			continue
 		}
-		if unlocked[cfg.Key] {
-			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData("炼制 "+cfg.ProductName, "garden:alchemy:"+cfg.Key),
-			))
-		} else {
-			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("参悟 %s（%d）", cfg.Name, cfg.UnlockPrice), "garden:recipebuy:"+cfg.Key),
-			))
+		if !unlocked[cfg.Key] {
+			if deficit := cfg.UnlockPrice - wallet.Points; deficit > 0 {
+				fmt.Fprintf(&b, "参悟还差 `%d` 积分。\n", deficit)
+			} else {
+				rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+					tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("参悟 %s · %d 积分", cfg.Name, cfg.UnlockPrice), "garden:recipebuy:"+cfg.Key),
+				))
+			}
+		} else if invErr == nil {
+			if deficit := cfg.AlchemyCost - wallet.Points; deficit > 0 {
+				missing = append(missing, fmt.Sprintf("`%d` 积分", deficit))
+			}
+			if len(missing) > 0 {
+				fmt.Fprintf(&b, "炼制还缺：%s。\n", strings.Join(missing, "、"))
+			} else {
+				rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+					tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("炼制 %s · %d 积分", cfg.ProductName, cfg.AlchemyCost), "garden:alchemy:"+cfg.Key),
+				))
+			}
 		}
+		b.WriteString("\n")
 	}
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("刷新丹方", "garden:recipes"),
+		tgbotapi.NewInlineKeyboardButtonData("返回灵田", "garden:fields"),
+	), tgbotapi.NewInlineKeyboardRow(
 		tgbotapi.NewInlineKeyboardButtonData("返回药园", "garden:home"),
 	))
 	return b.String(), tgbotapi.NewInlineKeyboardMarkup(rows...)
@@ -1135,7 +1209,7 @@ func createGardenHerbMarketSaleIfMissingInTx(tx *gorm.DB, sale *model.GardenHerb
 	return nil
 }
 
-func gardenOpenNextPlot(userID int64) error {
+func gardenOpenNextPlot(userID int64, expectedNo, expectedCost int) error {
 	return storage.DB.Transaction(func(tx *gorm.DB) error {
 		var count int64
 		if err := tx.Model(&model.GardenPlot{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
@@ -1146,6 +1220,9 @@ func gardenOpenNextPlot(userID int64) error {
 		}
 		nextNo := int(count) + 1
 		cost := gardenPlotCosts[nextNo]
+		if nextNo != expectedNo || cost != expectedCost {
+			return errGardenPlotQuoteStale
+		}
 		if cost > 0 {
 			if err := storage.ApplyPointDeltaInTx(tx, userID, -cost, "garden_plot_open", fmt.Sprintf("开垦第 %d 块灵田，消耗 %d 积分", nextNo, cost), "garden_plot", strconv.Itoa(nextNo)); err != nil {
 				return err
@@ -1311,8 +1388,7 @@ func GardenSellHerbQuantity(userID int64, seedKey string, requestedQty int) (int
 		if res.RowsAffected == 0 {
 			return storage.ErrGardenHerbNotEnough
 		}
-		baseQty := qty - urgentQty
-		txGained = baseQty*basePrice + urgentQty*urgentPrice
+		txGained = gardenSalePoints(qty, basePrice, urgentQty, urgentPrice)
 		desc := fmt.Sprintf("药铺回收【%s】x%d，获得 %d 积分", gardenPointDescriptionName(cfg.HerbName), qty, txGained)
 		if urgentQty > 0 {
 			desc = fmt.Sprintf("药铺回收【%s】x%d，急收 x%d，获得 %d 积分", gardenPointDescriptionName(cfg.HerbName), qty, urgentQty, txGained)
@@ -1794,12 +1870,20 @@ func sendGardenScreen(bot *tgbotapi.BotAPI, chatID int64, text string, markup tg
 }
 
 func editGardenScreen(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string, markup tgbotapi.InlineKeyboardMarkup) {
+	if err := tryEditGardenScreen(bot, chatID, messageID, text, markup); err != nil {
+		log.Printf("编辑药园菜单失败: chat=%d message=%d err=%s", chatID, messageID, textfmt.FormatTelegramSendError(err))
+	}
+}
+
+func tryEditGardenScreen(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string, markup tgbotapi.InlineKeyboardMarkup) error {
 	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
 	edit.ParseMode = "Markdown"
 	edit.ReplyMarkup = &markup
-	if _, err := bot.Send(telegram.PrepareCopyable(edit)); err != nil {
-		log.Printf("编辑药园菜单失败: chat=%d message=%d err=%s", chatID, messageID, textfmt.FormatTelegramSendError(err))
+	_, err := bot.Send(telegram.PrepareCopyable(edit))
+	if telegram.IsTelegramMessageNotModifiedError(err) {
+		return nil
 	}
+	return err
 }
 
 func gardenBackHomeMarkup() tgbotapi.InlineKeyboardMarkup {

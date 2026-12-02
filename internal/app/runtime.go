@@ -388,6 +388,26 @@ func dispatchTelegramUpdate(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob
 				}
 				return
 			}
+			isOwnPrivateChat := cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.IsPrivate() && cb.Message.Chat.ID == cb.From.ID
+			if isOwnPrivateChat && !strings.HasPrefix(cb.Data, "garden:") {
+				game.LeaveGardenSellFlow(cb.From.ID)
+				game.LeaveGardenOpenFlow(cb.From.ID)
+			}
+			if market.HandleSpiritFireListingCallback(bot, cb) {
+				if isOwnPrivateChat {
+					game.LeaveSpiritFireLoadout(cb.From.ID)
+				}
+				return
+			}
+			if isOwnPrivateChat {
+				market.LeaveSpiritFireListing(cb.From.ID)
+				if !strings.HasPrefix(cb.Data, "sf:draft:") {
+					game.LeaveSpiritFireLoadout(cb.From.ID)
+				}
+			}
+			if game.HandleSpiritFireCallback(bot, cb) {
+				return
+			}
 			if activity.HandleLotteryEntryCallback(bot, cb) {
 				return
 			}

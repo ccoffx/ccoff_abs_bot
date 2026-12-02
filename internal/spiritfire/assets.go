@@ -42,9 +42,20 @@ func SaveLoadout(tx *gorm.DB, user int64, ids []uint, now time.Time) error {
 	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "user_id"}, {Name: "effective_day"}}, DoUpdates: clause.AssignmentColumns([]string{"fire_ids"})}).Create(&p).Error
 }
 func Equip(db *gorm.DB, user int64, ids []uint, now time.Time) error {
+	return equip(db, user, ids, "", now)
+}
+
+func EquipForDay(db *gorm.DB, user int64, ids []uint, day string, now time.Time) error {
+	return equip(db, user, ids, day, now)
+}
+
+func equip(db *gorm.DB, user int64, ids []uint, day string, now time.Time) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		if err := Lock(tx); err != nil {
 			return err
+		}
+		if day != "" && day != Tomorrow(now) {
+			return ErrChanged
 		}
 		ok, err := Eligible(tx, user, now)
 		if err != nil {
@@ -233,6 +244,29 @@ func Confirm(db *gorm.DB, user int64, key string, now time.Time) error {
 		return tx.Model(&q).Update("done", true).Error
 	})
 }
+
+func CancelQuote(db *gorm.DB, user int64, key, action string) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := Lock(tx); err != nil {
+			return err
+		}
+		return tx.Where("id = ? AND user_id = ? AND action = ? AND done = ?", key, user, action, false).Delete(&model.SpiritFireQuote{}).Error
+	})
+}
+
+func CancelPendingQuotes(db *gorm.DB, user int64, actions []string, now time.Time) (int64, error) {
+	var cancelled int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := Lock(tx); err != nil {
+			return err
+		}
+		result := tx.Where("user_id = ? AND action IN ? AND done = ? AND expires_at > ?", user, actions, false, now).Delete(&model.SpiritFireQuote{})
+		cancelled = result.RowsAffected
+		return result.Error
+	})
+	return cancelled, err
+}
+
 func closeListing(tx *gorm.DB, id uint) error {
 	if id == 0 {
 		return nil

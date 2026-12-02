@@ -70,6 +70,37 @@ func TestSeekingTenAndReplay(t *testing.T) {
 	}
 }
 
+func TestSeekingExactRemainingAndCancel(t *testing.T) {
+	db, now := fixture(t)
+	oldBatch, err := SeekingQuote(db, 1, "seek", 10, now)
+	must(t, err)
+	single, err := SeekingQuote(db, 1, "seek", 1, now)
+	must(t, err)
+	must(t, seekConfirmWithRoll(db, single, now, func(lower, upper int) int { return upper }))
+	if err := Confirm(db, 1, oldBatch.ID, now); err == nil {
+		t.Fatal("stale batch incorrectly reduced or overran the quota")
+	}
+	batch, err := SeekingQuote(db, 1, "seek", 9, now)
+	must(t, err)
+	if batch.Points != 900 || batch.Quantity != 9 {
+		t.Fatalf("wrong remaining quote: %+v", batch)
+	}
+	must(t, CancelQuote(db, 2, batch.ID, "seek"))
+	must(t, seekConfirmWithRoll(db, batch, now, func(lower, upper int) int { return upper }))
+	must(t, CancelQuote(db, 1, batch.ID, "seek"))
+	must(t, Confirm(db, 1, batch.ID, now))
+	user, wallet := seekingState(t, db, 1)
+	if user.Points != 99000 || wallet.Fragments != 10 {
+		t.Fatalf("wrong totals: %d points; %d fragments", user.Points, wallet.Fragments)
+	}
+	quote, err := SeekingQuote(db, 1, "scroll_buy", 1, now)
+	must(t, err)
+	must(t, CancelQuote(db, 1, quote.ID, "scroll_buy"))
+	if err := Confirm(db, 1, quote.ID, now); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("cancelled quote remained usable: %v", err)
+	}
+}
+
 func TestSeekingDailyLimit(t *testing.T) {
 	db, now := fixture(t)
 	local := now.In(Location)
@@ -255,7 +286,7 @@ func TestSeekingFailureDoesNotConsume(t *testing.T) {
 
 func TestSeekingAuthorizationExpiryAndConcurrentLastFire(t *testing.T) {
 	db, now := fixture(t)
-	for _, bad := range []int{-1, 0, 2, 100} {
+	for _, bad := range []int{-1, 0, 11, 100} {
 		if _, err := SeekingQuote(db, 1, "seek", bad, now); err == nil {
 			t.Fatal("accepted quantity", bad)
 		}

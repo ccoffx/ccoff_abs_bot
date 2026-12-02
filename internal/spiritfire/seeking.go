@@ -51,7 +51,7 @@ func checkSeekingLimit(tx *gorm.DB, user int64, quantity int, now time.Time) err
 		return ErrSeekingDailyLimit
 	}
 	if quantity > remaining {
-		return fmt.Errorf("今日异火寻缘还可抽 %d 次，请使用单抽", remaining)
+		return fmt.Errorf("今日异火寻缘还可抽 %d 次，请重新选择次数", remaining)
 	}
 	return nil
 }
@@ -73,8 +73,8 @@ func SeekingQuote(db *gorm.DB, user int64, action string, quantity int, now time
 		cost := 0
 		switch action {
 		case "seek":
-			if quantity != 1 && quantity != 10 {
-				return errors.New("寻缘仅支持单次或十次")
+			if quantity < 1 || quantity > SeekingDailyLimit {
+				return fmt.Errorf("寻缘次数须为 1–%d", SeekingDailyLimit)
 			}
 			if err := checkSeekingLimit(tx, user, quantity, now); err != nil {
 				return err
@@ -116,7 +116,7 @@ func confirmSeeking(tx *gorm.DB, q model.SpiritFireQuote, now time.Time, roll fu
 		return ErrIneligible
 	}
 	if q.Action == "seek" {
-		if (q.Quantity != 1 && q.Quantity != 10) || q.Points != q.Quantity*SeekingCost {
+		if q.Quantity < 1 || q.Quantity > SeekingDailyLimit || q.Points != q.Quantity*SeekingCost {
 			return ErrChanged
 		}
 		if err := checkSeekingLimit(tx, q.UserID, q.Quantity, now); err != nil {
