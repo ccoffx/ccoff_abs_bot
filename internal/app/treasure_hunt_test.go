@@ -133,9 +133,9 @@ func TestTreasureFullRoundConservationAndIdempotency(t *testing.T) {
 		wantPool   int
 		wantLedger int64
 	}{
-		{"current", 2, "", "奖励：空箱×3、1分×3、2分×2、10分×1。", 101, 15},
-		{"legacyBalanced", 2, "[0,1,1,1,2,2,2,3,5]", "奖励：空箱×1、1分×3、2分×3、3分×1、5分×1。", 101, 17},
-		{"legacy3", 3, "[0,0,0,0,2,2,2,5,10]", "奖励：空箱×4、2分×3、5分×1、10分×1。", 106, 14},
+		{"current", 2, "", "奖励：空箱×3、1分×3、2分×2、10分×1。", 100, 15},
+		{"legacyBalanced", 2, "[0,1,1,1,2,2,2,3,5]", "奖励：空箱×1、1分×3、2分×3、3分×1、5分×1。", 100, 17},
+		{"legacy3", 3, "[0,0,0,0,2,2,2,5,10]", "奖励：空箱×4、2分×3、5分×1、10分×1。", 103, 14},
 		{"legacy2", 2, "[0,0,0,0,2,2,2,5,10]", "奖励：空箱×4、2分×3、5分×1、10分×1。", 100, 14},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -190,8 +190,8 @@ func TestTreasureFullRoundConservationAndIdempotency(t *testing.T) {
 			if err != nil || !strings.Contains(panel, fmt.Sprintf("每箱消耗 %d 积分", scenario.cost)) {
 				t.Fatal("panel lost the saved round cost", err)
 			}
-			if scenario.wantPool == 101 && (!strings.Contains(panel, "净回收 1 分") || strings.Contains(panel, "系统补贴")) {
-				t.Fatal("full round must recover 1 point")
+			if scenario.name == "current" && (!strings.Contains(panel, "本局回收 1 分，注入天道奖池 0 分") || strings.Contains(panel, "系统补贴")) {
+				t.Fatal("full round should recover 1 point without funding the pool")
 			}
 			if !strings.Contains(panel, scenario.summary) {
 				t.Fatal("panel did not preserve its reward distribution")
@@ -326,10 +326,53 @@ func TestTreasurePartialSettlementAndPoolRollback(t *testing.T) {
 				if burst || treasureTestPool(t) != 299 || treasureTestBalance(t, 1) != 108 {
 					t.Fatal("subsidy deducted fusion pool")
 				}
-			} else if !burst || treasureTestPool(t) != 1 || treasureTestCount(t, &modelpkg.RedPacket{}) != 1 {
+			} else if !burst || treasureTestPool(t) != 0 || treasureTestCount(t, &modelpkg.RedPacket{}) != 1 {
 				t.Fatal("lost points did not reach fusion pool exactly once")
 			}
 		})
+	}
+}
+
+func TestTreasurePoolShareRoundsDownPerRound(t *testing.T) {
+	path := setupTreasureTestDB(t)
+	if err := storage.DB.Create(&modelpkg.SystemConfig{Key: "fusion_pool_points", Value: "298"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	first := newTreasureTestRound(t, -100)
+	treasureTestPick(t, first, 3, 1)
+	if closed, burst, err := activity.CloseTreasureRound(first.ID, first.ExpiresAt); err != nil || !closed || burst || treasureTestPool(t) != 298 {
+		t.Fatalf("first 1-point loss: closed=%v burst=%v err=%v", closed, burst, err)
+	}
+	if closed, burst, err := activity.CloseTreasureRound(first.ID, first.ExpiresAt); err != nil || closed || burst {
+		t.Fatalf("duplicate settlement: closed=%v burst=%v err=%v", closed, burst, err)
+	}
+	reopened, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := storage.DB
+	storage.DB = reopened
+	t.Cleanup(func() { sqlDB, _ := reopened.DB(); _ = sqlDB.Close(); storage.DB = previous })
+	for _, scenario := range []struct {
+		boxes          []int
+		pool, injected int
+		burst          bool
+	}{
+		{[]int{3}, 298, 0, false},
+		{[]int{0, 3}, 299, 1, false},
+		{[]int{0, 1}, 1, 2, true},
+	} {
+		round := newTreasureTestRound(t, -200)
+		for index, box := range scenario.boxes {
+			treasureTestPick(t, round, box, int64(index+1))
+		}
+		closed, burst, err := activity.CloseTreasureRound(round.ID, round.ExpiresAt)
+		if err != nil || !closed || burst != scenario.burst || treasureTestPool(t) != scenario.pool {
+			t.Fatalf("boxes %v: closed=%v burst=%v err=%v", scenario.boxes, closed, burst, err)
+		}
+		if err := storage.DB.First(&round, round.ID).Error; err != nil || round.PoolInjected != scenario.injected {
+			t.Fatalf("boxes %v: injected=%d want=%d err=%v", scenario.boxes, round.PoolInjected, scenario.injected, err)
+		}
 	}
 }
 

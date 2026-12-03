@@ -220,19 +220,17 @@ func CloseTreasureRound(roundID uint, now time.Time) (bool, bool, error) {
 		for _, pick := range picks {
 			net += pick.Cost - pick.Reward
 		}
-		if net < 0 {
-			net = 0
-		}
+		injected := max(net, 0) / 2
 		pool := 0
-		if net > 0 {
+		if injected > 0 {
 			var err error
-			pool, burst, err = storage.AddPointsToFusionPoolInTx(tx, net, round.ChatID)
+			pool, burst, err = storage.AddPointsToFusionPoolInTx(tx, injected, round.ChatID)
 			if err != nil {
 				return err
 			}
 		}
 		res := tx.Model(&model.TreasureRound{}).Where("id = ? AND status = ?", roundID, TreasureActive).
-			Updates(map[string]interface{}{"status": TreasureClosed, "closed_at": now, "pool_injected": net, "pool_after": pool,
+			Updates(map[string]interface{}{"status": TreasureClosed, "closed_at": now, "pool_injected": injected, "pool_after": pool,
 				"fire_id": fire.ID, "fire_name": fire.Name, "fire_owner_id": fire.OwnerID})
 		if res.Error != nil {
 			return res.Error

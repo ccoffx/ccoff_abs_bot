@@ -53,10 +53,13 @@ func TestTreasureFireSettlementAtomicityAndRestart(t *testing.T) {
 			const groupID int64 = -200
 			config.AppConfig.NoticeGroupID = groupID
 			treasureFireEligibleUser(t)
-			if err := storage.DB.Create(&model.SystemConfig{Key: "fusion_pool_points", Value: "299"}).Error; err != nil {
+			if err := storage.DB.Create(&model.SystemConfig{Key: "fusion_pool_points", Value: "297"}).Error; err != nil {
 				t.Fatal(err)
 			}
 			round := newTreasureTestRound(t, -100)
+			if err := storage.DB.Model(&round).Updates(map[string]any{"entry_cost": 3, "rewards_json": "[0,0,0,0,2,2,2,5,10]"}).Error; err != nil {
+				t.Fatal(err)
+			}
 			treasureTestPick(t, round, 8, 1)
 			for box := 0; box < 8; box++ {
 				treasureTestPick(t, round, box, int64(box+2))
@@ -72,7 +75,7 @@ func TestTreasureFireSettlementAtomicityAndRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 				closed, burst, err := activity.CloseTreasureRound(round.ID, time.Now())
-				if err == nil || closed || burst || treasureFireOwnedCount(t) != 0 || treasureTestPool(t) != 299 || treasureTestCount(t, &model.RedPacket{}) != 0 || treasureTestCount(t, &model.SpiritFireNotice{}) != 0 || treasureTestCount(t, &model.AuditLog{}) != 0 {
+				if err == nil || closed || burst || treasureFireOwnedCount(t) != 0 || treasureTestPool(t) != 297 || treasureTestCount(t, &model.RedPacket{}) != 0 || treasureTestCount(t, &model.SpiritFireNotice{}) != 0 || treasureTestCount(t, &model.AuditLog{}) != 0 {
 					t.Fatal("failed settlement leaked fire, notice, audit or pool changes", err)
 				}
 				if err := storage.DB.First(&round, round.ID).Error; err != nil || round.Status != activity.TreasureActive || round.FireID != 0 {
@@ -89,7 +92,7 @@ func TestTreasureFireSettlementAtomicityAndRestart(t *testing.T) {
 			if err := storage.DB.First(&round, round.ID).Error; err != nil || round.FireID <= 1 || round.FireOwnerID != 1 || round.FireName == "" {
 				t.Fatal("settlement lost fire receipt", err)
 			}
-			if treasureTestBalance(t, 1) != 108 || treasureTestCount(t, &model.SpiritFireNotice{}) != 2 || treasureTestCount(t, &model.AuditLog{}) != 1 || treasureTestCount(t, &model.RedPacket{}) != 1 {
+			if treasureTestBalance(t, 1) != 107 || treasureTestCount(t, &model.SpiritFireNotice{}) != 2 || treasureTestCount(t, &model.AuditLog{}) != 1 || treasureTestCount(t, &model.RedPacket{}) != 1 {
 				t.Fatal("fire changed jackpot points or created duplicate rewards")
 			}
 			var notice model.SpiritFireNotice

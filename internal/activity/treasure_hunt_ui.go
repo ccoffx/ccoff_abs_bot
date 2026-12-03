@@ -72,11 +72,15 @@ func RenderTreasurePanel(round model.TreasureRound, picks []model.TreasurePick) 
 	text.WriteString("每天不限局数，本局结算后可立即发起下一局。\n")
 	fmt.Fprintf(&text, "🔥 仅 10 分宝箱有 1/%d 概率额外开出未认主异火，结算时揭晓。\n需有效且未暂停的斗师及以上正式听书账号；异火池为空时不发放。\n", spiritfire.TreasureFireOneIn)
 	if round.Status == TreasureClosed {
-		fmt.Fprintf(&text, "\n🏁 本局已结束 · 已开 %d/9 箱\n总消耗 %d 分，总奖励 %d 分。\n净回收 %d 分已进入天道奖池。\n", len(picks), spent, won, round.PoolInjected)
+		fmt.Fprintf(&text, "\n🏁 本局已结束 · 已开 %d/9 箱\n总消耗 %d 分，总奖励 %d 分。\n", len(picks), spent, won)
+		if spent > won {
+			fmt.Fprintf(&text, "本局回收 %d 分，注入天道奖池 %d 分。\n", spent-won-round.PoolInjected, round.PoolInjected)
+		}
 		if won > spent {
 			fmt.Fprintf(&text, "本局系统补贴 %d 分，未扣天道奖池。\n", won-spent)
 		}
 	} else {
+		text.WriteString("本局净亏损的一半向下取整后计入天道奖池，其余由系统回收，不跨局结转。\n")
 		fmt.Fprintf(&text, "\n⏳ 截止 %s（北京时间）· 已开 %d/9 箱\n点击下方未开启的宝箱即可开箱并扣分。\n", round.ExpiresAt.In(time.FixedZone("CST", 8*3600)).Format("15:04:05"), len(picks))
 	}
 	if len(picks) > 0 {
@@ -201,7 +205,7 @@ func finishTreasureRound(bot *tgbotapi.BotAPI, roundID uint, now time.Time) bool
 		if burst {
 			var round model.TreasureRound
 			if err := storage.DB.First(&round, roundID).Error; err == nil {
-				telegram.NotifyFusionPoolBurst(bot, round.ChatID, "群内寻宝净回收积分注入天道")
+				telegram.NotifyFusionPoolBurst(bot, round.ChatID, "群内寻宝积分注入天道")
 			}
 		}
 	}
