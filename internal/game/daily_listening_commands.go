@@ -447,7 +447,7 @@ func formatDailyListeningStat(title string, stat model.DailyListeningStat, total
 	)
 }
 
-func settleCultivationListeningInTx(tx *gorm.DB, userID int64, now time.Time) (model.Cultivation, error) {
+func settleCultivationListeningInTx(tx *gorm.DB, userID int64, now time.Time, onlyDays ...string) (model.Cultivation, error) {
 	var cul model.Cultivation
 	var total float64
 	// Acquire a SQLite write lock before reading either the totals or the cursor.
@@ -479,7 +479,7 @@ func settleCultivationListeningInTx(tx *gorm.DB, userID int64, now time.Time) (m
 	var base float64
 	var err error
 	var version string
-	total, base, version, err = settleListeningDaysInTx(tx, &cul, now)
+	total, base, version, err = settleListeningDaysInTx(tx, &cul, now, onlyDays...)
 	if err != nil {
 		return cul, err
 	}

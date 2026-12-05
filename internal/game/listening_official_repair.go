@@ -94,7 +94,7 @@ func RepairOfficialListeningDay(userID int64, day string, apply bool, expectedDe
 			if err := tx.Where("user_id = ? AND day_key = ?", userID, day).First(&snapshot).Error; err != nil {
 				return fmt.Errorf("refresh bonus snapshot before repair: %w", err)
 			}
-			fire = spiritfire.Bonus(target.BonusListeningSeconds(), target.EffectiveHours, snapshot.Percent)
+			fire = spiritfire.DailyBonus(target, snapshot.EffectivePercent(), state.BonusBalanceDay)
 		}
 		owner, err := sectbonus.DailyBonus(tx, target)
 		if err != nil {

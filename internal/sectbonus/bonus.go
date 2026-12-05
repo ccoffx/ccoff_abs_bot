@@ -3,7 +3,6 @@ package sectbonus
 import (
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"time"
 
@@ -60,8 +59,8 @@ func DailyBonus(tx *gorm.DB, stat model.DailyListeningStat) (float64, error) {
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return 0, err
 	}
-	if err == nil && r.Enabled && !math.IsNaN(stat.EffectiveHours) && !math.IsInf(stat.EffectiveHours, 0) {
-		return math.Max(0, stat.EffectiveHours) * Percent / 100, nil
+	if err == nil && r.Enabled {
+		return stat.CultivationBonusHours(Percent), nil
 	}
 	return 0, nil
 }
@@ -93,8 +92,8 @@ func RefreshDailyBatch(tx *gorm.DB, stats []model.DailyListeningStat) error {
 		}
 		index := sort.Search(len(revisions), func(j int) bool { return revisions[j].DayKey <= stat.DayKey })
 		bonus := 0.0
-		if index < len(revisions) && revisions[index].Enabled && !math.IsNaN(stat.EffectiveHours) && !math.IsInf(stat.EffectiveHours, 0) {
-			bonus = math.Max(0, stat.EffectiveHours) * Percent / 100
+		if index < len(revisions) && revisions[index].Enabled {
+			bonus = stat.CultivationBonusHours(Percent)
 		}
 		if err := refreshDailyBonus(tx, stat, bonus); err != nil {
 			return err

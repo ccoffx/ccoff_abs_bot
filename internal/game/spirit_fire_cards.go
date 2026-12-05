@@ -489,7 +489,7 @@ func handleFireLoadoutCallback(bot *tgbotapi.BotAPI, user int64, message int, ac
 	if len(draft.IDs) != before {
 		notice = "⚠️ 已从草稿移除不再可用的异火，请重新核对后保存。"
 	}
-	text := fmt.Sprintf("🔥 <b>调整明日搭配</b>\n\n已选 %d 种 · 生效日：%s（北京时间）\n单火无需掌控，多火须全部已掌控。清空后仍需点击保存。", len(draft.IDs), draft.Day)
+	text := fmt.Sprintf("🔥 <b>调整明日搭配</b>\n\n已选 %d 种 · 生效日：%s（北京时间）\n单火全额生效，多火按加成之和的 %d%% 生效。\n单火无需掌控，多火须全部已掌控。清空后仍需点击保存。", len(draft.IDs), draft.Day, spiritfire.FusionEfficiencyPercent)
 	if notice != "" {
 		text += "\n\n" + html.EscapeString(notice)
 	}

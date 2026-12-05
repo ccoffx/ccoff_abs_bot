@@ -1,6 +1,7 @@
 package spiritfire
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -11,25 +12,40 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Bonus uses credited listening and ordinary suppressed hours, excluding
-// retreat improvements. Fire and retreat rewards are added independently;
-// the resulting cultivation is not limited to the ordinary daily cap.
-func Bonus(creditedSeconds, base float64, percent int) float64 {
-	if math.IsNaN(creditedSeconds) || math.IsInf(creditedSeconds, 0) || creditedSeconds < 0 || math.IsNaN(base) || math.IsInf(base, 0) || base < 0 || percent < 0 {
+const FusionEfficiencyPercent = 80
+
+// DailyBonus applies the rule in effect for the cultivation day to ordinary
+// cultivation. Retreat and sect owner bonuses are settled independently.
+func DailyBonus(stat model.DailyListeningStat, percent float64, balanceDay string) float64 {
+	if balanceDay != "" && stat.DayKey >= balanceDay {
+		return stat.CultivationBonusHours(percent)
+	}
+
+	base := stat.EffectiveHours
+	if math.IsNaN(base) || math.IsInf(base, 0) || base < 0 || percent < 0 {
+		return 0
+	}
+
+	creditedSeconds := stat.BonusListeningSeconds()
+	if math.IsNaN(creditedSeconds) || math.IsInf(creditedSeconds, 0) || creditedSeconds < 0 {
 		return 0
 	}
 	creditedHours := math.Min(24, creditedSeconds/3600)
-	return math.Max(0, creditedHours-base) * float64(percent) / 100
+	return math.Max(0, creditedHours-base) * percent / 100
 }
 
 // Snapshot resolves historical loadout revisions, not current ownership. A
 // transfer cannot rewrite yesterday, and late ABS corrections use the same rate.
 func Snapshot(tx *gorm.DB, user int64, day string) (model.SpiritFireDaily, error) {
-	s := model.SpiritFireDaily{UserID: user, DayKey: day, FireIDs: "[]"}
 	var state model.SpiritFireState
 	if err := tx.First(&state, 1).Error; err != nil {
-		return s, err
+		return model.SpiritFireDaily{}, err
 	}
+	return snapshot(tx, user, day, state)
+}
+
+func snapshot(tx *gorm.DB, user int64, day string, state model.SpiritFireState) (model.SpiritFireDaily, error) {
+	s := model.SpiritFireDaily{UserID: user, DayKey: day, FireIDs: "[]", FusionEfficiencyPercent: 100}
 	if day < state.LaunchDay {
 		return s, nil
 	}
@@ -49,17 +65,8 @@ func Snapshot(tx *gorm.DB, user int64, day string) (model.SpiritFireDaily, error
 		return s, err
 	}
 	s.FireIDs = Encode(ids)
-	seen := map[uint]bool{}
-	for _, id := range ids {
-		if id <= 1 || seen[id] {
-			return s, fmt.Errorf("异火搭配快照异常")
-		}
-		seen[id] = true
-		var f model.SpiritFire
-		if err := tx.First(&f, id).Error; err != nil {
-			return s, err
-		}
-		s.Percent += rules.Percents[f.Grade]
+	if err := setSnapshotRate(tx, &s, ids, rules, state.BonusBalanceDay); err != nil {
+		return s, err
 	}
 	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&s).Error; err != nil {
 		return s, err
@@ -68,17 +75,71 @@ func Snapshot(tx *gorm.DB, user int64, day string) (model.SpiritFireDaily, error
 	return s, err
 }
 
+func setSnapshotRate(tx *gorm.DB, s *model.SpiritFireDaily, ids []uint, rules Rules, balanceDay string) error {
+	s.Percent = 0
+	s.FusionEfficiencyPercent = 100
+	if len(ids) > 1 && balanceDay != "" && s.DayKey >= balanceDay {
+		s.FusionEfficiencyPercent = FusionEfficiencyPercent
+	}
+	seen := map[uint]bool{}
+	for _, id := range ids {
+		if id <= 1 || seen[id] {
+			return fmt.Errorf("异火搭配快照异常")
+		}
+		seen[id] = true
+		var f model.SpiritFire
+		if err := tx.First(&f, id).Error; err != nil {
+			return err
+		}
+		s.Percent += rules.Percents[f.Grade]
+	}
+	return nil
+}
+
+func repriceBonusBalance(tx *gorm.DB, state model.SpiritFireState) error {
+	var snapshots []model.SpiritFireDaily
+	if err := tx.Where("day_key >= ? AND day_key >= ?", state.BonusBalanceDay, state.LaunchDay).Find(&snapshots).Error; err != nil {
+		return err
+	}
+	for _, snap := range snapshots {
+		var ids []uint
+		if err := json.Unmarshal([]byte(snap.FireIDs), &ids); err != nil {
+			return fmt.Errorf("read fire snapshot %d: %w", snap.ID, err)
+		}
+		if len(ids) == 0 && snap.Percent == 0 {
+			continue
+		}
+		rules, err := RulesAt(tx, snap.DayKey)
+		if err != nil {
+			return err
+		}
+		if err := setSnapshotRate(tx, &snap, ids, rules, state.BonusBalanceDay); err != nil {
+			return err
+		}
+		if err := tx.Model(&snap).UpdateColumns(map[string]any{
+			"percent": snap.Percent, "fusion_efficiency_percent": snap.FusionEfficiencyPercent,
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // RefreshDaily stores components independently. EffectiveHours retains its
 // existing meaning (ordinary suppressed hours) for sect activity calculations.
 func RefreshDaily(tx *gorm.DB, stat *model.DailyListeningStat, base float64, now time.Time) error {
 	if stat.DayKey > Day(now) {
 		return nil
 	}
-	snap, err := Snapshot(tx, stat.UserID, stat.DayKey)
+	var state model.SpiritFireState
+	if err := tx.First(&state, 1).Error; err != nil {
+		return err
+	}
+	snap, err := snapshot(tx, stat.UserID, stat.DayKey, state)
 	if err != nil {
 		return err
 	}
-	return refreshDailyWithPercent(tx, stat, base, snap.Percent)
+	return refreshDailyWithPercent(tx, stat, base, snap.EffectivePercent(), state.BonusBalanceDay)
 }
 
 // RefreshDailyBatch reuses immutable daily snapshots in a single user's locked
@@ -113,30 +174,30 @@ func RefreshDailyBatch(tx *gorm.DB, stats []model.DailyListeningStat, bases map[
 		if stat.DayKey > today {
 			continue
 		}
-		percent := 0
+		percent := 0.0
 		if stat.DayKey >= state.LaunchDay {
 			snap, ok := byDay[stat.DayKey]
 			if !ok {
 				var err error
-				snap, err = Snapshot(tx, user, stat.DayKey)
+				snap, err = snapshot(tx, user, stat.DayKey, state)
 				if err != nil {
 					return err
 				}
 				byDay[stat.DayKey] = snap
 			}
-			percent = snap.Percent
+			percent = snap.EffectivePercent()
 		}
-		if err := refreshDailyWithPercent(tx, stat, bases[stat.DayKey], percent); err != nil {
+		if err := refreshDailyWithPercent(tx, stat, bases[stat.DayKey], percent, state.BonusBalanceDay); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func refreshDailyWithPercent(tx *gorm.DB, stat *model.DailyListeningStat, base float64, percent int) error {
+func refreshDailyWithPercent(tx *gorm.DB, stat *model.DailyListeningStat, base float64, percent float64, balanceDay string) error {
 	oldBase, oldBonus := stat.BaseCultivationHours, stat.SpiritFireHours
 	stat.BaseCultivationHours = base
-	stat.SpiritFireHours = Bonus(stat.BonusListeningSeconds(), stat.EffectiveHours, percent)
+	stat.SpiritFireHours = DailyBonus(*stat, percent, balanceDay)
 	if stat.ID == 0 || (oldBase == base && oldBonus == stat.SpiritFireHours) {
 		return nil
 	}

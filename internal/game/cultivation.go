@@ -457,9 +457,11 @@ type BreakthroughOutcome struct {
 	GuaranteeFailCount int
 	GuardCount         int
 	AttemptID          uint
+	PoolCurrent        int
+	PoolBurst          bool
 }
 
-func ResolveBreakthrough(userID int64, mode string, ritualID uint, now time.Time) (*BreakthroughOutcome, error) {
+func ResolveBreakthrough(userID int64, mode string, ritualID uint, now time.Time, poolFallbackChat ...int64) (*BreakthroughOutcome, error) {
 	if ritualID != 0 && storage.DB != nil {
 		// Terminal account changes must reach the cancellation/refund path even
 		// when ABS is unavailable. Settlement still rechecks inside its transaction.
@@ -488,10 +490,10 @@ func ResolveBreakthrough(userID int64, mode string, ritualID uint, now time.Time
 			return 0, storage.ErrRandomFailed
 		}
 		return int(value.Int64()) + 1, nil
-	})
+	}, poolFallbackChat...)
 }
 
-func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, now time.Time, rollDice func() (int, error)) (*BreakthroughOutcome, error) {
+func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, now time.Time, rollDice func() (int, error), poolFallbackChat ...int64) (*BreakthroughOutcome, error) {
 	var (
 		newMajor           int
 		newMinor           int
@@ -509,8 +511,14 @@ func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, now t
 
 	var baseSuccessRate float64
 	var guardCount int
+	var poolCurrent int
+	var poolBurst bool
 
-	err := storage.DB.Transaction(func(tx *gorm.DB) error {
+	err := storage.RunFusionPoolLockedTransaction(func(tx *gorm.DB) error {
+		// Reserve the SQLite writer before reading a snapshot that will be updated.
+		if err := lockCultivationListeningTx(tx, userID); err != nil {
+			return err
+		}
 		var cul model.Cultivation
 		if err := tx.Where("user_id = ?", userID).First(&cul).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -712,6 +720,11 @@ func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, now t
 				); err != nil {
 					return err
 				}
+				var err error
+				poolCurrent, poolBurst, err = storage.AddPointsToFusionPoolInTx(tx, refundPoints, poolFallbackChat...)
+				if err != nil {
+					return fmt.Errorf("breakthrough pool injection: %w", err)
+				}
 			}
 
 			attempt := model.BreakthroughAttempt{
@@ -845,7 +858,7 @@ func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, now t
 	if err != nil {
 		return nil, err
 	}
-	return &BreakthroughOutcome{NewMajor: newMajor, NewMinor: newMinor, PillName: pillName, Roll: roll, SuccessRate: successRate, BaseSuccessRate: baseSuccessRate, IsGuaranteed: isGuaranteed, IsSuccess: isSuccess, RefundPoints: refundPoints, FailPenaltyPoints: failPenaltyPoints, TribulationFails: tribulationFails, GuaranteeFailCount: guaranteeFailCount, GuardCount: guardCount, AttemptID: attemptID}, nil
+	return &BreakthroughOutcome{NewMajor: newMajor, NewMinor: newMinor, PillName: pillName, Roll: roll, SuccessRate: successRate, BaseSuccessRate: baseSuccessRate, IsGuaranteed: isGuaranteed, IsSuccess: isSuccess, RefundPoints: refundPoints, FailPenaltyPoints: failPenaltyPoints, TribulationFails: tribulationFails, GuaranteeFailCount: guaranteeFailCount, GuardCount: guardCount, AttemptID: attemptID, PoolCurrent: poolCurrent, PoolBurst: poolBurst}, nil
 }
 
 // ExecuteBreakthrough settles immediately when no recruitment is needed.
@@ -863,7 +876,7 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 		userName = msg.From.FirstName
 	}
 	safeName := textfmt.EscapeMarkdown(userName)
-	result, err := ResolveBreakthrough(userID, mode, ritualID, time.Now())
+	result, err := ResolveBreakthrough(userID, mode, ritualID, time.Now(), chatID)
 	if errors.Is(err, ErrBreakthroughRitualClosed) || errors.Is(err, ErrBreakthroughRitualNotDue) {
 		return
 	}
@@ -926,29 +939,13 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 		finishBreakthroughRitualPanel(bot, ritualID, result)
 	}
 
-	// 事务提交后再发 Telegram 消息、通知大群、注入天道奖池。
-	// 这些都是外部动作，不能放进数据库事务内。
+	// Send Telegram notifications after the settlement commits.
 	if isSuccess {
-		currentPool := 0
-		isBurst := false
-		poolInjected := true
-
-		if refundPoints > 0 {
-			var err error
-			currentPool, isBurst, err = storage.AddPointsToFusionPool(refundPoints, chatID)
-			if err != nil {
-				poolInjected = false
-				log.Printf("⚠️ 突破成功后天道奖池注入失败: user=%d attempt=%d points=%d err=%s", userID, attemptID, refundPoints, textfmt.FormatPlainError(err))
-			}
-		}
-
 		progressText := ""
-		if refundPoints > 0 && !poolInjected {
-			progressText = "\n\n*(⚠️ 天道奖池注入暂未完成，系统已记录异常，请联系管理员核查。)*"
-		} else if refundPoints > 0 && !isBurst {
+		if refundPoints > 0 && !result.PoolBurst {
 			progressText = fmt.Sprintf(
 				"\n\n*(📈 此时天道灵气池已汇聚 `%d/300` 积分，蓄满将降下全服大红包！)*",
-				currentPool,
+				result.PoolCurrent,
 			)
 		}
 
@@ -997,7 +994,7 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 			}
 		}()
 
-		if isBurst {
+		if result.PoolBurst {
 			telegram.NotifyFusionPoolBurst(bot, chatID, "因道友突破引动天地异象")
 		}
 		if config.AppConfig.NoticeGroupID != 0 && chatID != config.AppConfig.NoticeGroupID {

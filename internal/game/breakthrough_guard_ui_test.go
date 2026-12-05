@@ -24,10 +24,7 @@ func TestBreakthroughGuardTelegramRecruitmentAndSettlement(t *testing.T) {
 			previousConfig := config.AppConfig
 			config.AppConfig = &config.Config{NoticeGroupID: -100}
 			t.Cleanup(func() { config.AppConfig = previousConfig })
-			if err := storage.DB.AutoMigrate(&model.AutoDeleteMsg{}, &model.SystemConfig{}, &model.RedPacket{}); err != nil {
-				t.Fatal(err)
-			}
-			if err := storage.DB.Exec(`CREATE UNIQUE INDEX idx_system_configs_key ON system_configs(key) WHERE deleted_at IS NULL`).Error; err != nil {
+			if err := storage.DB.AutoMigrate(&model.AutoDeleteMsg{}); err != nil {
 				t.Fatal(err)
 			}
 			var mu sync.Mutex

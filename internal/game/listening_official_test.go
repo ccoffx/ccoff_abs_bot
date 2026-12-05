@@ -339,15 +339,15 @@ func TestOfficialDailyRebindingBaselinesNewAccountHistory(t *testing.T) {
 	}
 }
 
-func TestOfficialDailyRepairBonusOnlyAtSuppressionCap(t *testing.T) {
+func TestOfficialDailyRepairHistoricalFireOnlyAtSuppressionCap(t *testing.T) {
 	db, now, stat := setupListeningContributionTest(t)
-	contributionMust(t, db.Model(&stat).Updates(map[string]any{"abs_user_id": "abs1", "official_raw_seconds": 86400, "raw_seconds": 86400, "capped_seconds": 72000, "effective_hours": 8.5, "validation_json": `{"version":2}`}).Error)
+	contributionMust(t, db.Model(&stat).Updates(map[string]any{"abs_user_id": "abs1", "official_raw_seconds": 64800, "raw_seconds": 64800, "capped_seconds": 57600, "effective_hours": 8.5, "validation_json": `{"version":2}`}).Error)
 	_, ok := syncCultivationFromDailyListeningStatsAt(1, now)
 	if !ok {
 		t.Fatal("settlement failed")
 	}
 	before := officialTotal(t)
-	_, migrationErr := recordOfficialDailyListeningStats(1, "abs1", map[string]float64{stat.DayKey: 86400}, time.Now())
+	_, migrationErr := recordOfficialDailyListeningStats(1, "abs1", map[string]float64{stat.DayKey: 64800}, time.Now())
 	contributionMust(t, migrationErr)
 	if math.Abs(officialTotal(t)-before) > 1e-9 {
 		t.Fatal("migration paid fire gap")

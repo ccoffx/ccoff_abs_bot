@@ -103,7 +103,7 @@ func learn(t *testing.T, db *gorm.DB, user int64, id uint, now time.Time) {
 }
 
 func TestCatalogAndBonus(t *testing.T) {
-	db, _ := fixture(t)
+	db, now := fixture(t)
 	var fs []model.SpiritFire
 	must(t, db.Find(&fs).Error)
 	if len(fs) != 23 {
@@ -111,20 +111,33 @@ func TestCatalogAndBonus(t *testing.T) {
 	}
 	sum := 0
 	r := DefaultRules()
+	if r.Percents != [4]int{10, 12, 15, 18} {
+		t.Fatal("unexpected default rates", r.Percents)
+	}
 	for _, f := range fs {
 		if f.Rank > 1 {
 			sum += r.Percents[f.Grade]
 		}
 	}
-	if sum != 590 {
+	if sum != 294 {
 		t.Fatal(sum)
 	}
 	for _, tc := range []struct {
 		raw, base float64
-		p         int
+		p         float64
 		want      float64
-	}{{0, 0, 590, 0}, {24, 8.5, 590, 91.45}, {30, 8.5, 590, 91.45}, {8, 6.4, 50, .8}, {8, 7.2, 50, .4}, {18, 8.5, 590, 56.05}, {4, 4, 590, 0}, {8, 6.4, 0, 0}} {
-		if got := Bonus(tc.raw*3600, tc.base, tc.p); math.Abs(got-tc.want) > 1e-9 {
+	}{
+		{0, 0, 235.2, 0},
+		{4, 4, 235.2, 9.408},
+		{8, 6.4, 50, 3.2},
+		{8, 6.4, 0, 0},
+		{15, 8, 235.2, 18.816},
+		{18, 8.5, 235.2, 19.992},
+		{18 + 1.0/3600, 8.5, 235.2, 19.992},
+		{24, 8.5, 235.2, 19.992},
+	} {
+		stat := model.DailyListeningStat{DayKey: Day(now), CappedSeconds: tc.raw * 3600, EffectiveHours: tc.base}
+		if got := DailyBonus(stat, tc.p, Day(now)); math.Abs(got-tc.want) > 1e-9 {
 			t.Fatalf("%+v: %v", tc, got)
 		}
 	}
@@ -220,10 +233,10 @@ func TestDailySnapshotHistoryAndFullFusion(t *testing.T) {
 		return nil
 	}))
 	next := now.AddDate(0, 0, 1)
-	stat := model.DailyListeningStat{UserID: 1, DayKey: Day(next), RawSeconds: 24 * 3600, CappedSeconds: 24 * 3600, EffectiveHours: 8.5}
+	stat := model.DailyListeningStat{UserID: 1, DayKey: Day(next), RawSeconds: 18 * 3600, CappedSeconds: 18 * 3600, EffectiveHours: 8.5}
 	must(t, db.Create(&stat).Error)
 	must(t, db.Transaction(func(tx *gorm.DB) error { must(t, Lock(tx)); return RefreshDaily(tx, &stat, 8.5, next) }))
-	if math.Abs(stat.SpiritFireHours+8.5-99.95) > 1e-9 {
+	if math.Abs(stat.SpiritFireHours-19.992) > 1e-9 {
 		t.Fatal(stat)
 	}
 	must(t, Equip(db, 1, nil, next))
@@ -233,7 +246,7 @@ func TestDailySnapshotHistoryAndFullFusion(t *testing.T) {
 	stat.CappedSeconds = 8 * 3600
 	stat.EffectiveHours = 6.4
 	must(t, db.Transaction(func(tx *gorm.DB) error { must(t, Lock(tx)); return RefreshDaily(tx, &stat, 7.2, next.AddDate(0, 0, 1)) }))
-	if math.Abs(stat.SpiritFireHours-9.44) > 1e-9 {
+	if math.Abs(stat.SpiritFireHours-15.0528) > 1e-9 {
 		t.Fatal(stat.SpiritFireHours)
 	}
 	must(t, db.Transaction(func(tx *gorm.DB) error {
@@ -255,23 +268,76 @@ func TestDailySnapshotHistoryAndFullFusion(t *testing.T) {
 	}))
 }
 
-func TestRefreshDailyUsesCreditedListeningAndKeepsAdditiveBonus(t *testing.T) {
+func TestFusionEfficiencyUsesDailyLoadoutAndBalanceDate(t *testing.T) {
+	db, now := fixture(t)
+	balanceDay := Tomorrow(now)
+	must(t, db.Model(&model.SpiritFireState{}).Where("id = ?", 1).Update("bonus_balance_day", balanceDay).Error)
+	must(t, db.Create(&model.SpiritFireLoadout{UserID: 1, EffectiveDay: Day(now), FireIDs: "[6,19]"}).Error)
+	must(t, db.Create(&model.SpiritFireLoadout{UserID: 2, EffectiveDay: balanceDay, FireIDs: "[2]"}).Error)
+	must(t, db.Create(&model.SpiritFireLoadout{UserID: 3, EffectiveDay: balanceDay, FireIDs: "[19,6]"}).Error)
 	for _, tc := range []struct {
-		name                     string
-		credited, ordinary, base float64
-		percent                  int
-		wantBonus, wantTotal     float64
+		user int64
+		day  string
+		want float64
 	}{
-		{"duplicate twelve-hour reports", 12 * 3600, 7.314285714285715, 7.314285714285715, 100, 4.685714285714285, 12},
-		{"zero credit cannot generate fire rewards", 0, 0, 0, 590, 0, 0},
-		{"full fusion exceeds daily listening and base caps", 24 * 3600, 8.5, 8.5, 590, 91.45, 99.95},
-		{"retreat does not reduce additive fire reward", 8 * 3600, 6.4, 7.2, 590, 9.44, 16.64},
+		{1, Day(now), 25},
+		{1, balanceDay, 20},
+		{2, balanceDay, 18},
+		{3, balanceDay, 20},
+	} {
+		snap, err := Snapshot(db, tc.user, tc.day)
+		must(t, err)
+		if got := snap.EffectivePercent(); got != tc.want {
+			t.Fatalf("user=%d day=%s: effective rate=%g want=%g", tc.user, tc.day, got, tc.want)
+		}
+	}
+}
+
+func TestLegacyBonusSchemaKeepsExistingSnapshotOnUpgrade(t *testing.T) {
+	db, now := fixture(t)
+	upgrade := now.AddDate(0, 0, 1)
+	must(t, db.Exec("ALTER TABLE spirit_fire_states DROP COLUMN bonus_balance_day").Error)
+	must(t, db.Exec("ALTER TABLE spirit_fire_dailies DROP COLUMN fusion_efficiency_percent").Error)
+	old := DefaultRules()
+	old.Percents = [4]int{20, 25, 30, 35}
+	must(t, db.Model(&model.SpiritFireRules{}).Where("effective_day = ?", Day(now)).Update("json", Encode(old)).Error)
+	must(t, db.Exec("INSERT INTO spirit_fire_dailies (user_id, day_key, fire_ids, percent) VALUES (?, ?, ?, ?)",
+		1, Day(now), "[6,19]", 50).Error)
+	must(t, db.Exec("INSERT INTO spirit_fire_dailies (user_id, day_key, fire_ids, percent) VALUES (?, ?, ?, ?)",
+		1, Day(upgrade), "[6,19]", 50).Error)
+	must(t, db.Create(&model.SpiritFireLoadout{UserID: 1, EffectiveDay: Day(now), FireIDs: "[6,19]"}).Error)
+
+	must(t, db.AutoMigrate(Models()...))
+	must(t, Initialize(db, upgrade))
+	historical, err := Snapshot(db, 1, Day(now))
+	must(t, err)
+	if historical.EffectivePercent() != 50 {
+		t.Fatalf("upgrade changed the settled 50%% snapshot: %+v", historical)
+	}
+	current, err := Snapshot(db, 1, Day(upgrade))
+	must(t, err)
+	if current.EffectivePercent() != 20 {
+		t.Fatalf("cutover day did not use new rates and fusion efficiency: %+v", current)
+	}
+}
+
+func TestRefreshDailyUsesOrdinaryCultivationAndKeepsAdditiveBonus(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		raw, credited, ordinary, base float64
+		percent                       int
+		wantBonus, wantTotal          float64
+	}{
+		{"exactly eighteen hours reaches the maximum bonus", 18 * 3600, 18 * 3600, 8.5, 8.5, 294, 24.99, 33.49},
+		{"zero credit cannot generate fire rewards", 3600, 0, 0, 0, 294, 0, 0},
+		{"raw report over eighteen hours uses the actual credited base", 20 * 3600, 12 * 3600, 7.314285714285715, 7.314285714285715, 100, 7.314285714285715, 14.62857142857143},
+		{"retreat is added independently", 8 * 3600, 8 * 3600, 6.4, 7.2, 294, 18.816, 26.016},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, now := fixture(t)
 			must(t, db.Create(&model.SpiritFireDaily{UserID: 1, DayKey: Day(now), FireIDs: "[]", Percent: tc.percent}).Error)
 			stat := model.DailyListeningStat{
-				UserID: 1, DayKey: Day(now), RawSeconds: 24 * 3600,
+				UserID: 1, DayKey: Day(now), RawSeconds: tc.raw,
 				CappedSeconds: tc.credited, EffectiveHours: tc.ordinary,
 				BaseCultivationHours: 8.5, SpiritFireHours: 91.45,
 			}
@@ -286,7 +352,7 @@ func TestRefreshDailyUsesCreditedListeningAndKeepsAdditiveBonus(t *testing.T) {
 				if math.Abs(saved.SpiritFireHours-tc.wantBonus) > 1e-9 || math.Abs(saved.BaseCultivationHours+saved.SpiritFireHours-tc.wantTotal) > 1e-9 {
 					t.Fatalf("bonus=%g total=%g; want bonus=%g total=%g", saved.SpiritFireHours, saved.BaseCultivationHours+saved.SpiritFireHours, tc.wantBonus, tc.wantTotal)
 				}
-				if saved.RawSeconds != 24*3600 || saved.CappedSeconds != tc.credited || saved.EffectiveHours != tc.ordinary {
+				if saved.RawSeconds != tc.raw || saved.CappedSeconds != tc.credited || saved.EffectiveHours != tc.ordinary {
 					t.Fatalf("fire refresh changed listening statistics: %+v", saved)
 				}
 			}
@@ -565,38 +631,49 @@ func TestGraceRecoveryAndDeletedAccountPreserveMastery(t *testing.T) {
 
 func TestPersistedDefaultBonusUpgrade(t *testing.T) {
 	for _, scheduled := range []bool{false, true} {
-		for _, custom := range []bool{false, true} {
-			t.Run(fmt.Sprintf("custom=%v/scheduled=%v", custom, scheduled), func(t *testing.T) {
+		customRates := [4]int{21, 26, 31, 36}
+		for _, rates := range [][4]int{{5, 8, 10, 12}, {20, 25, 30, 35}, customRates} {
+			t.Run(fmt.Sprintf("rates=%v/scheduled=%v", rates, scheduled), func(t *testing.T) {
 				db, now := fixture(t)
+				upgrade := now.AddDate(0, 0, 1)
 				old := DefaultRules()
-				old.Percents = [4]int{5, 8, 10, 12}
+				old.Percents = rates
 				old.BossChance = 7
-				if custom {
-					old.Percents = [4]int{21, 26, 31, 36}
-				}
-				must(t, db.Model(&model.SpiritFireState{}).Where("id = 1").Update("default_bonus_upgrade_day", "").Error)
+				custom := rates == customRates
+				must(t, db.Model(&model.SpiritFireState{}).Where("id = 1").Updates(map[string]any{
+					"default_bonus_upgrade_day": Day(now), "bonus_balance_day": "",
+				}).Error)
 				must(t, db.Model(&model.SpiritFireRules{}).Where("effective_day = ?", Day(now)).Update("json", Encode(old)).Error)
 				// An already scheduled rule retains its other settings.
 				future := old
 				future.ScrollChance = 17
 				if scheduled {
-					must(t, db.Create(&model.SpiritFireRules{EffectiveDay: Tomorrow(now), JSON: Encode(future)}).Error)
+					must(t, db.Create(&model.SpiritFireRules{EffectiveDay: Tomorrow(upgrade), JSON: Encode(future)}).Error)
 				}
 				must(t, db.Create(&model.SpiritFireDaily{UserID: 1, DayKey: Day(now), Percent: 186}).Error)
-				must(t, Initialize(db, now))
-				today, err := RulesAt(db, Day(now))
+				must(t, Initialize(db, upgrade))
+				historical, err := RulesAt(db, Day(now))
 				must(t, err)
-				if today != old {
-					t.Fatalf("historical rules changed: %+v", today)
+				if historical != old {
+					t.Fatalf("historical rules changed: %+v", historical)
 				}
-				next, err := RulesAt(db, Tomorrow(now))
+				today, err := RulesAt(db, Day(upgrade))
+				must(t, err)
+				wantToday := old
+				if !custom {
+					wantToday.Percents = [4]int{10, 12, 15, 18}
+				}
+				if today != wantToday {
+					t.Fatalf("cutover rules=%+v want=%+v", today, wantToday)
+				}
+				next, err := RulesAt(db, Tomorrow(upgrade))
 				must(t, err)
 				want := old
 				if scheduled {
 					want = future
 				}
 				if !custom {
-					want.Percents = [4]int{20, 25, 30, 35}
+					want.Percents = [4]int{10, 12, 15, 18}
 				}
 				if next != want {
 					t.Fatalf("next rules=%+v want=%+v", next, want)
@@ -606,12 +683,29 @@ func TestPersistedDefaultBonusUpgrade(t *testing.T) {
 				if snapshot.Percent != 186 {
 					t.Fatal("historical snapshot changed", snapshot)
 				}
-				must(t, Initialize(db, now.AddDate(0, 0, 3)))
+				var state model.SpiritFireState
+				must(t, db.First(&state, 1).Error)
+				if state.BonusBalanceDay != Day(upgrade) {
+					t.Fatal("unexpected balance date", state.BonusBalanceDay)
+				}
+				stat := model.DailyListeningStat{DayKey: Day(now), CappedSeconds: 24 * 3600, EffectiveHours: 8.5}
+				if got := DailyBonus(stat, snapshot.EffectivePercent(), state.BonusBalanceDay); math.Abs(got-28.83) > 1e-9 {
+					t.Fatalf("historical day lost its original bonus: %v", got)
+				}
+				stat.DayKey = Day(upgrade)
+				wantBonus := 8.5 * float64(today.Percents[3]) / 100
+				if got := DailyBonus(stat, float64(today.Percents[3]), state.BonusBalanceDay); math.Abs(got-wantBonus) > 1e-9 {
+					t.Fatalf("balance day did not apply the new formula: got %v, want %v", got, wantBonus)
+				}
+				must(t, Initialize(db, upgrade.AddDate(0, 0, 3)))
 				var count int64
 				must(t, db.Model(&model.SpiritFireRules{}).Count(&count).Error)
-				wantCount := int64(2)
-				if custom && !scheduled {
-					wantCount = 1
+				wantCount := int64(1)
+				if !custom {
+					wantCount++
+				}
+				if scheduled {
+					wantCount++
 				}
 				if count != wantCount {
 					t.Fatal("restart repeated upgrade", count)

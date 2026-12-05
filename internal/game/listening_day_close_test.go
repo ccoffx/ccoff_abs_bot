@@ -107,6 +107,35 @@ func TestPreviousListeningDayRetriesOnlyUnclosedRows(t *testing.T) {
 	}
 }
 
+func TestDayClosePreservesFireBonusWhenListeningCrossesEighteenHours(t *testing.T) {
+	setupRetreatBackfillDB(t)
+	now := time.Now()
+	last := sectStartOfDay(now).Add(-time.Minute)
+	day := SectDayKey(last)
+	contributionMust(t, storage.DB.Model(&model.SpiritFireState{}).Where("id = ?", 1).Updates(map[string]any{
+		"launch_day": day, "bonus_balance_day": day,
+	}).Error)
+	contributionMust(t, storage.DB.Create(&model.SpiritFireDaily{UserID: 1, DayKey: day, FireIDs: "[]", Percent: 18}).Error)
+	_, err := recordOfficialDailyListeningStatsAt(1, "abs1", map[string]float64{day: 18 * 3600}, last, last)
+	contributionMust(t, err)
+	const wantBonus, wantTotal = 1.53, 10.03
+	if total := officialTotal(t); math.Abs(total-wantTotal) > 1e-9 {
+		t.Fatalf("pre-close total=%v", total)
+	}
+	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"days":{%q:72000}}`, r.URL.Query().Get("day"))
+	})
+	for i := 0; i < 2; i++ {
+		contributionMust(t, ClosePreviousListeningDay(now))
+		stat := officialStat(t, day)
+		if !stat.Archived || stat.RawSeconds != 72000 || stat.CappedSeconds != 72000 || stat.EffectiveHours != 8.5 ||
+			math.Abs(stat.SpiritFireHours-wantBonus) > 1e-9 || math.Abs(stat.AppliedTotalHours-wantTotal) > 1e-9 ||
+			math.Abs(officialTotal(t)-wantTotal) > 1e-9 {
+			t.Fatalf("final report changed capped cultivation or fire bonus: %+v total=%v", stat, officialTotal(t))
+		}
+	}
+}
+
 func TestDayCloseCreatesMissingYesterdayAndRetriesOlderRequests(t *testing.T) {
 	setupRetreatBackfillDB(t)
 	now := time.Now()

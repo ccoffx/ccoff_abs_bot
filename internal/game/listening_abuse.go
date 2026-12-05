@@ -91,6 +91,13 @@ func runListeningAbuseMonitorIfNeeded(bot *tgbotapi.BotAPI, currentTime func() t
 	err = seedListeningDayCloses(now)
 	if err == nil {
 		warnings, freezes, skipped, err = scanListeningAbuseForDay(bot, scanDay, now)
+		if err != nil && scanDay < targetDay {
+			// Keep retrying the oldest incomplete day without delaying enforcement
+			// for accounts whose newest reports have already closed.
+			latestWarnings, latestFreezes, latestSkipped, latestErr := scanListeningAbuseForDay(bot, targetDay, now)
+			log.Printf("listening abuse latest scan: day=%s warnings=%d freezes=%d skipped=%d err=%s",
+				textfmt.FormatPlainValue(targetDay), latestWarnings, latestFreezes, latestSkipped, textfmt.FormatPlainError(latestErr))
+		}
 	}
 	if err != nil {
 		storage.SetSystemConfigError(storage.ListeningAbuseLastErrorKey, err)

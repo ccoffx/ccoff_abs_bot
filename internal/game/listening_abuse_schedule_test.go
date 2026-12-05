@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/spiritfire"
 	"ccoff-abs-bot/internal/storage"
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 func TestListeningAbuseStartsAt0010Beijing(t *testing.T) {
@@ -53,6 +55,53 @@ func TestListeningAbuseCatchesUpOneDayAtATime(t *testing.T) {
 	day, err = storage.GetSystemConfigStringChecked(storage.ListeningAbuseLastScanDayKey)
 	if err != nil || day != "2026-10-27" {
 		t.Fatalf("second catch-up day=%q err=%v", day, err)
+	}
+}
+
+func TestListeningAbuseEnforcesLatestReportsWhileOlderDayIsPending(t *testing.T) {
+	setupListeningAbuseScheduleDB(t)
+	contributionMust(t, storage.DB.Create(&model.User{TelegramID: 1, AbsUserID: "abs1", Status: "active", Role: "user"}).Error)
+	contributionMust(t, storage.DB.Model(&model.SpiritFire{}).Where("id = ?", 2).Update("owner_id", 1).Error)
+	contributionMust(t, storage.SetSystemConfigStringChecked(storage.ListeningAbuseLastScanDayKey, "2026-10-25"))
+	contributionMust(t, storage.DB.Create(&model.ListeningDayClose{UserID: 1, AbsUserID: "abs1", DayKey: "2026-10-26", Status: "pending"}).Error)
+	for _, day := range []string{"2026-10-27", "2026-10-28"} {
+		stat := saveAbuseReport(t, 1, "abs1", day, 57600)
+		contributionMust(t, storage.DB.Model(&stat).Updates(map[string]any{"archived": true, "official_policy": true}).Error)
+	}
+	var freezes, notices atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/users/abs1" && r.Method == http.MethodGet:
+			fmt.Fprint(w, `{"id":"abs1","username":"user1","type":"user","permissions":{},"librariesAccessible":[]}`)
+		case r.URL.Path == "/api/users/abs1" && r.Method == http.MethodPatch:
+			freezes.Add(1)
+			fmt.Fprint(w, `{}`)
+		case r.URL.Path == "/bottest/getMe":
+			fmt.Fprint(w, `{"ok":true,"result":{"id":99,"is_bot":true}}`)
+		case r.URL.Path == "/bottest/sendMessage":
+			if r.FormValue("chat_id") == "1" && strings.Contains(r.FormValue("text"), "账号已临时暂停") {
+				notices.Add(1)
+			}
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	abs.DefaultClient = &abs.AbsClient{BaseURL: server.URL, Token: "test", HttpClient: server.Client()}
+	bot, err := tgbotapi.NewBotAPIWithClient("test", server.URL+"/bot%s/%s", server.Client())
+	contributionMust(t, err)
+
+	now := time.Date(2026, 10, 29, 0, 10, 0, 0, storage.DailyOperationsLocation)
+	RunListeningAbuseMonitorIfNeeded(bot, now)
+	RunListeningAbuseMonitorIfNeeded(bot, now.Add(listeningAbuseRetryInterval))
+	if freezes.Load() != 1 || notices.Load() != 1 {
+		t.Fatalf("latest reports must trigger one ABS freeze and one private notice: freezes=%d notices=%d", freezes.Load(), notices.Load())
+	}
+	day, err := storage.GetSystemConfigStringChecked(storage.ListeningAbuseLastScanDayKey)
+	if err != nil || day != "2026-10-25" {
+		t.Fatalf("pending date was skipped: day=%q err=%v", day, err)
 	}
 }
 

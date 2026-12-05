@@ -15,7 +15,7 @@ import (
 
 // settleListeningDaysInTx applies only changed daily amounts to the profile.
 // The applied columns, contribution cursor and profile commit atomically.
-func settleListeningDaysInTx(tx *gorm.DB, cul *model.Cultivation, now time.Time) (float64, float64, string, error) {
+func settleListeningDaysInTx(tx *gorm.DB, cul *model.Cultivation, now time.Time, onlyDays ...string) (float64, float64, string, error) {
 	var retreats []model.SectCaveRetreat
 	if err := tx.Where("user_id = ? AND start_at <= ?", cul.UserID, now).Order("id").Find(&retreats).Error; err != nil {
 		return 0, 0, "", err
@@ -27,7 +27,10 @@ func settleListeningDaysInTx(tx *gorm.DB, cul *model.Cultivation, now time.Time)
 	version := fmt.Sprintf("%x", sha256.Sum256(encoded))
 	today := SectDayKey(now)
 	query := tx.Unscoped().Where("user_id = ?", cul.UserID)
-	if cul.ListeningInitialized {
+	if len(onlyDays) > 0 && cul.ListeningInitialized {
+		query = query.Where("day_key IN ?", onlyDays)
+		version = cul.ListeningRetreatVersion
+	} else if cul.ListeningInitialized {
 		affected := tx.Where("cultivation_applied = ? OR applied_effective_hours <> effective_hours OR applied_capped_seconds <> capped_seconds OR day_key = ?", false, today).
 			Or("applied_eligible = ? AND deleted_at IS NULL AND day_key <= ?", false, today).
 			Or("applied_eligible = ? AND (applied_base_hours <> base_cultivation_hours OR applied_total_hours <> base_cultivation_hours + spirit_fire_hours + sect_owner_bonus_hours)", true).

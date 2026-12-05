@@ -8,6 +8,7 @@ import (
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/sectbonus"
+	"ccoff-abs-bot/internal/spiritfire"
 	"ccoff-abs-bot/internal/storage"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
@@ -17,16 +18,20 @@ func TestOwnerBonusAddsCultivationWithoutContributionOrCompounding(t *testing.T)
 	// Schedule before the historical day to exercise late refreshes as well.
 	day, err := time.ParseInLocation("2006-01-02", stat.DayKey, time.FixedZone("CST", 8*3600))
 	contributionMust(t, err)
+	contributionMust(t, db.Model(&model.SpiritFireState{}).Where("id = ?", 1).Update("bonus_balance_day", stat.DayKey).Error)
+	contributionMust(t, db.Create(&model.SpiritFireRules{EffectiveDay: stat.DayKey, JSON: spiritfire.Encode(spiritfire.DefaultRules())}).Error)
 	contributionMust(t, sectbonus.Schedule(db, 1, true, day.Add(-time.Hour)))
 	addContributionRetreat(t, db, stat.DayKey)
-	assertListeningSync(t, now, 7.2+stat.EffectiveHours*.03+1.6*5.90)
+	const wantOwner, wantFire, wantBase = .192, 15.0528, 7.2
+	assertListeningSync(t, now, wantBase+wantOwner+wantFire)
 	assertContribution(t, db, 7)
-	assertListeningSync(t, now, 7.2+stat.EffectiveHours*.03+1.6*5.90)
+	assertListeningSync(t, now, wantBase+wantOwner+wantFire)
 	assertContribution(t, db, 7)
 	var saved model.DailyListeningStat
 	contributionMust(t, db.First(&saved, stat.ID).Error)
-	if math.Abs(saved.SectOwnerBonusHours-.192) > 1e-9 || saved.EffectiveHours != 6.4 || math.Abs(saved.BaseCultivationHours-7.2) > 1e-9 {
-		t.Fatalf("owner bonus changed other components: %+v", saved)
+	if math.Abs(saved.SectOwnerBonusHours-wantOwner) > 1e-9 || math.Abs(saved.SpiritFireHours-wantFire) > 1e-9 ||
+		saved.EffectiveHours != 6.4 || math.Abs(saved.BaseCultivationHours-wantBase) > 1e-9 {
+		t.Fatalf("bonuses did not use the ordinary base independently: %+v", saved)
 	}
 	out := formatDailyListeningStat("今日净修为", saved, 10.24)
 	if !strings.Contains(out, "宗主专享 +3%") || !strings.Contains(out, "+0.192") {

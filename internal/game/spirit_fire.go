@@ -19,6 +19,39 @@ import (
 	"gorm.io/gorm"
 )
 
+// InitializeSpiritFire commits the rule change and reprices the current day's
+// applied cultivation before the bot begins serving requests.
+func InitializeSpiritFire(db *gorm.DB, now time.Time) error {
+	day := spiritfire.Day(now)
+	return db.Transaction(func(tx *gorm.DB) error {
+		var previous model.SpiritFireState
+		err := tx.First(&previous, 1).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err := spiritfire.Initialize(tx, now); err != nil {
+			return err
+		}
+		if previous.ID == 0 || (previous.BonusBalanceDay != "" && previous.BonusBalanceDay <= day) {
+			return nil
+		}
+		var users []int64
+		if err := tx.Model(&model.DailyListeningStat{}).
+			Joins("JOIN cultivations c ON c.user_id = daily_listening_stats.user_id AND c.listening_initialized = ?", true).
+			Joins("JOIN users u ON u.telegram_id = daily_listening_stats.user_id AND u.deleted_at IS NULL").
+			Where("daily_listening_stats.day_key = ? AND daily_listening_stats.cultivation_applied = ?", day, true).
+			Pluck("daily_listening_stats.user_id", &users).Error; err != nil {
+			return err
+		}
+		for _, user := range users {
+			if _, err := settleCultivationListeningInTx(tx, user, now, day); err != nil {
+				return fmt.Errorf("settle fire balance for user %d: %w", user, err)
+			}
+		}
+		return nil
+	})
+}
+
 func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text string) bool {
 	if msg == nil || msg.Chat == nil || msg.From == nil {
 		return false
@@ -394,7 +427,7 @@ func spiritFirePanel(user int64, now time.Time) (string, error) {
 		return strings.Join(labels, "、")
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "🔥 <b>我的异火与焚诀</b>\n\n<b>今日生效</b> · +%d%%\n%s\n\n<b>明日搭配</b> · %s\n%s\n\n<b>收藏与焚诀</b>\n持有 %d 种 · 在售 %d 种 · 历史掌控 %d 种\n古卷 %d 本 · 残页 %d 张\n下一种掌控：%d 积分 + %d 本古卷\n累计寻缘及购卷消耗：%d 积分\n\n<b>今日修为</b>\n", today.Percent, formatLoadout(todayIDs), spiritfire.Tomorrow(now), formatLoadout(next), holdings, listed, masters, w.Scrolls, w.Fragments, masters*1500, masters, w.SeekingSpent)
+	fmt.Fprintf(&b, "🔥 <b>我的异火与焚诀</b>\n\n<b>今日生效</b> · +%g%%\n%s\n\n<b>明日搭配</b> · %s\n%s\n\n<b>收藏与焚诀</b>\n持有 %d 种 · 在售 %d 种 · 历史掌控 %d 种\n古卷 %d 本 · 残页 %d 张\n下一种掌控：%d 积分 + %d 本古卷\n累计寻缘及购卷消耗：%d 积分\n\n<b>今日修为</b>\n", today.EffectivePercent(), formatLoadout(todayIDs), spiritfire.Tomorrow(now), formatLoadout(next), holdings, listed, masters, w.Scrolls, w.Fragments, masters*1500, masters, w.SeekingSpent)
 	stat, ok, err := GetTodayDailyListeningStatChecked(user, now)
 	if err != nil {
 		return "", err

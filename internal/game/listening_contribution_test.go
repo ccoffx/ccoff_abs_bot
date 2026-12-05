@@ -35,6 +35,11 @@ func setupListeningContributionTest(t *testing.T) (*gorm.DB, time.Time, model.Da
 	contributionMust(t, db.Exec("CREATE UNIQUE INDEX ux_contribution_cultivation ON cultivations(user_id)").Error)
 	now := time.Now()
 	contributionMust(t, spiritfire.Initialize(db, now.AddDate(0, 0, -3)))
+	// Regressions on these legacy balances use the historical rates and formula.
+	rules := spiritfire.DefaultRules()
+	rules.Percents = [4]int{20, 25, 30, 35}
+	contributionMust(t, db.Model(&model.SpiritFireRules{}).Where("effective_day = ?", SectDayKey(now.AddDate(0, 0, -3))).Update("json", spiritfire.Encode(rules)).Error)
+	contributionMust(t, db.Model(&model.SpiritFireState{}).Where("id = ?", 1).Update("bonus_balance_day", SectDayKey(now.AddDate(1, 0, 0))).Error)
 	contributionMust(t, db.Create(&model.User{TelegramID: 1, Username: "listener", AbsUserID: "abs1"}).Error)
 	contributionMust(t, db.Create(&model.Sect{Model: gorm.Model{ID: 1}, Name: "测试宗门"}).Error)
 	contributionMust(t, db.Create(&model.SectMember{SectID: 1, UserID: 1}).Error)

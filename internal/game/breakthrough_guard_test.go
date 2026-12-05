@@ -43,10 +43,13 @@ func setupGuardTestDB(t *testing.T) {
 		cultivationRuleCache.mu.Unlock()
 		_ = connection.Close()
 	})
-	if err := db.AutoMigrate(&model.User{}, &model.Cultivation{}, &model.DailyListeningStat{}, &model.Inventory{}, &model.BreakthroughRitual{}, &model.BreakthroughGuard{}, &model.BreakthroughAttempt{}, &model.PointTransaction{}, &model.AuditLog{}, &model.ListeningAbuseRecord{}, &model.SectMember{}, &model.Sect{}, &model.SectContributionLog{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Cultivation{}, &model.DailyListeningStat{}, &model.Inventory{}, &model.BreakthroughRitual{}, &model.BreakthroughGuard{}, &model.BreakthroughAttempt{}, &model.PointTransaction{}, &model.AuditLog{}, &model.ListeningAbuseRecord{}, &model.SectMember{}, &model.Sect{}, &model.SectContributionLog{}, &model.SystemConfig{}, &model.RedPacket{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec(`CREATE UNIQUE INDEX idx_guard_active_test ON breakthrough_rituals(user_id) WHERE status IN ('publishing','waiting')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE UNIQUE INDEX idx_system_configs_key ON system_configs(key) WHERE deleted_at IS NULL`).Error; err != nil {
 		t.Fatal(err)
 	}
 	for id := int64(1); id <= 12; id++ {

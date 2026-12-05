@@ -2,6 +2,7 @@ package game
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,56 @@ func TestDouQiRealmDefaultsAndFallbackDisplay(t *testing.T) {
 	}
 	if got := GetRealmName(&model.Cultivation{MajorRealm: -1}); got != "【震古烁今大能】" {
 		t.Fatalf("invalid realm: %q", got)
+	}
+}
+
+func TestBreakthroughPoolFailureRollsBackThenRetrySettlesOnce(t *testing.T) {
+	setupGuardTestDB(t)
+	db := storage.DB
+	req, ok := getBreakthroughSettingFromRules(1)
+	if !ok {
+		t.Fatal("missing breakthrough rule for 斗者")
+	}
+	contributionMust(t, db.Model(&model.Cultivation{}).Where("user_id = ?", 1).Updates(map[string]any{"major_realm": 1, "minor_realm": 9}).Error)
+	item := model.Inventory{UserID: 1, ItemName: req.PillName, Quantity: 1}
+	contributionMust(t, db.Create(&item).Error)
+	contributionMust(t, db.Create(&model.SystemConfig{Key: "fusion_pool_points", Value: "290"}).Error)
+	contributionMust(t, db.Exec(`CREATE TRIGGER reject_breakthrough_pool_update
+		BEFORE UPDATE OF value ON system_configs WHEN OLD.key = 'fusion_pool_points'
+		BEGIN SELECT RAISE(ABORT, 'injected award failure'); END`).Error)
+	now := time.Now()
+	roll := func() (int, error) { return 1, nil }
+	if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, now, roll, -100); err == nil || !strings.Contains(err.Error(), "injected award failure") {
+		t.Fatalf("pool write failure did not abort the breakthrough: %v", err)
+	}
+	var cul model.Cultivation
+	contributionMust(t, db.First(&cul, "user_id = ?", 1).Error)
+	contributionMust(t, db.First(&item, item.ID).Error)
+	if cul.MajorRealm != 1 || item.Quantity != 1 || guardTestBalance(t, 1) != 5000 {
+		t.Fatalf("failed pool write changed realm, inventory, or wallet: realm=%d item=%d", cul.MajorRealm, item.Quantity)
+	}
+	var attempts, packets int64
+	contributionMust(t, db.Model(&model.BreakthroughAttempt{}).Count(&attempts).Error)
+	contributionMust(t, db.Model(&model.RedPacket{}).Count(&packets).Error)
+	if attempts != 0 || packets != 0 {
+		t.Fatalf("failed transaction left attempts=%d packets=%d", attempts, packets)
+	}
+
+	contributionMust(t, db.Exec("DROP TRIGGER reject_breakthrough_pool_update").Error)
+	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, now, roll, -100)
+	contributionMust(t, err)
+	if !result.IsSuccess || result.RefundPoints != 20 || !result.PoolBurst || result.PoolCurrent != 10 {
+		t.Fatalf("retry did not settle the breakthrough and pool together: %+v", result)
+	}
+	if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, now, roll, -100); !errors.Is(err, storage.ErrConsolidating) {
+		t.Fatalf("repeated settlement was not stopped by the cooldown: %v", err)
+	}
+	contributionMust(t, db.Model(&model.BreakthroughAttempt{}).Count(&attempts).Error)
+	contributionMust(t, db.Model(&model.RedPacket{}).Count(&packets).Error)
+	pool, err := storage.GetSystemConfigStringChecked("fusion_pool_points")
+	contributionMust(t, err)
+	if attempts != 1 || packets != 1 || pool != "10" || guardTestBalance(t, 1) != 5020 {
+		t.Fatalf("expected one settlement after retries: attempts=%d packets=%d pool=%s", attempts, packets, pool)
 	}
 }
 

@@ -40,6 +40,7 @@ type SpiritFireRules struct {
 // write lock before any mutation reads its preconditions.
 type SpiritFireState struct {
 	DefaultBonusUpgradeDay string
+	BonusBalanceDay        string
 	ID                     uint   `gorm:"primaryKey"`
 	LaunchDay              string `gorm:"not null"`
 }
@@ -52,11 +53,17 @@ type SpiritFireLoadout struct {
 }
 
 type SpiritFireDaily struct {
-	ID      uint   `gorm:"primaryKey"`
-	UserID  int64  `gorm:"uniqueIndex:ux_fire_daily;not null"`
-	DayKey  string `gorm:"uniqueIndex:ux_fire_daily;not null"`
-	FireIDs string
-	Percent int
+	ID                      uint   `gorm:"primaryKey"`
+	UserID                  int64  `gorm:"uniqueIndex:ux_fire_daily;not null"`
+	DayKey                  string `gorm:"uniqueIndex:ux_fire_daily;not null"`
+	FireIDs                 string
+	Percent                 int
+	FusionEfficiencyPercent int `gorm:"not null;default:100"`
+}
+
+// EffectivePercent uses the fusion efficiency saved with the daily loadout.
+func (s SpiritFireDaily) EffectivePercent() float64 {
+	return float64(s.Percent*s.FusionEfficiencyPercent) / 100
 }
 
 // Quotes are server-side, single-use and versioned by the exact expected cost

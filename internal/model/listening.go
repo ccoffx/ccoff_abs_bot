@@ -134,6 +134,16 @@ func (DailyListeningStat) TableName() string {
 	return "daily_listening_stats"
 }
 
+// CultivationBonusHours applies an additive percentage to ordinary listening
+// cultivation before retreat or other bonuses.
+func (s DailyListeningStat) CultivationBonusHours(percent float64) float64 {
+	base := s.EffectiveHours
+	if percent <= 0 || math.IsNaN(percent) || math.IsInf(percent, 0) || base <= 0 || math.IsNaN(base) || math.IsInf(base, 0) {
+		return 0
+	}
+	return base * percent / 100
+}
+
 // ABS metadata is synchronized separately from report rendering.
 type ListeningReportSnapshot struct {
 	UserID         int64 `gorm:"primaryKey"`

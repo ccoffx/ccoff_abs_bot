@@ -179,9 +179,6 @@ func InitDB() {
 	if err := storage.InitializeOrphanAccountDeletionGuards(storage.DB); err != nil {
 		log.Fatalf("账号清理保护初始化失败: %s", err)
 	}
-	if err := spiritfire.Initialize(storage.DB, time.Now()); err != nil {
-		log.Fatalf("异火初始化失败: %s", err)
-	}
 	if security.GetSensitivePepper() == "" {
 		log.Fatal("SECURITY_PEPPER is not configured; startup blocked. Configure a long-term fixed SECURITY_PEPPER in .env")
 	}
@@ -209,6 +206,9 @@ func InitDB() {
 		}
 	}
 	game.InitCultivationRuleCache()
+	if err := game.InitializeSpiritFire(storage.DB, time.Now()); err != nil {
+		log.Fatalf("异火初始化失败: %s", err)
+	}
 	if err := operations.StampCompatibility(sqlDB); err != nil {
 		log.Fatal(err)
 	}
