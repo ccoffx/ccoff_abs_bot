@@ -142,36 +142,17 @@ func gardenRollOverflow(chance int) (bool, error) {
 	return err == nil && roll <= chance, err
 }
 
-func gardenHarvestPlot(userID int64, plotNo int) (gardenHarvestResult, error) {
-	return gardenHarvest(userID, plotNo, false)
-}
-
 func gardenHarvestAll(userID int64) (gardenHarvestResult, error) {
-	return gardenHarvest(userID, 0, true)
-}
-
-func gardenHarvest(userID int64, plotNo int, all bool) (gardenHarvestResult, error) {
 	var result gardenHarvestResult
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
 		now := time.Now()
 		var plantings []model.GardenPlanting
-		query := tx.Where("user_id = ? AND status = ?", userID, gardenStatusGrowing)
-		if all {
-			query = query.Where("matures_at <= ?", now)
-		} else {
-			query = query.Where("plot_no = ?", plotNo)
-		}
-		if err := query.Order("plot_no asc").Find(&plantings).Error; err != nil {
+		if err := tx.Where("user_id = ? AND status = ? AND matures_at <= ?", userID, gardenStatusGrowing, now).
+			Order("plot_no asc").Find(&plantings).Error; err != nil {
 			return err
 		}
 		if len(plantings) == 0 {
-			if all {
-				return storage.ErrGardenNoMaturePlant
-			}
-			return storage.ErrGardenNoActivePlant
-		}
-		if !all && plantings[0].MaturesAt.After(now) {
-			return storage.ErrGardenNotMature
+			return storage.ErrGardenNoMaturePlant
 		}
 		// Acquire the write transaction before reading and incrementing progress.
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.GardenProgress{UserID: userID}).Error; err != nil {

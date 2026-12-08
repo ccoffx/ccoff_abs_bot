@@ -142,12 +142,14 @@ func TestGardenPlantingSnapshotsSurviveLevelAndConfigChanges(t *testing.T) {
 	if first.Experience != 12 || first.GrowthReduction != 18 || first.OverflowChance != 70 || first.OverflowReward != 18 || first.MaturesAt.Sub(first.PlantedAt) != gardenGrowDuration(12*time.Hour, 18) {
 		t.Fatalf("wrong planting snapshot: %+v", first)
 	}
-	if result, err := gardenHarvestPlot(1, 1); !errors.Is(err, storage.ErrGardenNotMature) || result.Plots != 0 {
+	if result, err := gardenHarvestAll(1); !errors.Is(err, storage.ErrGardenNoMaturePlant) || result.Plots != 0 {
 		t.Fatal("immature planting harvested", result, err)
 	}
-	gardenTestMature(t)
-	result, err := gardenHarvestPlot(1, 1)
-	if err != nil || result.LevelBefore != 9 || result.LevelAfter != 10 || result.Experience != 12 || result.SpiritPoints != 18 {
+	if err := db.Model(&first).Update("matures_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err := gardenHarvestAll(1)
+	if err != nil || result.Plots != 1 || result.LevelBefore != 9 || result.LevelAfter != 10 || result.Experience != 12 || result.SpiritPoints != 18 {
 		t.Fatal("wrong harvest or level up", result, err)
 	}
 	if !strings.Contains(result.text(), "下次播种生效") || !strings.Contains(result.text(), "Lv.10") {
@@ -166,8 +168,11 @@ func TestGardenPlantingSnapshotsSurviveLevelAndConfigChanges(t *testing.T) {
 			GardenSeeds[i].GrowDuration = time.Hour
 		}
 	}
-	result, err = gardenHarvestPlot(1, 2)
-	if err != nil || result.Experience != 18 || result.SpiritPoints != 28 {
+	if err := db.Model(&model.GardenPlanting{}).Where("id = ?", second.ID).Update("matures_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err = gardenHarvestAll(1)
+	if err != nil || result.Plots != 1 || result.Experience != 18 || result.SpiritPoints != 28 {
 		t.Fatal("harvest did not use planting snapshot", result, err)
 	}
 	if err := db.First(&second, second.ID).Error; err != nil || second.GrowthReduction != 18 || second.OverflowChance != 70 || second.OverflowPoints != 28 {
@@ -186,49 +191,31 @@ func TestGardenPlantingSnapshotsSurviveLevelAndConfigChanges(t *testing.T) {
 			t.Fatal("overflow audit lacks planting reference", transaction)
 		}
 	}
-	if result, err := gardenHarvestPlot(1, 2); err == nil || result.Plots != 0 || result.SpiritPoints != 0 {
+	if result, err := gardenHarvestAll(1); !errors.Is(err, storage.ErrGardenNoMaturePlant) || result.Plots != 0 || result.SpiritPoints != 0 {
 		t.Fatal("duplicate harvest succeeded", result, err)
 	}
 }
 
-func TestGardenHarvestModesUseEachPlantingSnapshot(t *testing.T) {
-	for _, all := range []bool{false, true} {
-		name := "single"
-		if all {
-			name = "all"
-		}
-		t.Run(name, func(t *testing.T) {
-			db := setupGardenProgressDB(t)
-			if err := db.Create(&model.GardenProgress{UserID: 1, Experience: 47}).Error; err != nil {
-				t.Fatal(err)
-			}
-			for _, no := range []int{1, 2} {
-				gardenTestPlant(t, no, "zijingzhi")
-			}
-			gardenTestMature(t)
-			// Both plants have 0% snapshots, even though the first harvest levels up.
-			previous := rand.Reader
-			rand.Reader = &gameFailingEntropy{err: errors.New("no entropy expected")}
-			defer func() { rand.Reader = previous }()
-			var result gardenHarvestResult
-			var err error
-			if all {
-				result, err = gardenHarvestAll(1)
-			} else {
-				result, err = gardenHarvestPlot(1, 1)
-				if err != nil {
-					t.Fatal(err)
-				}
-				result, err = gardenHarvestPlot(1, 2)
-			}
-			if err != nil || result.SpiritPoints != 0 {
-				t.Fatal("harvest used a newly unlocked probability", result, err)
-			}
-			experience, err := gardenExperience(db, 1)
-			if err != nil || experience != 83 {
-				t.Fatal("incorrect experience", experience, err)
-			}
-		})
+func TestGardenHarvestUsesEachPlantingSnapshot(t *testing.T) {
+	db := setupGardenProgressDB(t)
+	if err := db.Create(&model.GardenProgress{UserID: 1, Experience: 47}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, no := range []int{1, 2} {
+		gardenTestPlant(t, no, "zijingzhi")
+	}
+	gardenTestMature(t)
+	// Both plants have 0% snapshots, even though the first harvest levels up.
+	previous := rand.Reader
+	rand.Reader = &gameFailingEntropy{err: errors.New("no entropy expected")}
+	defer func() { rand.Reader = previous }()
+	result, err := gardenHarvestAll(1)
+	if err != nil || result.Plots != 2 || result.SpiritPoints != 0 {
+		t.Fatal("harvest used a newly unlocked probability", result, err)
+	}
+	experience, err := gardenExperience(db, 1)
+	if err != nil || experience != 83 {
+		t.Fatal("incorrect experience", experience, err)
 	}
 }
 
@@ -281,71 +268,54 @@ func TestGardenHarvestFailureRollsBackAllAssets(t *testing.T) {
 		"entropy":   "",
 	}
 	for stage, trigger := range triggers {
-		for _, all := range []bool{false, true} {
-			name := stage + "/single"
-			if all {
-				name = stage + "/all"
+		t.Run(stage, func(t *testing.T) {
+			db := setupGardenProgressDB(t)
+			gardenTestZeroEntropy(t)
+			if err := db.Create(&model.GardenProgress{UserID: 1, Experience: 12000}).Error; err != nil {
+				t.Fatal(err)
 			}
-			t.Run(name, func(t *testing.T) {
-				db := setupGardenProgressDB(t)
-				gardenTestZeroEntropy(t)
-				if err := db.Create(&model.GardenProgress{UserID: 1, Experience: 12000}).Error; err != nil {
+			gardenTestPlant(t, 1, "zijingzhi")
+			gardenTestPlant(t, 2, "zijingzhi")
+			gardenTestMature(t)
+			if trigger != "" {
+				if err := db.Exec(trigger).Error; err != nil {
 					t.Fatal(err)
 				}
-				gardenTestPlant(t, 1, "zijingzhi")
-				if all {
-					gardenTestPlant(t, 2, "zijingzhi")
+			} else {
+				// First plot settles before the second plot’s RNG fails.
+				rand.Reader = &gameFailingEntropy{remaining: 1, err: errors.New("entropy unavailable")}
+			}
+			if result, err := gardenHarvestAll(1); err == nil || result.Plots != 0 || result.Experience != 0 || result.SpiritPoints != 0 {
+				t.Fatal("failed harvest returned success", result, err)
+			}
+			experience, err := gardenExperience(db, 1)
+			if err != nil || experience != 12000 {
+				t.Fatal("failed harvest granted experience", experience, err)
+			}
+			var user model.User
+			if err := db.Where("telegram_id = ?", 1).Take(&user).Error; err != nil || user.Points != 100 {
+				t.Fatal("failed harvest granted points", user.Points, err)
+			}
+			for _, query := range []*gorm.DB{
+				db.Model(&model.GardenPlanting{}).Where("status <> ? OR quantity <> 0 OR overflow_points <> 0 OR harvested_at IS NOT NULL", gardenStatusGrowing),
+				db.Model(&model.Inventory{}).Where("item_name = ?", "紫晶芝"),
+				db.Model(&model.PointTransaction{}),
+			} {
+				var count int64
+				if err := query.Count(&count).Error; err != nil || count != 0 {
+					t.Fatal("partial harvest committed", count, err)
 				}
-				gardenTestMature(t)
-				if trigger != "" {
-					if err := db.Exec(trigger).Error; err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					reads := 0
-					if all {
-						reads = 1 // First plot settles before the second plot's RNG fails.
-					}
-					rand.Reader = &gameFailingEntropy{remaining: reads, err: errors.New("entropy unavailable")}
+			}
+			if trigger != "" {
+				if err := db.Exec("DROP TRIGGER fail_harvest").Error; err != nil {
+					t.Fatal(err)
 				}
-				harvest := func() (gardenHarvestResult, error) {
-					if all {
-						return gardenHarvestAll(1)
-					}
-					return gardenHarvestPlot(1, 1)
-				}
-				if result, err := harvest(); err == nil || result.Plots != 0 || result.Experience != 0 || result.SpiritPoints != 0 {
-					t.Fatal("failed harvest returned success", result, err)
-				}
-				experience, err := gardenExperience(db, 1)
-				if err != nil || experience != 12000 {
-					t.Fatal("failed harvest granted experience", experience, err)
-				}
-				var user model.User
-				if err := db.Where("telegram_id = ?", 1).Take(&user).Error; err != nil || user.Points != 100 {
-					t.Fatal("failed harvest granted points", user.Points, err)
-				}
-				for _, query := range []*gorm.DB{
-					db.Model(&model.GardenPlanting{}).Where("status <> ? OR quantity <> 0 OR overflow_points <> 0 OR harvested_at IS NOT NULL", gardenStatusGrowing),
-					db.Model(&model.Inventory{}).Where("item_name = ?", "紫晶芝"),
-					db.Model(&model.PointTransaction{}),
-				} {
-					var count int64
-					if err := query.Count(&count).Error; err != nil || count != 0 {
-						t.Fatal("partial harvest committed", count, err)
-					}
-				}
-				if trigger != "" {
-					if err := db.Exec("DROP TRIGGER fail_harvest").Error; err != nil {
-						t.Fatal(err)
-					}
-				}
-				rand.Reader = &gameFailingEntropy{remaining: -1}
-				if result, err := harvest(); err != nil || result.SpiritPoints == 0 {
-					t.Fatal("rolled-back harvest could not be retried", result, err)
-				}
-			})
-		}
+			}
+			rand.Reader = &gameFailingEntropy{remaining: -1}
+			if result, err := gardenHarvestAll(1); err != nil || result.SpiritPoints == 0 {
+				t.Fatal("rolled-back harvest could not be retried", result, err)
+			}
+		})
 	}
 }
 
@@ -368,14 +338,14 @@ func TestGardenConcurrentHarvestCreditsOnce(t *testing.T) {
 	results := make(chan gardenHarvestResult, 4)
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
-		go func(all bool) {
+		go func() {
 			defer wg.Done()
 			<-start
-			result, err := gardenHarvest(1, 1, all)
+			result, err := gardenHarvestAll(1)
 			if err == nil {
 				results <- result
 			}
-		}(i%2 == 0)
+		}()
 	}
 	close(start)
 	wg.Wait()

@@ -17,17 +17,22 @@ import (
 
 func TestGardenHarvestAndSaleRefreshSamePanel(t *testing.T) {
 	db := setupGardenProgressDB(t)
-	gardenTestZeroEntropy(t)
-	offer := gardenTodayHerbMarketOffers(time.Now())[0]
+	offers := gardenTodayHerbMarketOffers(time.Now())
+	offer := offers[0]
+	if offer.Limit == 1 {
+		offer = offers[1]
+	}
 	gardenTestPlant(t, 1, offer.SeedKey)
 	gardenTestMature(t)
-	if err := GardenGrantInventoryInTx(db, 1, offer.HerbName, 8); err != nil {
+	initialStock := offer.Limit + 8
+	if err := GardenGrantInventoryInTx(db, 1, offer.HerbName, initialStock); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { telegram.ClearSession(1) })
 	var mu sync.Mutex
 	var panel, keyboard, target, lastSend string
 	var rejectEdit, rejectPrompt bool
+	promptID := 76
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		mu.Lock()
@@ -46,8 +51,13 @@ func TestGardenHarvestAndSaleRefreshSamePanel(t *testing.T) {
 			fmt.Fprint(writer, `{"ok":true,"result":{"message_id":42,"chat":{"id":1,"type":"private"}}}`)
 		default:
 			lastSend = request.FormValue("text")
-			if rejectPrompt && lastSend == gardenSellPrompt {
-				fmt.Fprint(writer, `{"ok":false,"error_code":429,"description":"Too Many Requests"}`)
+			if strings.HasPrefix(lastSend, gardenSellPrompt+"\n") {
+				if rejectPrompt {
+					fmt.Fprint(writer, `{"ok":false,"error_code":429,"description":"Too Many Requests"}`)
+					return
+				}
+				promptID++
+				fmt.Fprintf(writer, `{"ok":true,"result":{"message_id":%d,"chat":{"id":1,"type":"private"}}}`, promptID)
 				return
 			}
 			fmt.Fprint(writer, `{"ok":true,"result":{"message_id":77,"chat":{"id":1,"type":"private"}}}`)
@@ -103,31 +113,67 @@ func TestGardenHarvestAndSaleRefreshSamePanel(t *testing.T) {
 		}
 		return inventory[offer.HerbName]
 	}
-	click("garden:harvestall")
+	click("garden:fields")
+	click(button("一键收获"))
 	checkPanel("收获 1 块田")
 	button("留作炼丹")
 	stock := readStock()
 	click(button("去药铺回收"))
 	checkPanel("当前积分：`100`", fmt.Sprintf("`%d` 株", stock))
+	if button("种子商店") != "garden:shop" || strings.Contains(keyboard, "刷新药铺") {
+		t.Fatal("expected seed shop in market navigation", keyboard)
+	}
 	click(button("回收 " + offer.HerbName))
 	cfg, _ := GardenSeedByKey(offer.SeedKey)
-	rolled := min(3, offer.Limit)
-	points := rolled*offer.Price + (3-rolled)*GardenHerbBaseSellPrice(cfg)
+	basePrice := GardenHerbBaseSellPrice(cfg)
 	checkPanel(fmt.Sprintf("急收价：`%d`", offer.Price), fmt.Sprintf("回收 `%d` 株", offer.Limit))
-	preset := button(fmt.Sprintf("3 株 · 约 %d 分", points))
+	preset := button(fmt.Sprintf("按急收价回收 %d 株 · 约 %d 分", offer.Limit, offer.Limit*offer.Price))
+	button(fmt.Sprintf("回收全部 · %d 株 · 约 %d 分", stock, offer.Limit*offer.Price+(stock-offer.Limit)*basePrice))
+	button(fmt.Sprintf("回收 1 株 · 约 %d 分", offer.Price))
 	cb.Message.MessageID = 55
 	click(preset)
 	cb.Message.MessageID = 42
 	if readStock() != stock {
 		t.Fatal("different panel sold inventory")
 	}
+	quotedPicker, _ := readGardenSellPicker(1)
+	quotedPicker.UrgentPrice++
+	saveGardenSellPicker(1, quotedPicker)
+	click(preset)
+	checkPanel("急收价格或额度已变化，本次未回收", fmt.Sprintf("急收价：`%d`", offer.Price))
+	if readStock() != stock {
+		t.Fatal("stale price sold inventory")
+	}
+	preset = button(fmt.Sprintf("按急收价回收 %d 株", offer.Limit))
+	marketSale := model.GardenHerbMarketSale{
+		UserID: 1, SeedKey: offer.SeedKey, DayKey: gardenHerbMarketDayKey(time.Now()), Quantity: 1,
+	}
+	if err := db.Create(&marketSale).Error; err != nil {
+		t.Fatal(err)
+	}
 	click(preset)
 	click(preset)
-	checkPanel("已回收", fmt.Sprintf("`%d` 株", stock-3), fmt.Sprintf("当前积分：`%d`", 100+points), fmt.Sprintf("剩余 `%d/%d`", offer.Limit-rolled, offer.Limit))
-	if readStock() != stock-3 {
+	checkPanel("急收价格或额度已变化，本次未回收", fmt.Sprintf("回收 `%d` 株", offer.Limit-1))
+	if err := db.First(&marketSale, marketSale.ID).Error; err != nil || marketSale.Quantity != 1 || readStock() != stock {
+		t.Fatal("stale quote consumed inventory or remaining quota", marketSale.Quantity, err)
+	}
+	if err := db.Model(&marketSale).UpdateColumn("quantity", 0).Error; err != nil {
+		t.Fatal(err)
+	}
+	click("garden:sellqty:" + offer.SeedKey)
+	preset = button(fmt.Sprintf("按急收价回收 %d 株", offer.Limit))
+	click(preset)
+	click(preset)
+	remaining := stock - offer.Limit
+	checkPanel("已回收", fmt.Sprintf("`%d` 株", remaining), fmt.Sprintf("当前积分：`%d`", 100+offer.Limit*offer.Price), fmt.Sprintf("剩余 `0/%d`", offer.Limit))
+	if readStock() != remaining {
 		t.Fatal("repeated preset sold excess stock")
 	}
 	click(button("回收 " + offer.HerbName))
+	button(fmt.Sprintf("回收 1 株 · 约 %d 分", basePrice))
+	if strings.Contains(keyboard, "按急收价回收") {
+		t.Fatal("exhausted urgent quota still has a button", keyboard)
+	}
 	mu.Lock()
 	rejectPrompt = true
 	mu.Unlock()
@@ -137,7 +183,7 @@ func TestGardenHarvestAndSaleRefreshSamePanel(t *testing.T) {
 	rejectPrompt = false
 	mu.Unlock()
 	failedPicker, active := readGardenSellPicker(1)
-	if !strings.Contains(failure, "本次未回收") || !strings.Contains(failure, "重新点击") || !active || failedPicker.PromptID != 0 || readStock() != stock-3 {
+	if !strings.Contains(failure, "本次未回收") || !strings.Contains(failure, "重新点击") || !active || failedPicker.PromptID != 0 || readStock() != remaining {
 		t.Fatalf("failed prompt did not leave a retryable picker: %s %+v", failure, failedPicker)
 	}
 	click(button("自定义数量"))
@@ -145,19 +191,40 @@ func TestGardenHarvestAndSaleRefreshSamePanel(t *testing.T) {
 	if HandleGardenSellReply(bot, msg, "2") {
 		t.Fatal("ordinary message was consumed")
 	}
-	msg.ReplyToMessage = &tgbotapi.Message{MessageID: 77, Text: gardenSellPrompt, From: &bot.Self}
+	if !strings.Contains(lastSend, fmt.Sprintf("当前持有 %d 株，可输入 1–%d 的整数", remaining, remaining)) {
+		t.Fatal("prompt did not show current range", lastSend)
+	}
+	msg.ReplyToMessage = &tgbotapi.Message{MessageID: promptID, Text: lastSend, From: &bot.Self}
 	if HandleGardenSellReply(bot, msg, "药园") {
 		t.Fatal("recognized command swallowed by reply handler")
 	}
-	if !HandleGardenSellReply(bot, msg, "0") || readStock() != stock-3 {
+	if !HandleGardenSellReply(bot, msg, "0") || readStock() != remaining {
 		t.Fatal("invalid quantity changed inventory")
 	}
-	if !HandleGardenSellReply(bot, msg, "2") || !HandleGardenSellReply(bot, msg, "2") || readStock() != stock-5 {
+	if err := db.Model(&model.Inventory{}).Where("user_id = ? AND item_name = ?", 1, offer.HerbName).
+		UpdateColumn("quantity", remaining-1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !HandleGardenSellReply(bot, msg, fmt.Sprint(remaining)) || readStock() != remaining-1 {
+		t.Fatal("reply with stale stock changed inventory")
+	}
+	remaining--
+	if !strings.Contains(lastSend, "输入的数量超过可回收库存") ||
+		!strings.Contains(lastSend, fmt.Sprintf("当前持有 %d 株，可输入 1–%d 的整数", remaining, remaining)) {
+		t.Fatal("retry prompt did not show updated range", lastSend)
+	}
+	retryPrompt := &tgbotapi.Message{MessageID: promptID, Text: lastSend, From: &bot.Self}
+	if !HandleGardenSellReply(bot, msg, "1") || readStock() != remaining {
+		t.Fatal("superseded prompt sold inventory")
+	}
+	msg.ReplyToMessage = retryPrompt
+	custom := fmt.Sprint(remaining - 1)
+	if !HandleGardenSellReply(bot, msg, custom) || !HandleGardenSellReply(bot, msg, custom) || readStock() != 1 {
 		t.Fatal("custom quantity did not settle exactly once")
 	}
-	checkPanel("×2", fmt.Sprintf("`%d` 株", stock-5))
+	checkPanel("×"+custom, "`1` 株")
 	click(button("回收 " + offer.HerbName))
-	all := button("回收全部")
+	all := button("回收 1 株（全部）")
 	picker, active := readGardenSellPicker(1)
 	if !active {
 		t.Fatal("picker not active")
@@ -165,11 +232,11 @@ func TestGardenHarvestAndSaleRefreshSamePanel(t *testing.T) {
 	picker.ExpiresAt = time.Now().Add(-time.Second)
 	saveGardenSellPicker(1, picker)
 	click(all)
-	if readStock() != stock-5 {
+	if readStock() != 1 {
 		t.Fatal("expired picker sold inventory")
 	}
 	click("garden:sellqty:" + offer.SeedKey)
-	all = button("回收全部")
+	all = button("回收 1 株（全部）")
 	mu.Lock()
 	rejectEdit = true
 	mu.Unlock()

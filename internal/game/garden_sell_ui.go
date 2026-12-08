@@ -2,6 +2,7 @@ package game
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"ccoff-abs-bot/internal/security"
+	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/telegram"
 	"ccoff-abs-bot/internal/textfmt"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -18,11 +20,13 @@ const gardenSellStep = "GARDEN_SELL_PICKER"
 const gardenSellPrompt = "请回复这条消息，输入要回收的株数。"
 
 type gardenSellPicker struct {
-	Token     string
-	SeedKey   string
-	MessageID int
-	PromptID  int
-	ExpiresAt time.Time
+	Token       string
+	SeedKey     string
+	MessageID   int
+	PromptID    int
+	ExpiresAt   time.Time
+	UrgentCount int
+	UrgentPrice int
 }
 
 func gardenAfterHarvestMarkup(fields tgbotapi.InlineKeyboardMarkup) tgbotapi.InlineKeyboardMarkup {
@@ -61,11 +65,11 @@ func saveGardenSellPicker(userID int64, picker gardenSellPicker) {
 	session.SetStep(gardenSellStep)
 }
 
-func showGardenSellPicker(bot *tgbotapi.BotAPI, userID int64, messageID int, cfg gardenSeedConfig) {
+func showGardenSellPicker(bot *tgbotapi.BotAPI, userID int64, messageID int, cfg gardenSeedConfig, notice string) {
 	inventory, err := gardenInventoryByNamesWithError(userID, []string{cfg.HerbName})
 	if err != nil || inventory[cfg.HerbName] <= 0 {
 		text, markup := renderGardenHerbMarket(userID)
-		editGardenScreen(bot, userID, messageID, text, markup)
+		editGardenScreen(bot, userID, messageID, notice+text, markup)
 		return
 	}
 	stock := inventory[cfg.HerbName]
@@ -73,7 +77,7 @@ func showGardenSellPicker(bot *tgbotapi.BotAPI, userID int64, messageID int, cfg
 	basePrice := GardenHerbBaseSellPrice(cfg)
 	var urgentLeft, urgentPrice int
 	var quoteErr error
-	text := fmt.Sprintf("🏪 **【回收 %s】**\n\n持有：`%d` 株\n基础回收：`%d` 积分/株\n", textfmt.InventoryItemMarkdownName(cfg.HerbName), stock, basePrice)
+	text := notice + fmt.Sprintf("🏪 **【回收 %s】**\n\n持有：`%d` 株\n基础回收：`%d` 积分/株\n", textfmt.InventoryItemMarkdownName(cfg.HerbName), stock, basePrice)
 	now := time.Now()
 	if offer, ok := gardenTodayHerbMarketOfferMap(now)[cfg.Key]; ok && offer.Price > basePrice {
 		var sales map[string]int
@@ -86,29 +90,31 @@ func showGardenSellPicker(bot *tgbotapi.BotAPI, userID int64, messageID int, cfg
 		}
 	}
 	text += "\n点击数量即回收，实际到账以结算时的价格和额度为准。"
+	if urgentLeft > 0 && urgentLeft < stock {
+		picker.UrgentCount, picker.UrgentPrice = urgentLeft, urgentPrice
+		text += "\n急收单价变化或额度不足时，会先更新选项供你重新选择。"
+	}
 	quoteLabel := func(label string, count int) string {
 		if quoteErr != nil {
 			return label
 		}
 		return fmt.Sprintf("%s · 约 %d 分", label, gardenSalePoints(count, basePrice, min(count, urgentLeft), urgentPrice))
 	}
-	var preset []tgbotapi.InlineKeyboardButton
-	for _, count := range []int{1, 3, 5, 10} {
-		if count < stock {
-			preset = append(preset, gardenSellQuantityButton(picker.Token, count, quoteLabel(fmt.Sprintf("%d 株", count), count)))
-		}
-	}
 	var rows [][]tgbotapi.InlineKeyboardButton
-	for len(preset) > 2 {
-		rows = append(rows, preset[:2])
-		preset = preset[2:]
+	if stock > 1 {
+		oneLabel := "回收 1 株"
+		if urgentLeft == 1 {
+			oneLabel += "（用完急收额度）"
+		}
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(gardenSellQuantityButton(picker.Token, 1, quoteLabel(oneLabel, 1))))
 	}
-	if len(preset) != 0 {
-		rows = append(rows, preset)
+	if urgentLeft > 1 && urgentLeft < stock {
+		label := fmt.Sprintf("按急收价回收 %d 株", urgentLeft)
+		rows = append(rows, tgbotapi.NewInlineKeyboardRow(gardenSellQuantityButton(picker.Token, urgentLeft, quoteLabel(label, urgentLeft))))
 	}
 	allLabel := fmt.Sprintf("回收全部 · %d 株", stock)
 	if stock == 1 {
-		allLabel = "回收 1 株"
+		allLabel = "回收 1 株（全部）"
 	}
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(gardenSellQuantityButton(picker.Token, stock, quoteLabel(allLabel, stock))))
 	if stock > 1 {
@@ -144,6 +150,32 @@ func showGardenSaleResult(bot *tgbotapi.BotAPI, userID int64, messageID int, cfg
 	}
 }
 
+func sendGardenSellPrompt(bot *tgbotapi.BotAPI, userID int64, picker gardenSellPicker, cfg gardenSeedConfig, notice string) {
+	inventory, err := gardenInventoryByNamesWithError(userID, []string{cfg.HerbName})
+	if err != nil {
+		telegram.SendPlainText(bot, userID, "暂时无法读取库存。请稍后重试。")
+		return
+	}
+	stock := inventory[cfg.HerbName]
+	if stock <= 0 {
+		LeaveGardenSellFlow(userID)
+		telegram.SendPlainText(bot, userID, "该药草已无可回收库存。")
+		text, markup := renderGardenHerbMarket(userID)
+		editGardenScreen(bot, userID, picker.MessageID, text, markup)
+		return
+	}
+	prompt := tgbotapi.NewMessage(userID, fmt.Sprintf("%s\n%s当前持有 %d 株，可输入 1–%d 的整数。", gardenSellPrompt, notice, stock, stock))
+	prompt.ReplyMarkup = tgbotapi.ForceReply{ForceReply: true}
+	sent, err := bot.Send(prompt)
+	if err != nil {
+		log.Printf("发送药铺数量提示失败: user=%d err=%s", userID, textfmt.FormatTelegramSendError(err))
+		telegram.SendPlainText(bot, userID, "数量提示发送失败，本次未回收。请重新点击「自定义数量」，或选择快捷数量。")
+		return
+	}
+	picker.PromptID = sent.MessageID
+	saveGardenSellPicker(userID, picker)
+}
+
 func handleGardenSellCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, parts []string, userID int64, messageID int) {
 	isCustom := parts[1] == "sellcustom"
 	if (isCustom && len(parts) != 3) || (!isCustom && len(parts) != 4) {
@@ -161,17 +193,8 @@ func handleGardenSellCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, 
 		return
 	}
 	if isCustom {
-		prompt := tgbotapi.NewMessage(userID, gardenSellPrompt)
-		prompt.ReplyMarkup = tgbotapi.ForceReply{ForceReply: true}
-		if sent, err := bot.Send(prompt); err == nil {
-			picker.PromptID = sent.MessageID
-			saveGardenSellPicker(userID, picker)
-			telegram.AnswerCallback(bot, cb.ID, "请回复 Bot 的数量提示")
-		} else {
-			log.Printf("发送药铺数量提示失败: user=%d err=%s", userID, textfmt.FormatTelegramSendError(err))
-			telegram.AnswerCallback(bot, cb.ID, "数量提示发送失败，本次未回收。")
-			telegram.SendPlainText(bot, userID, "数量提示发送失败，本次未回收。请重新点击「自定义数量」，或选择快捷数量。")
-		}
+		telegram.AnswerCallback(bot, cb.ID, "")
+		sendGardenSellPrompt(bot, userID, picker, cfg, "")
 		return
 	}
 	count, err := strconv.Atoi(parts[3])
@@ -179,8 +202,17 @@ func handleGardenSellCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, 
 		telegram.AnswerCallback(bot, cb.ID, "回收数量异常")
 		return
 	}
-	points, sold, err := GardenSellHerbQuantity(userID, cfg.Key, count)
+	var quotedUrgentPrice int
+	if count == picker.UrgentCount {
+		quotedUrgentPrice = picker.UrgentPrice
+	}
+	points, sold, err := gardenSellHerbQuantity(userID, cfg.Key, count, quotedUrgentPrice)
 	LeaveGardenSellFlow(userID)
+	if errors.Is(err, errGardenUrgentQuoteChanged) {
+		telegram.AnswerCallback(bot, cb.ID, "急收价格或额度已变化，本次未回收。")
+		showGardenSellPicker(bot, userID, messageID, cfg, "急收价格或额度已变化，本次未回收。请重新选择数量。\n\n")
+		return
+	}
 	if err != nil {
 		telegram.AnswerCallback(bot, cb.ID, GardenActionErrorText(err))
 		text, markup := renderGardenHerbMarket(userID)
@@ -196,7 +228,8 @@ func HandleGardenSellReply(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text str
 		return false
 	}
 	reply := msg.ReplyToMessage
-	if reply == nil || reply.From == nil || reply.From.ID != bot.Self.ID || reply.Text != gardenSellPrompt {
+	if reply == nil || reply.From == nil || reply.From.ID != bot.Self.ID ||
+		(reply.Text != gardenSellPrompt && !strings.HasPrefix(reply.Text, gardenSellPrompt+"\n")) {
 		return false
 	}
 	userID := msg.From.ID
@@ -212,6 +245,10 @@ func HandleGardenSellReply(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text str
 		return true
 	}
 	points, sold, err := GardenSellHerbQuantity(userID, cfg.Key, count)
+	if errors.Is(err, storage.ErrGardenHerbNotEnough) {
+		sendGardenSellPrompt(bot, userID, picker, cfg, "输入的数量超过可回收库存。\n")
+		return true
+	}
 	if err != nil {
 		telegram.SendPlainText(bot, userID, GardenActionErrorText(err)+"，可回复原数量提示重试，或返回药铺刷新。")
 		return true

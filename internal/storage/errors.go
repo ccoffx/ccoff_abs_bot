@@ -113,8 +113,6 @@ var (
 	ErrGardenPlotBusy                 = errors.New("GARDEN_PLOT_BUSY")
 	ErrGardenNoEmptyPlot              = errors.New("GARDEN_NO_EMPTY_PLOT")
 	ErrGardenSeedNotEnough            = errors.New("GARDEN_SEED_NOT_ENOUGH")
-	ErrGardenNoActivePlant            = errors.New("GARDEN_NO_ACTIVE_PLANT")
-	ErrGardenNotMature                = errors.New("GARDEN_NOT_MATURE")
 	ErrGardenAlreadyHarvested         = errors.New("GARDEN_ALREADY_HARVESTED")
 	ErrGardenNoMaturePlant            = errors.New("GARDEN_NO_MATURE_PLANT")
 	ErrGardenHerbNotSellable          = errors.New("GARDEN_HERB_NOT_SELLABLE")
@@ -250,8 +248,6 @@ func isKnownBusinessErrorCode(code string) bool {
 		ErrGardenPlotBusy.Error(),
 		ErrGardenNoEmptyPlot.Error(),
 		ErrGardenSeedNotEnough.Error(),
-		ErrGardenNoActivePlant.Error(),
-		ErrGardenNotMature.Error(),
 		ErrGardenAlreadyHarvested.Error(),
 		ErrGardenNoMaturePlant.Error(),
 		ErrGardenHerbNotSellable.Error(),

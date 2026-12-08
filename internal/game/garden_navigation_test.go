@@ -97,31 +97,40 @@ func TestGardenOpeningRequiresExactConfirmedQuote(t *testing.T) {
 	assertState(80, 2, 1)
 }
 
-func TestGardenHarvestShortcutFollowsMaturePlotCount(t *testing.T) {
-	setupGardenProgressDB(t)
-	gardenTestPlant(t, 1, "qingling")
+func TestGardenOneClickHarvestAboveOneClickPlanting(t *testing.T) {
+	db := setupGardenProgressDB(t)
+	gardenBatchPlots(t, 3)
+	first := gardenTestPlant(t, 1, "qingling")
 	gardenTestPlant(t, 2, "qingling")
-	_, home := renderGardenHome(1)
 	_, fields := renderGardenFields(1)
-	if gardenHasCallback(home, "garden:harvestall") || gardenHasCallback(fields, "garden:harvestall") {
+	if gardenHasCallback(fields, "garden:harvestall") {
 		t.Fatal("harvest displayed before any plot matured")
 	}
-	gardenTestMature(t)
-	_, home = renderGardenHome(1)
-	_, fields = renderGardenFields(1)
-	for _, label := range []string{home.InlineKeyboard[0][0].Text, fields.InlineKeyboard[0][0].Text} {
-		if !strings.Contains(label, "2 块") {
-			t.Fatal("expected two mature plots in primary action", label)
-		}
-	}
-	if _, err := gardenHarvestPlot(1, 1); err != nil {
+	if err := db.Model(&first).Update("matures_at", time.Now().Add(-time.Minute)).Error; err != nil {
 		t.Fatal(err)
 	}
-	_, home = renderGardenHome(1)
-	_, fields = renderGardenFields(1)
-	if !gardenHasCallback(home, "garden:harvestall") || gardenHasCallback(fields, "garden:harvestall") || !gardenHasCallback(fields, "garden:harvest:2") {
-		t.Fatal("expected only single-plot harvest in fields", fields)
+	_, home := renderGardenHome(1)
+	if gardenHasCallback(home, "garden:harvestall") {
+		t.Fatal("harvest displayed on the garden home", home)
 	}
+	checkHarvest := func(rowIndex int, wantLabel string) {
+		t.Helper()
+		_, fields := renderGardenFields(1)
+		rows := fields.InlineKeyboard
+		if len(rows) <= rowIndex+1 || len(rows[rowIndex]) != 1 || len(rows[rowIndex+1]) != 1 ||
+			rows[rowIndex][0].Text != wantLabel || rows[rowIndex][0].CallbackData == nil || *rows[rowIndex][0].CallbackData != "garden:harvestall" ||
+			rows[rowIndex+1][0].Text != "🌱 一键种植" {
+			t.Fatal("expected one-click harvest immediately above one-click planting", fields)
+		}
+		for _, cb := range []string{"garden:harvest:1", "garden:harvest:2"} {
+			if gardenHasCallback(fields, cb) {
+				t.Fatal("single-plot harvest displayed", fields)
+			}
+		}
+	}
+	checkHarvest(1, "🌾 一键收获 · 1 块")
+	gardenTestMature(t)
+	checkHarvest(1, "🌾 一键收获 · 2 块")
 }
 
 func TestGardenShopShowsWhySeedCannotBeBought(t *testing.T) {

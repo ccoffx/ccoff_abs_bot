@@ -473,28 +473,6 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 		}
 		text, markup := renderGardenFields(userID)
 		editGardenScreen(bot, chatID, messageID, text, markup)
-	case "harvest":
-		if len(parts) < 3 {
-			telegram.AnswerCallback(bot, cb.ID, "灵田编号异常")
-			return true
-		}
-		plotNo, err := strconv.Atoi(parts[2])
-		if err != nil || plotNo <= 0 {
-			telegram.AnswerCallback(bot, cb.ID, "灵田编号异常")
-			return true
-		}
-		result, err := gardenHarvestPlot(userID, plotNo)
-		if err != nil {
-			telegram.AnswerCallback(bot, cb.ID, GardenActionErrorText(err))
-		} else {
-			telegram.AnswerCallback(bot, cb.ID, "收获成功")
-		}
-		text, markup := renderGardenFields(userID)
-		if err == nil {
-			text = result.text() + "\n\n" + text
-			markup = gardenAfterHarvestMarkup(markup)
-		}
-		editGardenScreen(bot, chatID, messageID, text, markup)
 	case "harvestall":
 		result, err := gardenHarvestAll(userID)
 		if err != nil {
@@ -567,7 +545,7 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 			return true
 		}
 		telegram.AnswerCallback(bot, cb.ID, "请选择回收数量")
-		showGardenSellPicker(bot, userID, messageID, cfg)
+		showGardenSellPicker(bot, userID, messageID, cfg, "")
 	case "sellcustom", "sellconfirm":
 		handleGardenSellCallback(bot, cb, parts, userID, messageID)
 	case "recipes":
@@ -684,20 +662,7 @@ func renderGardenHome(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 			tgbotapi.NewInlineKeyboardButtonData("等级说明", "garden:level"),
 		),
 	)
-	if readyErr == nil && readyCount > 0 {
-		markup.InlineKeyboard = append([][]tgbotapi.InlineKeyboardButton{gardenHarvestAllRow(readyCount)}, markup.InlineKeyboard...)
-	}
 	return text, markup
-}
-
-func gardenHarvestAllRow(readyCount int64) []tgbotapi.InlineKeyboardButton {
-	label := "🌾 收获成熟药草 · 1 块"
-	if readyCount > 1 {
-		label = fmt.Sprintf("🌾 收获全部成熟药草 · %d 块", readyCount)
-	}
-	return tgbotapi.NewInlineKeyboardRow(
-		tgbotapi.NewInlineKeyboardButtonData(label, "garden:harvestall"),
-	)
 }
 
 func GardenCountText(count int64, available bool) string {
@@ -718,6 +683,7 @@ func renderGardenFields(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 	}
 	now := time.Now()
 
+	var readyCount int
 	var b strings.Builder
 	b.WriteString("🌾 **【灵田管理】**\n\n")
 	if plotErr != nil || plantingErr != nil {
@@ -728,6 +694,7 @@ func renderGardenFields(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 		for _, plot := range plots {
 			if planting, ok := active[plot.ID]; ok {
 				if !planting.MaturesAt.After(now) {
+					readyCount++
 					b.WriteString(fmt.Sprintf("`%d` 号灵田：%s，**已成熟**\n", plot.PlotNo, textfmt.InventoryItemMarkdownName(planting.HerbName)))
 				} else {
 					b.WriteString(fmt.Sprintf("`%d` 号灵田：%s，剩余 `%s`\n", plot.PlotNo, textfmt.InventoryItemMarkdownName(planting.HerbName), gardenDurationText(time.Until(planting.MaturesAt))))
@@ -740,22 +707,8 @@ func renderGardenFields(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 
 	rows := make([][]tgbotapi.InlineKeyboardButton, 0)
 	if plotErr == nil && plantingErr == nil {
-		var readyCount int64
-		for _, planting := range active {
-			if !planting.MaturesAt.After(now) {
-				readyCount++
-			}
-		}
-		if readyCount > 1 {
-			rows = append(rows, gardenHarvestAllRow(readyCount))
-		}
 		for _, plot := range plots {
-			if planting, ok := active[plot.ID]; ok {
-				if !planting.MaturesAt.After(now) {
-					rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-						tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("收获 %d 号田", plot.PlotNo), fmt.Sprintf("garden:harvest:%d", plot.PlotNo)),
-					))
-				}
+			if _, ok := active[plot.ID]; ok {
 				continue
 			}
 			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
@@ -763,6 +716,11 @@ func renderGardenFields(userID int64) (string, tgbotapi.InlineKeyboardMarkup) {
 			))
 		}
 
+		if readyCount > 0 {
+			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("🌾 一键收获 · %d 块", readyCount), "garden:harvestall"),
+			))
+		}
 		if len(plots) > len(active) {
 			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
 				tgbotapi.NewInlineKeyboardButtonData("🌱 一键种植", "garden:plantalllist"),
@@ -991,11 +949,11 @@ func renderGardenHerbMarket(userID int64) (string, tgbotapi.InlineKeyboardMarkup
 		if !hasHerbs {
 			b.WriteString("暂未收获可回收药草。\n")
 		} else if marketSalesErr != nil {
-			b.WriteString("急收额度暂不可用，请刷新后重试。\n")
+			b.WriteString("急收额度暂不可用，请稍后重新进入药铺。\n")
 		}
 	}
 	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-		tgbotapi.NewInlineKeyboardButtonData("刷新药铺", "garden:market"),
+		tgbotapi.NewInlineKeyboardButtonData("种子商店", "garden:shop"),
 		tgbotapi.NewInlineKeyboardButtonData("返回灵田", "garden:fields"),
 	), tgbotapi.NewInlineKeyboardRow(
 		tgbotapi.NewInlineKeyboardButtonData("草药背包", "garden:herbs"),
@@ -1316,7 +1274,13 @@ func gardenPlantSeed(userID int64, plotNo int, seedKey string) error {
 	})
 }
 
+var errGardenUrgentQuoteChanged = errors.New("GARDEN_URGENT_QUOTE_CHANGED")
+
 func GardenSellHerbQuantity(userID int64, seedKey string, requestedQty int) (int, int, error) {
+	return gardenSellHerbQuantity(userID, seedKey, requestedQty, 0)
+}
+
+func gardenSellHerbQuantity(userID int64, seedKey string, qty int, quotedUrgentPrice int) (int, int, error) {
 	cfg, ok := GardenSeedByKey(seedKey)
 	if !ok {
 		return 0, 0, storage.ErrGardenHerbNotSellable
@@ -1325,7 +1289,7 @@ func GardenSellHerbQuantity(userID int64, seedKey string, requestedQty int) (int
 	if basePrice <= 0 {
 		return 0, 0, storage.ErrGardenHerbNotSellable
 	}
-	if requestedQty <= 0 {
+	if qty <= 0 {
 		return 0, 0, storage.ErrGardenHerbQuantityInvalid
 	}
 
@@ -1334,18 +1298,15 @@ func GardenSellHerbQuantity(userID int64, seedKey string, requestedQty int) (int
 	now := time.Now()
 	dayKey := gardenHerbMarketDayKey(now)
 	offer, hasOffer := gardenTodayHerbMarketOfferMap(now)[cfg.Key]
+	hasUrgentOffer := hasOffer && offer.Price > basePrice && offer.Limit > 0
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
-		txGained := 0
-		txSoldQty := 0
-		qty := requestedQty
-		if qty <= 0 {
-			return storage.ErrGardenHerbQuantityInvalid
+		if quotedUrgentPrice > 0 && (!hasUrgentOffer || offer.Price != quotedUrgentPrice) {
+			return errGardenUrgentQuoteChanged
 		}
-		txSoldQty = qty
 
 		urgentQty := 0
 		urgentPrice := basePrice
-		if hasOffer && offer.Price > basePrice && offer.Limit > 0 {
+		if hasUrgentOffer {
 			marketSale := model.GardenHerbMarketSale{
 				UserID:   userID,
 				SeedKey:  cfg.Key,
@@ -1378,6 +1339,9 @@ func GardenSellHerbQuantity(userID int64, seedKey string, requestedQty int) (int
 				urgentPrice = offer.Price
 			}
 		}
+		if quotedUrgentPrice > 0 && urgentQty != qty {
+			return errGardenUrgentQuoteChanged
+		}
 
 		res := tx.Model(&model.Inventory{}).
 			Where("user_id = ? AND item_name = ? AND quantity >= ?", userID, cfg.HerbName, qty).
@@ -1388,7 +1352,7 @@ func GardenSellHerbQuantity(userID int64, seedKey string, requestedQty int) (int
 		if res.RowsAffected == 0 {
 			return storage.ErrGardenHerbNotEnough
 		}
-		txGained = gardenSalePoints(qty, basePrice, urgentQty, urgentPrice)
+		txGained := gardenSalePoints(qty, basePrice, urgentQty, urgentPrice)
 		desc := fmt.Sprintf("药铺回收【%s】x%d，获得 %d 积分", gardenPointDescriptionName(cfg.HerbName), qty, txGained)
 		if urgentQty > 0 {
 			desc = fmt.Sprintf("药铺回收【%s】x%d，急收 x%d，获得 %d 积分", gardenPointDescriptionName(cfg.HerbName), qty, urgentQty, txGained)
@@ -1397,7 +1361,7 @@ func GardenSellHerbQuantity(userID int64, seedKey string, requestedQty int) (int
 			return err
 		}
 		gained = txGained
-		soldQty = txSoldQty
+		soldQty = qty
 		return nil
 	})
 	if err != nil {
@@ -1673,10 +1637,6 @@ func gardenErrorCode(err error) string {
 		return "GARDEN_NO_EMPTY_PLOT"
 	case errors.Is(err, storage.ErrGardenSeedNotEnough):
 		return "GARDEN_SEED_NOT_ENOUGH"
-	case errors.Is(err, storage.ErrGardenNoActivePlant):
-		return "GARDEN_NO_ACTIVE_PLANT"
-	case errors.Is(err, storage.ErrGardenNotMature):
-		return "GARDEN_NOT_MATURE"
 	case errors.Is(err, storage.ErrGardenAlreadyHarvested):
 		return "GARDEN_ALREADY_HARVESTED"
 	case errors.Is(err, storage.ErrGardenNoMaturePlant):
@@ -1730,10 +1690,6 @@ func GardenActionErrorText(err error) string {
 		return "暂无空闲灵田"
 	case "GARDEN_SEED_NOT_ENOUGH":
 		return "种子不足"
-	case "GARDEN_NO_ACTIVE_PLANT":
-		return "这块灵田没有可收获药草"
-	case "GARDEN_NOT_MATURE":
-		return "药草尚未成熟"
 	case "GARDEN_ALREADY_HARVESTED":
 		return "药草已被收获"
 	case "GARDEN_NO_MATURE_PLANT":

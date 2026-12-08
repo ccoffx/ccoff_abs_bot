@@ -79,50 +79,38 @@ func TestSectLotteryEntropyFailureRollsBackDraw(t *testing.T) {
 }
 
 func TestGardenEntropyFailureRollsBackHarvest(t *testing.T) {
-	for _, all := range []bool{false, true} {
-		name := "single"
-		if all {
-			name = "all"
+	setupListeningAbuseScheduleDB(t)
+	if err := storage.DB.AutoMigrate(&model.GardenPlanting{}, &model.GardenProgress{}, &model.Inventory{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Exec("CREATE UNIQUE INDEX idx_test_inventory ON inventories(user_id, item_name) WHERE deleted_at IS NULL").Error; err != nil {
+		t.Fatal(err)
+	}
+	// The fixed-yield first plot must also roll back if a later plot fails.
+	for i, seed := range []string{"zijingzhi", "huiqicao"} {
+		if err := storage.DB.Create(&model.GardenPlanting{UserID: 1, PlotNo: i + 1, SeedKey: seed, Status: gardenStatusGrowing, MaturesAt: time.Now().Add(-time.Hour)}).Error; err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
-			setupListeningAbuseScheduleDB(t)
-			if err := storage.DB.AutoMigrate(&model.GardenPlanting{}, &model.GardenProgress{}, &model.Inventory{}); err != nil {
-				t.Fatal(err)
-			}
-			if err := storage.DB.Exec("CREATE UNIQUE INDEX idx_test_inventory ON inventories(user_id, item_name) WHERE deleted_at IS NULL").Error; err != nil {
-				t.Fatal(err)
-			}
-			// The fixed-yield first plot must also roll back if a later plot fails.
-			for i, seed := range []string{"zijingzhi", "huiqicao"} {
-				if err := storage.DB.Create(&model.GardenPlanting{UserID: 1, PlotNo: i + 1, SeedKey: seed, Status: gardenStatusGrowing, MaturesAt: time.Now().Add(-time.Hour)}).Error; err != nil {
-					t.Fatal(err)
-				}
-			}
-			entropyErr := errors.New("entropy unavailable")
-			err := func() error {
-				previous := rand.Reader
-				rand.Reader = &gameFailingEntropy{err: entropyErr}
-				defer func() { rand.Reader = previous }()
-				if all {
-					_, err := gardenHarvestAll(1)
-					return err
-				}
-				_, err := gardenHarvestPlot(1, 2)
-				return err
-			}()
-			if !errors.Is(err, entropyErr) {
-				t.Fatalf("harvest did not preserve entropy failure: %v", err)
-			}
-			var harvested, inventory int64
-			if err := storage.DB.Model(&model.GardenPlanting{}).Where("status <> ? OR quantity <> 0 OR harvested_at IS NOT NULL", gardenStatusGrowing).Count(&harvested).Error; err != nil {
-				t.Fatal(err)
-			}
-			if err := storage.DB.Model(&model.Inventory{}).Count(&inventory).Error; err != nil {
-				t.Fatal(err)
-			}
-			if harvested != 0 || inventory != 0 {
-				t.Fatalf("failed harvest consumed plots=%d or granted inventory=%d", harvested, inventory)
-			}
-		})
+	}
+	entropyErr := errors.New("entropy unavailable")
+	err := func() error {
+		previous := rand.Reader
+		rand.Reader = &gameFailingEntropy{err: entropyErr}
+		defer func() { rand.Reader = previous }()
+		_, err := gardenHarvestAll(1)
+		return err
+	}()
+	if !errors.Is(err, entropyErr) {
+		t.Fatalf("harvest did not preserve entropy failure: %v", err)
+	}
+	var harvested, inventory int64
+	if err := storage.DB.Model(&model.GardenPlanting{}).Where("status <> ? OR quantity <> 0 OR harvested_at IS NOT NULL", gardenStatusGrowing).Count(&harvested).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Model(&model.Inventory{}).Count(&inventory).Error; err != nil {
+		t.Fatal(err)
+	}
+	if harvested != 0 || inventory != 0 {
+		t.Fatalf("failed harvest consumed plots=%d or granted inventory=%d", harvested, inventory)
 	}
 }
