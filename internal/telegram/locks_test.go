@@ -89,3 +89,20 @@ func TestSessionCleanupSkipsActiveHandler(t *testing.T) {
 		t.Fatal("idle session was not reclaimed")
 	}
 }
+
+func TestSessionCleanupExpiresGroupDraftWithoutRemovingPrivateDraft(t *testing.T) {
+	const userID, chatID int64 = 87125, -10087125
+	defer ClearSession(userID)
+	defer ClearGroupSession(userID, chatID)
+	defer userLocks.Delete(userID)
+	private := GetSession(userID)
+	group := GetGroupSession(userID, chatID)
+	group.mu.Lock()
+	group.updatedAt = time.Now().Add(-3 * time.Hour)
+	group.mu.Unlock()
+
+	sweepIdleSessions(time.Now())
+	if FindGroupSession(userID, chatID) != nil || GetSession(userID) != private {
+		t.Fatal("group draft cleanup affected the private draft")
+	}
+}

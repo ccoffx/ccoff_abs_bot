@@ -1,8 +1,11 @@
 package game
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -122,24 +125,79 @@ func settleListeningUpgradeReward(event *model.CultivationUpgradeEvent) error {
 	})
 }
 
+func HandleStaleBreakthroughReply(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *telegram.SessionState, text string) bool {
+	if text != breakthroughConfirmCommand && text != breakthroughAutoBuyConfirmCommand && text != "取消" {
+		return false
+	}
+	reply := msg.ReplyToMessage
+	if reply == nil || reply.From == nil || reply.From.ID != bot.Self.ID || !strings.HasPrefix(reply.Text, "⚡️ ") {
+		return false
+	}
+	if session != nil && session.GetStep() == "WAITING_CONFIRM_BREAKTHROUGH" && strconv.Itoa(reply.MessageID) == session.GetTemp("bt_prompt_id") {
+		return false
+	}
+	prompt := strings.ReplaceAll(reply.Text, "`", "")
+	prompt = strings.TrimSuffix(prompt, "\n突破条件已更新，请直接回复这条消息确认。")
+	for _, command := range []string{breakthroughConfirmCommand, breakthroughAutoBuyConfirmCommand} {
+		if strings.HasSuffix(prompt, breakthroughReplyPrefix+command+breakthroughReplySuffix+"取消。") ||
+			strings.HasSuffix(prompt, "\n👉 请回复 "+command+" 或 取消。") {
+			telegram.SendPlainText(bot, msg.Chat.ID, "这条突破提示已失效，请使用最新提示或重新发送“突破”。")
+			return true
+		}
+	}
+	return false
+}
+
 func HandleBreakthroughConfirmation(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *telegram.SessionState, text string) {
 	if msg == nil || msg.Chat == nil || msg.From == nil {
 		return
 	}
 	if session == nil {
-		session = telegram.GetSession(msg.From.ID)
+		if msg.Chat.IsPrivate() {
+			session = telegram.GetSession(msg.From.ID)
+		} else {
+			session = telegram.FindGroupSession(msg.From.ID, msg.Chat.ID)
+			if session == nil {
+				return
+			}
+		}
+	}
+	if session.GetStep() != "WAITING_CONFIRM_BREAKTHROUGH" {
+		return
 	}
 
 	if !msg.Chat.IsPrivate() {
 		telegram.RegisterIncomingGroupCommandForAutoDelete(msg)
 	}
 
-	mode := session.GetTemp("bt_mode")
-	if (mode == "USE_INVENTORY" && text == "确认渡劫") || (mode == "AUTO_BUY" && text == "确认代购并渡劫") {
-		// 将控制权移交给底层渡劫处决引擎
-		BeginBreakthroughWithGuards(bot, msg, mode)
-	} else {
-		telegram.ReplyTextToMessage(bot, msg, "🛑 您已压制体内翻涌的气血，取消了本次渡劫。")
+	reply := msg.ReplyToMessage
+	if reply != nil && strconv.Itoa(reply.MessageID) != session.GetTemp("bt_prompt_id") {
+		telegram.ReplyTextToMessage(bot, msg, "请直接回复最新的突破提示。")
+		return
 	}
-	telegram.ClearSession(msg.From.ID)
+	mode := session.GetTemp("bt_mode")
+	if text == "取消" {
+		telegram.ReplyTextToMessage(bot, msg, "🛑 您已压制体内翻涌的气血，取消了本次渡劫。")
+	} else {
+		command := breakthroughConfirmationCommand(mode)
+		if text != command {
+			telegram.ReplyTextToMessage(bot, msg, "请直接回复最新的突破提示，发送 `"+command+"`。也可发送 `取消`。")
+			return
+		}
+		if reply == nil {
+			telegram.ReplyTextToMessage(bot, msg, "请直接回复最新的突破提示，发送 `"+command+"`。")
+			return
+		}
+		var confirmation breakthroughConfirmation
+		if err := json.Unmarshal([]byte(session.GetTemp("bt_confirmation")), &confirmation); err != nil {
+			telegram.ReplyTextToMessage(bot, msg, "⚠️ 突破确认已失效，请重新发送 `突破`。")
+		} else {
+			beginBreakthroughWithGuards(bot, msg, mode, &confirmation)
+		}
+	}
+	if msg.Chat.IsPrivate() {
+		telegram.ClearSession(msg.From.ID)
+	} else {
+		telegram.ClearGroupSession(msg.From.ID, msg.Chat.ID)
+	}
 }

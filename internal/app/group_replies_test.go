@@ -44,7 +44,7 @@ func groupReplyFixture(t *testing.T) (*tgbotapi.BotAPI, *[]groupReplyRequest) {
 			fields[k] = r.Form.Get(k)
 		}
 		requests = append(requests, groupReplyRequest{method, fields})
-		var out any = map[string]any{"message_id": 99, "chat": map[string]any{"id": 1, "type": "private"}}
+		var out any = map[string]any{"message_id": len(requests), "chat": map[string]any{"id": 1, "type": "private"}}
 		switch method {
 		case "getMe":
 			out = map[string]any{"id": 99, "is_bot": true, "first_name": "test", "username": "test_bot"}

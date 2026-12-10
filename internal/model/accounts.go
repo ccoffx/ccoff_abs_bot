@@ -54,6 +54,8 @@ type InviteCode struct {
 
 	IsUsed   bool `gorm:"default:false"`
 	UsedByID int64
+	// RegistrationReserved covers the interval between reservation and registration outcome.
+	RegistrationReserved bool `gorm:"not null;default:false"`
 
 	OwnerUserID int64  `gorm:"index"`
 	Source      string `gorm:"index"`

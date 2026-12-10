@@ -38,6 +38,41 @@ func HashSensitiveToken(raw string) string {
 	return sensitiveHashPrefix + base64.RawURLEncoding.EncodeToString(sum)
 }
 
+// NewSensitiveTokenMatcher checks a series of candidates against stored hashes.
+// The returned function reuses buffers and must be called sequentially.
+func NewSensitiveTokenMatcher(hashes []string) func(string) bool {
+	pepper := GetSensitivePepper()
+	known := make(map[[sha256.Size]byte]struct{}, len(hashes))
+	for _, stored := range hashes {
+		encoded, ok := strings.CutPrefix(stored, sensitiveHashPrefix)
+		if !ok || len(encoded) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
+			continue
+		}
+		var digest [sha256.Size]byte
+		if n, err := base64.RawURLEncoding.Strict().Decode(digest[:], []byte(encoded)); err == nil && n == len(digest) {
+			known[digest] = struct{}{}
+		}
+	}
+	if pepper == "" || len(known) == 0 {
+		return func(string) bool { return false }
+	}
+	mac := hmac.New(sha256.New, []byte(pepper))
+	var input []byte
+	var digest [sha256.Size]byte
+	return func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return false
+		}
+		mac.Reset()
+		input = append(input[:0], raw...)
+		mac.Write(input)
+		mac.Sum(digest[:0])
+		_, ok := known[digest]
+		return ok
+	}
+}
+
 func isHashedSensitiveToken(stored string) bool {
 	return strings.HasPrefix(stored, sensitiveHashPrefix)
 }

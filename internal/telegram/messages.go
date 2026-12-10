@@ -36,33 +36,34 @@ func createAutoDeleteMessageRecord(chatID int64, messageID int, deleteAt time.Ti
 	return nil
 }
 
-func registerAutoDeleteMessage(chatID int64, messageID int) {
+func registerAutoDeleteMessage(chatID int64, messageID int, delay time.Duration) {
 	if chatID == 0 || messageID == 0 {
 		return
 	}
 
-	if err := createAutoDeleteMessageRecord(chatID, messageID, time.Now().Add(botMessageAutoDeleteDelay)); err != nil {
+	if err := createAutoDeleteMessageRecord(chatID, messageID, time.Now().Add(delay)); err != nil {
 		log.Printf("⚠️ 登记自动删除消息失败: chat=%d message=%d err=%s", chatID, messageID, textfmt.FormatPlainError(err))
 	}
 }
 
 func RegisterIncomingGroupCommandForAutoDelete(msg *tgbotapi.Message) {
-	if msg == nil || msg.Chat == nil {
-		return
-	}
+	registerIncomingGroupMessageForDeletion(msg, botMessageAutoDeleteDelay)
+}
 
-	// 私聊消息不删除
-	if msg.Chat.IsPrivate() {
-		return
-	}
+func QueueGroupMessageDeletion(msg *tgbotapi.Message) {
+	registerIncomingGroupMessageForDeletion(msg, 0)
+}
 
-	registerAutoDeleteMessage(msg.Chat.ID, msg.MessageID)
+func registerIncomingGroupMessageForDeletion(msg *tgbotapi.Message, delay time.Duration) {
+	if msg != nil && msg.Chat != nil && !msg.Chat.IsPrivate() {
+		registerAutoDeleteMessage(msg.Chat.ID, msg.MessageID, delay)
+	}
 }
 
 func SendAutoDelete(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable) (tgbotapi.Message, error) {
 	sentMsg, err := bot.Send(PrepareCopyable(chattable))
 	if err == nil && sentMsg.Chat.ID < 0 {
-		registerAutoDeleteMessage(sentMsg.Chat.ID, sentMsg.MessageID)
+		registerAutoDeleteMessage(sentMsg.Chat.ID, sentMsg.MessageID, botMessageAutoDeleteDelay)
 	}
 	return sentMsg, err
 }

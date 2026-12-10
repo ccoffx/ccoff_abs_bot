@@ -36,6 +36,15 @@ func isInteractiveUserMessage(msg *tgbotapi.Message) bool {
 		!msg.From.IsBot && msg.SenderChat == nil && !msg.IsAutomaticForward && msg.Chat.Type != "channel"
 }
 
+func rejectStaleBookRequestReply(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *telegram.SessionState) bool {
+	previewID := session.GetTemp("book_confirm_message_id")
+	if msg.ReplyToMessage == nil || previewID == "" || strconv.Itoa(msg.ReplyToMessage.MessageID) == previewID {
+		return false
+	}
+	telegram.SendPlainText(bot, msg.Chat.ID, "请核对最新的求书确认消息，再直接回复该消息。")
+	return true
+}
+
 func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if !isInteractiveUserMessage(msg) {
 		return
@@ -45,6 +54,9 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	chatID := msg.Chat.ID
 	text := strings.TrimSpace(msg.Text)
 	if joinVerification != nil && (len(msg.NewChatMembers) > 0 || msg.LeftChatMember != nil) {
+		return
+	}
+	if !msg.Chat.IsPrivate() && market.HandleMisplacedMarketplaceCard(bot, msg, telegram.FindSession(userID)) {
 		return
 	}
 	if msg.Chat.IsPrivate() && joinverify.IsStart(text) {
@@ -67,6 +79,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 
 	var pastedCashoutSession *telegram.SessionState
+	var pricePromptReply bool
 	if msg.Chat.IsPrivate() {
 		if telegram.IsTelegramCommandText(text, "/start") {
 			telegram.ClearSession(userID)
@@ -123,11 +136,25 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return
 		}
 
-		if handleGroupReplyAdminMessage(bot, msg, text) {
+		session := telegram.FindSession(userID)
+		reply := msg.ReplyToMessage
+		pricePromptReply = isCurrentBookRequestPriceReply(bot, reply, session)
+		if isBookRequestPriceReply(bot, reply) && !pricePromptReply && text != bookRequestPriceCommand {
+			telegram.SendPlainText(bot, chatID, bookRequestPriceStale)
 			return
 		}
-		if handleGroupAdminMessage(bot, msg, text) {
+		if reply != nil && reply.From != nil && reply.From.ID == bot.Self.ID && books.IsBookRequestConfirmationMessage(reply.Text) &&
+			(session == nil || session.GetStep() != "WAITING_BOOK_CONFIRM" || strconv.Itoa(reply.MessageID) != session.GetTemp("book_confirm_message_id")) {
+			telegram.SendPlainText(bot, chatID, "这条求书确认消息已失效，请使用最新的求书提示。")
 			return
+		}
+		if game.HandleStaleBreakthroughReply(bot, msg, session, text) {
+			return
+		}
+		if text != bookRequestPriceCommand {
+			if handleGroupReplyAdminMessage(bot, msg, text) || handleGroupAdminMessage(bot, msg, text) {
+				return
+			}
 		}
 
 		if strings.ContainsRune(text, '\n') {
@@ -136,10 +163,25 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 				pastedCashoutSession = session
 			}
 		}
-		if text == "取消" || (pastedCashoutSession == nil && strings.Contains(text, "返回")) {
+		if text == "取消" || (pastedCashoutSession == nil && !pricePromptReply && strings.Contains(text, "返回")) {
+			step := ""
+			if session != nil {
+				step = session.GetStep()
+			}
+			if text == "取消" {
+				switch step {
+				case "WAITING_BOOK_CONFIRM":
+					if rejectStaleBookRequestReply(bot, msg, session) {
+						return
+					}
+				case "WAITING_CONFIRM_BREAKTHROUGH":
+					game.HandleBreakthroughConfirmation(bot, msg, session, text)
+					return
+				}
+			}
 			telegram.ClearSession(userID)
 			notice := "✅ 已为您切换至主菜单："
-			if text == "取消" && chatID == userID && storage.DB != nil {
+			if text == "取消" && chatID == userID && storage.DB != nil && step != bookRequestPriceInputStep && step != "WAITING_BOOK_CONFIRM" && step != "WAITING_BOOK_LINK" {
 				cancelled, err := game.CancelPendingSpiritFireCards(userID, time.Now())
 				if err != nil {
 					log.Printf("取消异火确认单失败: user=%d err=%s", userID, textfmt.FormatPlainError(err))
@@ -164,7 +206,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		quoteCodeCashout(bot, msg, pastedCashoutSession, text)
 		return
 	}
-	if msg.Chat.IsPrivate() {
+	if msg.Chat.IsPrivate() && text != bookRequestPriceCommand && !pricePromptReply {
 		if textfmt.IsReservedBotInput(text) {
 			market.LeaveSpiritFireListing(userID)
 			game.LeaveSpiritFireLoadout(userID)
@@ -173,6 +215,11 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		} else if market.HandleSpiritFirePriceReply(bot, msg, text) || game.HandleGardenSellReply(bot, msg, text) {
 			return
 		}
+	}
+
+	session := telegram.GetSession(userID)
+	if handleBookRequestPriceAdminMessage(bot, msg, text, session) {
+		return
 	}
 
 	if telegram.HandleRedPacketNoticeRecoveryCommand(bot, msg, text) {
@@ -209,8 +256,6 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		return
 	}
 
-	session := telegram.GetSession(userID)
-
 	if game.HandleSectLotteryCommand(bot, msg, text, session) {
 		return
 	}
@@ -224,7 +269,6 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if handleCodeCashoutAdminMessage(bot, msg, text, session) {
 		return
 	}
-
 	if HandleAdminServiceOperations(bot, msg, text, session, role) {
 		return
 	}
@@ -245,9 +289,12 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		return
 	}
 
-	if !msg.Chat.IsPrivate() && session.GetStep() == "WAITING_CONFIRM_BREAKTHROUGH" {
-		game.HandleBreakthroughConfirmation(bot, msg, session, text)
-		return
+	if !msg.Chat.IsPrivate() && (text == "确认渡劫" || text == "确认代购并渡劫" || text == "取消") {
+		groupSession := telegram.FindGroupSession(userID, chatID)
+		if groupSession != nil && groupSession.GetStep() == "WAITING_CONFIRM_BREAKTHROUGH" {
+			game.HandleBreakthroughConfirmation(bot, msg, groupSession, text)
+			return
+		}
 	}
 
 	if text == "抢" || text == "沾仙气" {
@@ -345,7 +392,6 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if handleAdminMenuEntry(bot, msg, text) {
 		return
 	}
-
 	if handleGroupKeywordReply(bot, msg, text) {
 		return
 	}
@@ -1106,35 +1152,22 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		fallthrough
 
 	case "WAITING_BOOK_USER_NOTE":
-		userNote := ""
-
-		session.SetTemp("book_user_note", userNote)
-		session.SetStep("WAITING_BOOK_CONFIRM")
-		telegram.UserSessions.Store(userID, session)
-
-		xmlyLink := session.GetTemp("book_xmly_link")
-
-		costText := ""
-		if _, plan, err := books.LoadBookRequestUserPlanWithDB(storage.DB, userID, time.Now()); err == nil {
-			costText = fmt.Sprintf("\n本次提交将消耗 %d 积分。", plan.Cost)
-		}
-
-		telegram.SendPlainText(bot, chatID,
-			fmt.Sprintf(
-				"📚 请确认求书信息：\n\n"+
-					"喜马拉雅链接：\n%s\n\n"+
-					"用户备注：\n%s%s\n\n"+
-					("确认提交请回复："+textfmt.Copyable("确认提交")+"\n")+
-					("重新填写请回复："+textfmt.Copyable("重新填写")+"\n")+
-					("取消请回复："+textfmt.Copyable("取消")),
-				xmlyLink,
-				books.DisplayBookRequestText(userNote, "无"),
-				costText,
-			),
-		)
+		session.SetTemp("book_user_note", "")
+		books.PreviewBookRequest(bot, msg, session)
 
 	case "WAITING_BOOK_CONFIRM":
-		if text == "确认提交" {
+		command := session.GetTemp("book_confirm_command")
+		if command == "" {
+			command = books.BookRequestConfirmCommand
+		}
+		if (text == command || text == "重新填写") && rejectStaleBookRequestReply(bot, msg, session) {
+			return
+		}
+		if text == command {
+			if msg.ReplyToMessage == nil || session.GetTemp("book_confirm_message_id") == "" {
+				telegram.SendPlainText(bot, chatID, "请直接回复最新的求书确认消息，发送 "+textfmt.Copyable(command)+"。")
+				return
+			}
 			books.SubmitBookRequest(bot, msg, session)
 			return
 		}
@@ -1152,7 +1185,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return
 		}
 
-		telegram.SendPlainText(bot, chatID, "请回复："+textfmt.Copyable("确认提交")+"、"+textfmt.Copyable("重新填写")+"，或取消。")
+		telegram.SendPlainText(bot, chatID, "请直接回复最新的求书确认消息，发送 "+textfmt.Copyable(command)+"。也可发送 "+textfmt.Copyable("重新填写")+" 或取消。")
 
 	case "WAITING_BOOK_CANCEL_REASON":
 		if text != "确认取消求书" {
@@ -3159,6 +3192,9 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			}
 
 			if reservedInvite.ID != 0 {
+				if err := account.CompleteInviteCodeReservationInTx(tx, userID, reservedInvite.ID); err != nil {
+					return err
+				}
 				return storage.WriteAuditLogInTx(
 					tx,
 					userID,

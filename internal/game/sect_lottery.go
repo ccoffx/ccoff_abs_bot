@@ -168,7 +168,7 @@ func HandleSectLotteryCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text 
 		session = telegram.GetSession(msg.From.ID)
 	}
 
-	if strings.HasPrefix(session.GetStep(), "WAITING_SECT_LOTTERY_") {
+	if msg.Chat.IsPrivate() && strings.HasPrefix(session.GetStep(), "WAITING_SECT_LOTTERY_") {
 		handleSectLotteryCreateStep(bot, msg, text, session)
 		return true
 	}

@@ -90,7 +90,8 @@ func runAccountLifecycleAt(bot *tgbotapi.BotAPI, now time.Time) error {
 			if count > 0 {
 				continue
 			}
-			if err := telegram.ReplyTextChecked(bot, u.TelegramID, fmt.Sprintf("⚠️ **账号到期预警**\n\n您的听书账号将在 `%d` 天后到期，请及时续期。", days+1)); err != nil {
+			expiresAt := u.ExpireAt.In(storage.DailyOperationsLocation).Format("2006-01-02 15:04:05")
+			if err := telegram.ReplyTextChecked(bot, u.TelegramID, fmt.Sprintf("⚠️ **账号到期预警**\n\n您的听书账号将于 `%s`（北京时间）到期，请及时续期。", expiresAt)); err != nil {
 				failures = append(failures, err)
 				continue
 			}

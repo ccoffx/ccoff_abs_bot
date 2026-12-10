@@ -131,7 +131,7 @@ func HandleChannelAnnouncementCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Messag
 		}
 	}
 	command := text == "发布服务公告" || text == "频道公告异常" || recoveryUsage != ""
-	if !command && !strings.HasPrefix(step, "CHANNEL_ANN_") {
+	if !command && !(msg.Chat.IsPrivate() && strings.HasPrefix(step, "CHANNEL_ANN_")) {
 		return false
 	}
 	if !msg.Chat.IsPrivate() || !storage.IsSuperAdmin(msg.From.ID) {

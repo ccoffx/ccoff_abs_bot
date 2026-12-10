@@ -358,7 +358,8 @@ func dispatchTelegramUpdate(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob
 			defer unlock()
 			// Every private feature can replace the active wizard, including
 			// callbacks handled before the ordinary menus below.
-			if cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.IsPrivate() && cb.Message.Chat.ID == cb.From.ID && !strings.HasPrefix(cb.Data, groupAdminPrefix) {
+			opensBookRequestPrice := cb.Data == bookRequestPriceMenuCallback
+			if !opensBookRequestPrice && cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.IsPrivate() && cb.Message.Chat.ID == cb.From.ID && !strings.HasPrefix(cb.Data, groupAdminPrefix) {
 				clearGroupAdminSession(cb.From.ID)
 			}
 			if strings.HasPrefix(cb.Data, joinverify.CallbackPrefix) {
@@ -386,6 +387,10 @@ func dispatchTelegramUpdate(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob
 				if _, err := bot.Request(ack); err != nil && !telegram.IsOldTelegramCallbackError(err) {
 					log.Printf("⚠️ 拒绝非群成员 callback 应答失败: user=%d err=%s", cb.From.ID, textfmt.FormatTelegramSendError(err))
 				}
+				return
+			}
+			if opensBookRequestPrice {
+				handleAdminMenuCallback(bot, cb)
 				return
 			}
 			isOwnPrivateChat := cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.IsPrivate() && cb.Message.Chat.ID == cb.From.ID

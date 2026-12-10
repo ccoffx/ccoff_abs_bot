@@ -142,6 +142,15 @@ var DatabaseIndexes = []string{
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_renew_codes_code_hash_unique
   ON renew_codes(code_hash)
   WHERE code_hash <> '' AND deleted_at IS NULL;`,
+	`CREATE INDEX IF NOT EXISTS ` + inviteMarketplaceCardPrefixIndex + `
+  ON invite_codes (` + marketplaceCardPrefix + `)
+  WHERE ` + marketplaceCardAvailable + `;`,
+	`CREATE INDEX IF NOT EXISTS ` + reservedInviteMarketplaceCardPrefixIndex + `
+  ON invite_codes (` + marketplaceCardPrefix + `)
+  WHERE ` + marketplaceInviteReserved + `;`,
+	`CREATE INDEX IF NOT EXISTS ` + renewMarketplaceCardPrefixIndex + `
+  ON renew_codes (` + marketplaceCardPrefix + `)
+  WHERE ` + marketplaceCardAvailable + `;`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_security_attempt_locks_user_purpose_unique
   ON security_attempt_locks(user_id, purpose)
   WHERE deleted_at IS NULL;`,

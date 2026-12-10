@@ -76,7 +76,9 @@ func handleAdminMenuCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) b
 		telegram.AnswerCallback(bot, cb.ID, "权限不足")
 		return true
 	}
-	clearGroupAdminSession(cb.From.ID)
+	if cb.Data != bookRequestPriceMenuCallback {
+		clearGroupAdminSession(cb.From.ID)
+	}
 
 	parts := strings.Split(cb.Data, ":")
 	if len(parts) < 2 {
@@ -86,7 +88,7 @@ func handleAdminMenuCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) b
 
 	switch parts[1] {
 	case "cmd":
-		if len(parts) < 3 {
+		if len(parts) != 3 {
 			telegram.AnswerCallback(bot, cb.ID, "未知管理指令。")
 			return true
 		}
@@ -202,6 +204,7 @@ func renderSuperAdminMenu(key string) (string, tgbotapi.InlineKeyboardMarkup) {
 		return "📚 **【求书工单】**", menuMarkup(
 			adminCmdRow("📚 待处理求书", "book_pending"),
 			adminCmdRow("📚 我的处理工单", "book_handling"),
+			adminCmdRow(bookRequestPriceCommand, bookRequestPriceMenuKey),
 			adminBackRow(),
 		)
 	case "cultivation":
@@ -265,6 +268,7 @@ func adminMenuCommandText(key string) (command string, superOnly bool, ok bool) 
 		"daily_stat_refresh_all":      {"刷新全服今日净修为", true},
 		"book_pending":                {"📚 待处理求书", false},
 		"book_handling":               {"📚 我的处理工单", false},
+		bookRequestPriceMenuKey:       {bookRequestPriceCommand, true},
 		"query_code":                  {"查码", true},
 		"suspend":                     {"暂停", true},
 		"delete_user":                 {"删除用户", true},
@@ -314,7 +318,9 @@ func dispatchAdminMenuCommand(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, 
 	if cb == nil || cb.Message == nil || cb.Message.Chat == nil || cb.From == nil {
 		return
 	}
-	telegram.ClearSession(cb.From.ID)
+	if command != bookRequestPriceCommand {
+		telegram.ClearSession(cb.From.ID)
+	}
 	msg := &tgbotapi.Message{
 		MessageID: cb.Message.MessageID,
 		From:      cb.From,

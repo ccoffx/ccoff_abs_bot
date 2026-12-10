@@ -8,6 +8,7 @@ var BotCommandNames = []string{
 	"/lottery",
 	"/start",
 	"Boss排行",
+	"Boss明细",
 	"Boss状态",
 	"⚙️ 系统配置",
 	"⚙️ 账号服务",
@@ -145,6 +146,7 @@ var BotCommandNames = []string{
 	"查看突破配置",
 	"每日签到",
 	"求书",
+	"求书价格",
 	"沾仙气",
 	"洞府",
 	"灵草",
@@ -317,6 +319,7 @@ var botCommandPrefixes = []string{
 
 var botCommandContains = []string{
 	"Boss排行",
+	"Boss明细",
 	"Boss状态",
 	"上架商品",
 	"下架商品",

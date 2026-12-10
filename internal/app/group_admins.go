@@ -325,7 +325,7 @@ func handleGroupAdminMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 	}
 	session := telegram.GetSession(msg.From.ID)
 	step := session.GetStep()
-	if text != groupAdminCommand && !isGroupAdminStep(step) {
+	if text != groupAdminCommand && !(msg.Chat.IsPrivate() && msg.Chat.ID == msg.From.ID && isGroupAdminStep(step)) {
 		return false
 	}
 	if !msg.Chat.IsPrivate() || msg.Chat.ID != msg.From.ID || !storage.IsSuperAdmin(msg.From.ID) {

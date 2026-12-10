@@ -377,6 +377,7 @@ var highRiskAuditActionSet = map[string]struct{}{
 	"SET_SERVER_LINES":                       {},
 	"SET_INVITE_PRICE":                       {},
 	"SET_RENEW_PRICE":                        {},
+	"SET_BOOK_REQUEST_PRICE":                 {},
 	"GENERATE_INVITE_CODES":                  {},
 	"GENERATE_RENEW_CODES":                   {},
 	"RESERVE_INVITE_CODE":                    {},

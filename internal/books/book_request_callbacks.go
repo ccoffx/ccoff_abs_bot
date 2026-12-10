@@ -261,6 +261,13 @@ func HandleBookRequestCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery)
 		return
 	}
 
+	if strings.HasPrefix(data, "br_need_info_") || strings.HasPrefix(data, "br_note_") || strings.HasPrefix(data, "br_cancel_") {
+		if cb.Message == nil || cb.Message.Chat == nil || !cb.Message.Chat.IsPrivate() || cb.Message.Chat.ID != cb.From.ID {
+			telegram.AnswerCallback(bot, cb.ID, "请在本人私聊中打开求书工单并继续操作")
+			return
+		}
+	}
+
 	if handleBookRequestAnnouncementCallback(bot, cb) {
 		return
 	}

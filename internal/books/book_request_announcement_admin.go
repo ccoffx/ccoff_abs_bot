@@ -29,7 +29,7 @@ func HandleBookAnnouncementRecoveryCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.M
 	text = strings.TrimSpace(text)
 	session := telegram.GetSession(msg.From.ID)
 	step := session.GetStep()
-	isRecoveryStep := step == bookAnnouncementRecoveryConfirmSentStep || step == bookAnnouncementRecoveryConfirmAbsentStep
+	isRecoveryStep := msg.Chat.IsPrivate() && (step == bookAnnouncementRecoveryConfirmSentStep || step == bookAnnouncementRecoveryConfirmAbsentStep)
 	isRecoveryCommand := text == "公告异常" || text == "查公告异常" || text == "公告异常已发" || text == "公告异常未发" || strings.HasPrefix(text, "公告异常已发 ") || strings.HasPrefix(text, "公告异常未发 ")
 	if !isRecoveryStep && !isRecoveryCommand {
 		return false

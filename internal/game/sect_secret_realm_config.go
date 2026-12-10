@@ -359,13 +359,13 @@ func formatEnabledText(enabled bool) string {
 
 func HandleSectSecretRealmAdminCommand(bot *tgbotapi.BotAPI, message *tgbotapi.Message, text string) bool {
 	text = strings.TrimSpace(text)
-	if message == nil || message.From == nil {
+	if message == nil || message.From == nil || message.Chat == nil {
 		return isSectSecretRealmAdminCommand(text)
 	}
 
 	session := telegram.GetSession(message.From.ID)
 	step := session.GetStep()
-	pendingWrite := step == "WAITING_SECT_REALM_CONFIG_REASON" || step == "WAITING_CONFIRM_SECT_REALM_CONFIG"
+	pendingWrite := message.Chat.IsPrivate() && (step == "WAITING_SECT_REALM_CONFIG_REASON" || step == "WAITING_CONFIRM_SECT_REALM_CONFIG")
 	if !pendingWrite && !isSectSecretRealmAdminCommand(text) {
 		return false
 	}
@@ -393,9 +393,6 @@ func HandleSectSecretRealmAdminCommand(bot *tgbotapi.BotAPI, message *tgbotapi.M
 
 	if !message.Chat.IsPrivate() {
 		telegram.SendPlainText(bot, message.Chat.ID, "宗门秘境配置写入属于高危操作，请私聊机器人执行。")
-		if pendingWrite {
-			telegram.ClearSession(message.From.ID)
-		}
 		return true
 	}
 

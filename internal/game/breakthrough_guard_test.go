@@ -135,7 +135,7 @@ func TestBreakthroughGuardsAtomicOutcomesAndNoBystanderPenalty(t *testing.T) {
 			if success {
 				roll = 15
 			}
-			result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, time.Now(), func() (int, error) { return roll, nil })
+			result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, nil, time.Now(), func() (int, error) { return roll, nil })
 			if err != nil || result.IsSuccess != success || result.GuardCount != 5 || result.SuccessRate != .15 {
 				t.Fatalf("settlement: %+v %v", result, err)
 			}
@@ -215,7 +215,7 @@ func TestBreakthroughGuardPayoutFailureRollsBackEntireAttempt(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, time.Now(), func() (int, error) { return 1, nil })
+	_, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, nil, time.Now(), func() (int, error) { return 1, nil })
 	storage.DB.Callback().Create().Remove(hook)
 	if err == nil {
 		t.Fatal("injected failure did not abort transaction")
@@ -232,7 +232,7 @@ func TestBreakthroughGuardPayoutFailureRollsBackEntireAttempt(t *testing.T) {
 	if err := storage.DB.Where("user_id = ?", 1).First(&item).Error; err != nil || item.Quantity != 5 {
 		t.Fatal("failed transaction consumed treasure", err)
 	}
-	if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, time.Now(), func() (int, error) { return 1, nil }); err != nil {
+	if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, nil, time.Now(), func() (int, error) { return 1, nil }); err != nil {
 		t.Fatal(err)
 	}
 	if guardTestBalance(t, 2) != 105 {
@@ -250,7 +250,7 @@ func TestBreakthroughGuardDailyLimitAndGuarantee(t *testing.T) {
 		if err := storage.DB.Model(ritual).Update("deadline", time.Now().Add(-time.Second)).Error; err != nil {
 			t.Fatal(err)
 		}
-		if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, time.Now(), func() (int, error) { return 100, nil }); err != nil {
+		if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, nil, time.Now(), func() (int, error) { return 100, nil }); err != nil {
 			t.Fatal(err)
 		}
 		storage.DB.Model(&model.Cultivation{}).Where("user_id = ?", 1).Update("consolidate_until", time.Now().Add(-time.Hour))
@@ -326,7 +326,7 @@ func TestBreakthroughGuardRestartAndFrozenRules(t *testing.T) {
 	changed.PointsCost = 3000
 	cultivationRuleCache.rules.Breakthroughs[5] = changed
 	cultivationRuleCache.mu.Unlock()
-	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, time.Now(), func() (int, error) { return 11, nil })
+	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, nil, time.Now(), func() (int, error) { return 11, nil })
 	if err != nil || !result.IsSuccess || result.SuccessRate != .11 {
 		t.Fatalf("restart lost frozen rules: %+v %v", result, err)
 	}
@@ -439,7 +439,7 @@ func TestBreakthroughGuardsCanReachOneHundredPercent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, time.Now(), func() (int, error) { return 100, nil })
+	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", ritual.ID, nil, time.Now(), func() (int, error) { return 100, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

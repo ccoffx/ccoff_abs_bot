@@ -26,19 +26,20 @@ func handleCodeCashoutAdminMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, 
 	if msg == nil || msg.From == nil || msg.Chat == nil || session == nil {
 		return false
 	}
-	pending := session.GetStep() == codeCashoutAdminConfirmStep
+	pending := msg.Chat.IsPrivate() && session.GetStep() == codeCashoutAdminConfirmStep
 	isCommand := text == "卡密回收状态" || text == "关闭卡密回收" || text == "开启卡密回收"
 	if !pending && !isCommand {
 		return false
 	}
 	if !storage.IsSuperAdmin(msg.From.ID) {
 		telegram.SendPlainText(bot, msg.Chat.ID, "❌ 卡密回收管理仅限超级管理员。")
-		telegram.ClearSession(msg.From.ID)
+		if msg.Chat.IsPrivate() {
+			telegram.ClearSession(msg.From.ID)
+		}
 		return true
 	}
 	if !msg.Chat.IsPrivate() {
 		telegram.SendPlainText(bot, msg.Chat.ID, "❌ 卡密回收管理请在私聊中执行。")
-		telegram.ClearSession(msg.From.ID)
 		return true
 	}
 

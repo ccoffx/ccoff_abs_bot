@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,7 +16,138 @@ import (
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
+	"ccoff-abs-bot/internal/telegram"
 )
+
+func TestReplacedBreakthroughQuoteRequiresReplyToLatestPrice(t *testing.T) {
+	setupGuardTestDB(t)
+	oldConfig := config.AppConfig
+	config.AppConfig = &config.Config{}
+	t.Cleanup(func() {
+		config.AppConfig = oldConfig
+		telegram.ClearSession(1)
+	})
+	var messageID atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			fmt.Fprint(w, `{"ok":true,"result":{"id":99,"is_bot":true,"first_name":"TestBot"}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"chat":{"id":1,"type":"private"}}}`, messageID.Add(1))
+	}))
+	t.Cleanup(server.Close)
+	bot, err := tgbotapi.NewBotAPIWithClient("test", server.URL+"/bot%s/%s", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := GetCultivationRules()
+	req := rules.Breakthroughs[2]
+	if err := storage.DB.Model(&model.Cultivation{}).Where("user_id = ?", 1).Updates(map[string]any{
+		"major_realm": 2, "minor_realm": 9, "tribulation_fails": req.GuaranteeFailCount,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	msg := &tgbotapi.Message{From: &tgbotapi.User{ID: 1}, Chat: &tgbotapi.Chat{ID: 1, Type: "private"}}
+	HandleBreakthroughRequest(bot, msg)
+	oldPrompt := int(messageID.Load())
+	req.PointsCost += 50
+	rules.Breakthroughs[2] = req
+	cultivationRuleCache.mu.Lock()
+	cultivationRuleCache.rules = rules
+	cultivationRuleCache.mu.Unlock()
+	HandleBreakthroughRequest(bot, msg)
+	newPrompt := int(messageID.Load())
+	const confirm = "确认代购并渡劫"
+	for _, reply := range []*tgbotapi.Message{nil, {MessageID: oldPrompt}} {
+		msg.ReplyToMessage = reply
+		HandleBreakthroughConfirmation(bot, msg, nil, confirm)
+		if balance := guardTestBalance(t, 1); balance != 5000 {
+			t.Fatalf("confirmation for replaced quote changed balance to %d", balance)
+		}
+	}
+	msg.ReplyToMessage = &tgbotapi.Message{MessageID: newPrompt}
+	HandleBreakthroughConfirmation(bot, msg, nil, confirm)
+	var attempt model.BreakthroughAttempt
+	if err := storage.DB.Where("user_id = ?", 1).First(&attempt).Error; err != nil || attempt.ResourceCostPoints != req.PointsCost {
+		t.Fatalf("latest quote did not settle at %d points: %+v, %v", req.PointsCost, attempt, err)
+	}
+}
+
+func TestOldGroupConfirmationCannotUseNextRealmMaterial(t *testing.T) {
+	setupGuardTestDB(t)
+	previousConfig := config.AppConfig
+	config.AppConfig = &config.Config{}
+	const groupID = -100
+	t.Cleanup(func() {
+		config.AppConfig = previousConfig
+		telegram.ClearSession(1)
+		telegram.ClearGroupSession(1, groupID)
+	})
+	rules := GetCultivationRules()
+	first := rules.Breakthroughs[1]
+	first.CooldownHours = 1
+	rules.Breakthroughs[1] = first
+	cultivationRuleCache.mu.Lock()
+	cultivationRuleCache.rules = rules
+	cultivationRuleCache.mu.Unlock()
+	if err := storage.DB.AutoMigrate(&model.AutoDeleteMsg{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Model(&model.Cultivation{}).Where("user_id = ?", 1).Updates(map[string]any{
+		"major_realm": 1, "minor_realm": 9, "tribulation_fails": first.GuaranteeFailCount,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	secondPill := rules.Breakthroughs[2].PillName
+	for _, pill := range []string{first.PillName, secondPill} {
+		if err := storage.DB.Create(&model.Inventory{UserID: 1, ItemName: pill, Quantity: 1}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			fmt.Fprint(w, `{"ok":true,"result":{"id":99,"is_bot":true,"first_name":"TestBot","username":"test_bot"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":123,"chat":{"id":1,"type":"private"}}}`)
+	}))
+	t.Cleanup(server.Close)
+	bot, err := tgbotapi.NewBotAPIWithClient("test", server.URL+"/bot%s/%s", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := &tgbotapi.User{ID: 1}
+	group := &tgbotapi.Message{MessageID: 1, Chat: &tgbotapi.Chat{ID: groupID, Type: "supergroup"}, From: user}
+	private := &tgbotapi.Message{MessageID: 2, Chat: &tgbotapi.Chat{ID: 1, Type: "private"}, From: user}
+	HandleBreakthroughRequest(bot, group)
+	HandleBreakthroughRequest(bot, private)
+	if session := telegram.FindGroupSession(1, groupID); session == nil || session.GetStep() != "WAITING_CONFIRM_BREAKTHROUGH" {
+		t.Fatal("group preflight did not create a confirmation")
+	}
+	group.ReplyToMessage = &tgbotapi.Message{MessageID: 123}
+	private.ReplyToMessage = &tgbotapi.Message{MessageID: 123}
+	HandleBreakthroughConfirmation(bot, private, nil, "确认渡劫")
+	var cul model.Cultivation
+	if err := storage.DB.Where("user_id = ?", 1).First(&cul).Error; err != nil || cul.MajorRealm != 2 {
+		t.Fatalf("first breakthrough failed: realm=%d err=%v", cul.MajorRealm, err)
+	}
+	// The next peak is reached after cooldown while the old group draft is alive.
+	if err := storage.DB.Model(&cul).Updates(map[string]any{
+		"minor_realm": 9, "consolidate_until": time.Now().Add(-time.Second),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	HandleBreakthroughConfirmation(bot, group, nil, "确认渡劫")
+	var attempts int64
+	if err := storage.DB.Model(&model.BreakthroughAttempt{}).Where("user_id = ?", 1).Count(&attempts).Error; err != nil || attempts != 1 {
+		t.Fatalf("old prompt caused another breakthrough: attempts=%d err=%v", attempts, err)
+	}
+	var pill model.Inventory
+	if err := storage.DB.Where("user_id = ? AND item_name = ?", 1, secondPill).First(&pill).Error; err != nil || pill.Quantity != 1 {
+		t.Fatalf("old prompt affected next realm material: quantity=%d err=%v", pill.Quantity, err)
+	}
+}
 
 func TestBreakthroughGuardTelegramRecruitmentAndSettlement(t *testing.T) {
 	for _, failPublication := range []bool{false, true} {

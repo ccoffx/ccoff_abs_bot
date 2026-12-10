@@ -2,11 +2,13 @@ package game
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"math"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -253,6 +255,15 @@ type BreakthroughSetting struct {
 	FailPenaltyPoints  int
 }
 
+type breakthroughConfirmation struct {
+	Rules            BreakthroughSetting
+	TribulationFails int
+}
+
+func (confirmation *breakthroughConfirmation) matches(cul model.Cultivation, rules BreakthroughSetting) bool {
+	return confirmation == nil || (confirmation.Rules == rules && confirmation.TribulationFails == cul.TribulationFails)
+}
+
 func getBreakthroughSettingFromRules(fromMajor int) (BreakthroughSetting, bool) {
 	rules := GetCultivationRules()
 	if rules == nil {
@@ -404,14 +415,11 @@ func HandleBreakthroughRequest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		}
 	}
 
-	session := telegram.GetSession(userID)
+	confirmation := breakthroughConfirmation{Rules: req, TribulationFails: cul.TribulationFails}
 
 	if req.PointsCost == 0 {
 		// 斗之气聚气化旋
-		session.SetTemp("bt_mode", "USE_INVENTORY")
-		session.SetStep("WAITING_CONFIRM_BREAKTHROUGH")
-		telegram.ReplyTextToMessage(bot, msg, "⚡️ 检测到您闭关苦修已感知天地斗气，是否立即【聚气化旋】，正式踏上修炼之途？\n👉 请回复 `确认渡劫` 或 `取消`。")
-		telegram.UserSessions.Store(userID, session)
+		sendBreakthroughConfirmation(bot, msg, confirmation, "USE_INVENTORY", "⚡️ 检测到您闭关苦修已感知天地斗气，是否立即【聚气化旋】，正式踏上修炼之途？")
 	} else if IsCultivationTreasureItemName(req.PillName) {
 		// 至宝突破：必须持有对应至宝 + 足够积分，不允许代购（至宝由秘境信物兑换或世界 Boss 掉落）。
 		if !hasPill {
@@ -419,27 +427,65 @@ func HandleBreakthroughRequest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		} else if u.Points < req.PointsCost {
 			telegram.ReplyTextToMessage(bot, msg, fmt.Sprintf("❌ 至宝虽已入手，但渡劫需缴纳 `%d` 积分祭炼费，您当前仅有 `%d` 积分。", req.PointsCost, u.Points))
 		} else {
-			session.SetTemp("bt_mode", "USE_INVENTORY")
-			session.SetStep("WAITING_CONFIRM_BREAKTHROUGH")
-			telegram.ReplyTextToMessage(bot, msg, fmt.Sprintf("⚡️ 乾坤袋中至宝**【%s】**已就位。是否献祭此宝并缴纳 `%d` 积分渡劫费，引动九重天劫？\n👉 请回复 `确认渡劫` 或 `取消`。", textfmt.InventoryItemMarkdownName(req.PillName), req.PointsCost))
-			telegram.UserSessions.Store(userID, session)
+			sendBreakthroughConfirmation(bot, msg, confirmation, "USE_INVENTORY", fmt.Sprintf("⚡️ 乾坤袋中至宝**【%s】**已就位。是否献祭此宝并缴纳 `%d` 积分渡劫费，引动九重天劫？", textfmt.InventoryItemMarkdownName(req.PillName), req.PointsCost))
 		}
 	} else if hasPill {
 		// 背包有药
-		session.SetTemp("bt_mode", "USE_INVENTORY")
-		session.SetStep("WAITING_CONFIRM_BREAKTHROUGH")
-		telegram.ReplyTextToMessage(bot, msg, fmt.Sprintf("⚡️ 检测到乾坤袋中备有**【%s】**，是否立即吞服并引动雷劫？\n👉 请回复 `确认渡劫` 或 `取消`。", textfmt.InventoryItemMarkdownName(req.PillName)))
-		telegram.UserSessions.Store(userID, session)
+		sendBreakthroughConfirmation(bot, msg, confirmation, "USE_INVENTORY", fmt.Sprintf("⚡️ 检测到乾坤袋中备有**【%s】**，是否立即吞服并引动雷劫？", textfmt.InventoryItemMarkdownName(req.PillName)))
 	} else if u.Points >= req.PointsCost {
 		// 背包无药，但钱够代购
-		session.SetTemp("bt_mode", "AUTO_BUY")
-		session.SetStep("WAITING_CONFIRM_BREAKTHROUGH")
-		telegram.ReplyTextToMessage(bot, msg, fmt.Sprintf("⚡️ 您乾坤袋中暂无【%s】。\n💰 您的积分充足，是否授权天道商行自动扣除 `%d` 积分代购**【%s】**并立即开始渡劫？\n👉 请回复 `确认代购并渡劫` 或 `取消`。", textfmt.InventoryItemMarkdownName(req.PillName), req.PointsCost, textfmt.InventoryItemMarkdownName(req.PillName)))
-		telegram.UserSessions.Store(userID, session)
+		sendBreakthroughConfirmation(bot, msg, confirmation, "AUTO_BUY", fmt.Sprintf("⚡️ 您乾坤袋中暂无【%s】。\n💰 您的积分充足，是否授权天道商行自动扣除 `%d` 积分代购**【%s】**并立即开始渡劫？", textfmt.InventoryItemMarkdownName(req.PillName), req.PointsCost, textfmt.InventoryItemMarkdownName(req.PillName)))
 	} else {
 		// 没钱没药，无情驳回
 		telegram.ReplyTextToMessage(bot, msg, fmt.Sprintf("❌ 突破失败。您既无**【%s】**，也缺少积分在聚宝斋购买（当前仅有 `%d` 积分，需要 `%d` 积分）。请努力积攒灵石！", textfmt.InventoryItemMarkdownName(req.PillName), u.Points, req.PointsCost))
 	}
+}
+
+const (
+	breakthroughConfirmCommand        = "确认渡劫"
+	breakthroughAutoBuyConfirmCommand = "确认代购并渡劫"
+	breakthroughReplyPrefix           = "\n👉 请直接回复这条消息，发送 "
+	breakthroughReplySuffix           = "。也可发送 "
+)
+
+func breakthroughConfirmationCommand(mode string) string {
+	if mode == "AUTO_BUY" {
+		return breakthroughAutoBuyConfirmCommand
+	}
+	return breakthroughConfirmCommand
+}
+
+func sendBreakthroughConfirmation(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, confirmation breakthroughConfirmation, mode, text string) {
+	draft, err := json.Marshal(confirmation)
+	if err != nil {
+		log.Printf("编码突破确认失败: user=%d err=%s", msg.From.ID, textfmt.FormatPlainError(err))
+		telegram.ReplyTextToMessage(bot, msg, "❌ 突破配置读取失败，请稍后重新发起。")
+		return
+	}
+	var session *telegram.SessionState
+	if msg.Chat.IsPrivate() {
+		session = telegram.GetSession(msg.From.ID)
+	} else {
+		session = telegram.GetGroupSession(msg.From.ID, msg.Chat.ID)
+	}
+	text += breakthroughReplyPrefix + "`" + breakthroughConfirmationCommand(mode) + "`" + breakthroughReplySuffix + "`取消`。"
+	prompt := tgbotapi.NewMessage(msg.Chat.ID, text)
+	prompt.ParseMode = "Markdown"
+	if !msg.Chat.IsPrivate() {
+		prompt.ReplyToMessageID = msg.MessageID
+		prompt.AllowSendingWithoutReply = true
+	}
+	prompt.ReplyMarkup = tgbotapi.ForceReply{ForceReply: true, Selective: !msg.Chat.IsPrivate()}
+	sent, err := telegram.SendAutoDelete(bot, prompt)
+	if err != nil {
+		log.Printf("发送突破确认失败: user=%d err=%s", msg.From.ID, textfmt.FormatTelegramSendError(err))
+		telegram.ReplyTextToMessage(bot, msg, "❌ 突破确认发送失败，请重新发起。")
+		return
+	}
+	session.SetTemp("bt_prompt_id", strconv.Itoa(sent.MessageID))
+	session.SetTemp("bt_confirmation", string(draft))
+	session.SetTemp("bt_mode", mode)
+	session.SetStep("WAITING_CONFIRM_BREAKTHROUGH")
 }
 
 type BreakthroughOutcome struct {
@@ -462,6 +508,10 @@ type BreakthroughOutcome struct {
 }
 
 func ResolveBreakthrough(userID int64, mode string, ritualID uint, now time.Time, poolFallbackChat ...int64) (*BreakthroughOutcome, error) {
+	return resolveBreakthrough(userID, mode, ritualID, nil, now, poolFallbackChat...)
+}
+
+func resolveBreakthrough(userID int64, mode string, ritualID uint, confirmation *breakthroughConfirmation, now time.Time, poolFallbackChat ...int64) (*BreakthroughOutcome, error) {
 	if ritualID != 0 && storage.DB != nil {
 		// Terminal account changes must reach the cancellation/refund path even
 		// when ABS is unavailable. Settlement still rechecks inside its transaction.
@@ -484,7 +534,7 @@ func ResolveBreakthrough(userID int64, mode string, ritualID uint, now time.Time
 	if err := requireFreshListening(userID); err != nil {
 		return nil, err
 	}
-	return resolveBreakthroughWithRoll(userID, mode, ritualID, now, func() (int, error) {
+	return resolveBreakthroughWithRoll(userID, mode, ritualID, confirmation, now, func() (int, error) {
 		value, err := rand.Int(rand.Reader, big.NewInt(100))
 		if err != nil {
 			return 0, storage.ErrRandomFailed
@@ -493,7 +543,7 @@ func ResolveBreakthrough(userID int64, mode string, ritualID uint, now time.Time
 	}, poolFallbackChat...)
 }
 
-func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, now time.Time, rollDice func() (int, error), poolFallbackChat ...int64) (*BreakthroughOutcome, error) {
+func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, confirmation *breakthroughConfirmation, now time.Time, rollDice func() (int, error), poolFallbackChat ...int64) (*BreakthroughOutcome, error) {
 	var (
 		newMajor           int
 		newMinor           int
@@ -528,6 +578,9 @@ func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, now t
 		}
 
 		req, exists := getBreakthroughSettingFromRules(cul.MajorRealm)
+		if !confirmation.matches(cul, req) {
+			return storage.ErrCultivationStateChanged
+		}
 		if ritualID == 0 && (!exists || isMaxCultivationRealm(cul.MajorRealm)) {
 			return storage.ErrMaxRealmReached
 		}
@@ -863,10 +916,10 @@ func resolveBreakthroughWithRoll(userID int64, mode string, ritualID uint, now t
 
 // ExecuteBreakthrough settles immediately when no recruitment is needed.
 func ExecuteBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode string) {
-	executeBreakthrough(bot, msg, mode, 0)
+	executeBreakthrough(bot, msg, mode, 0, nil)
 }
 
-func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode string, ritualID uint) {
+func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode string, ritualID uint, confirmation *breakthroughConfirmation) {
 	if msg == nil || msg.From == nil || msg.Chat == nil {
 		return
 	}
@@ -876,7 +929,7 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 		userName = msg.From.FirstName
 	}
 	safeName := textfmt.EscapeMarkdown(userName)
-	result, err := ResolveBreakthrough(userID, mode, ritualID, time.Now(), chatID)
+	result, err := resolveBreakthrough(userID, mode, ritualID, confirmation, time.Now(), chatID)
 	if errors.Is(err, ErrBreakthroughRitualClosed) || errors.Is(err, ErrBreakthroughRitualNotDue) {
 		return
 	}

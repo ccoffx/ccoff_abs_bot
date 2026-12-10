@@ -20,13 +20,13 @@ import (
 func HandleCultivationAdminWriteCommand(bot *tgbotapi.BotAPI, message *tgbotapi.Message, text string) bool {
 	text = strings.TrimSpace(text)
 
-	if message == nil || message.From == nil {
+	if message == nil || message.From == nil || message.Chat == nil {
 		return isCultivationAdminWriteCommand(text)
 	}
 
 	session := telegram.GetSession(message.From.ID)
 	step := session.GetStep()
-	pendingWrite := step == "WAITING_CULTIVATION_ADMIN_WRITE_REASON" || step == "WAITING_CONFIRM_CULTIVATION_ADMIN_WRITE"
+	pendingWrite := message.Chat.IsPrivate() && (step == "WAITING_CULTIVATION_ADMIN_WRITE_REASON" || step == "WAITING_CONFIRM_CULTIVATION_ADMIN_WRITE")
 	if !pendingWrite && !isCultivationAdminWriteCommand(text) {
 		return false
 	}
@@ -43,9 +43,6 @@ func HandleCultivationAdminWriteCommand(bot *tgbotapi.BotAPI, message *tgbotapi.
 
 	if !message.Chat.IsPrivate() {
 		telegram.SendPlainText(bot, message.Chat.ID, "斗气配置写入属于高危操作，请私聊机器人执行，群内不会生效。")
-		if pendingWrite {
-			telegram.ClearSession(message.From.ID)
-		}
 		return true
 	}
 

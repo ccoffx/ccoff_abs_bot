@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -221,8 +222,8 @@ func HandleBookRequestStart(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session
 	session.SetStep("WAITING_BOOK_LINK")
 	telegram.UserSessions.Store(msg.From.ID, session)
 
-	planText := "每次提交需消耗积分，具体以确认页为准。"
-	if _, plan, err := LoadBookRequestUserPlanWithDB(storage.DB, msg.From.ID, time.Now()); err == nil {
+	planText := "提交费用以确认页为准。"
+	if _, plan, err := loadBookRequestUserPlan(storage.DB, msg.From.ID, time.Now()); err == nil {
 		planText = bookRequestPlanText(plan)
 	}
 
@@ -434,23 +435,65 @@ func sendBookRequestDetail(bot *tgbotapi.BotAPI, chatID int64, req model.BookReq
 	}
 }
 
+const (
+	bookRequestConfirmationTitle  = "📚 请确认求书信息：\n\n"
+	bookRequestPriceChangedNotice = "求书价格已更新，请核对后重新确认。\n\n"
+)
+
+func IsBookRequestConfirmationMessage(text string) bool {
+	return strings.HasPrefix(strings.TrimPrefix(text, bookRequestPriceChangedNotice), bookRequestConfirmationTitle)
+}
+
+func PreviewBookRequest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *telegram.SessionState) {
+	price, err := BookRequestPrice(storage.DB)
+	if err != nil {
+		log.Printf("⚠️ 求书价格读取失败: user=%d err=%s", msg.From.ID, textfmt.FormatPlainError(err))
+		telegram.SendPlainText(bot, msg.Chat.ID, "❌ 暂时无法读取求书价格，请稍后重新发送链接。")
+		return
+	}
+	sendBookRequestConfirmation(bot, msg, session, price)
+}
+
+func sendBookRequestConfirmation(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *telegram.SessionState, price int) {
+	quotedPrice := strconv.Itoa(price)
+	command, notice := BookRequestConfirmCommand, ""
+	previousPrice := session.GetTemp("book_quoted_price")
+	if previousPrice != "" {
+		priceChanged := previousPrice != quotedPrice
+		if priceChanged || session.GetTemp("book_confirm_command") == BookRequestConfirmCommand+" "+previousPrice {
+			command += " " + quotedPrice
+		}
+		if priceChanged {
+			notice = bookRequestPriceChangedNotice
+		}
+	}
+	preview := tgbotapi.NewMessage(msg.Chat.ID, fmt.Sprintf(
+		"%s%s喜马拉雅链接：\n%s\n\n用户备注：\n%s\n本次求书：%s。\n\n确认提交请直接回复这条消息：%s\n重新填写请回复：%s\n取消请回复：%s",
+		notice, bookRequestConfirmationTitle, session.GetTemp("book_xmly_link"), DisplayBookRequestText(session.GetTemp("book_user_note"), "无"),
+		bookRequestPriceText(price), textfmt.Copyable(command), textfmt.Copyable("重新填写"), textfmt.Copyable("取消"),
+	))
+	preview.ReplyMarkup = tgbotapi.ForceReply{ForceReply: true}
+	sent, err := telegram.SendAutoDelete(bot, preview)
+	if err != nil {
+		log.Printf("⚠️ 求书确认消息发送失败: user=%d err=%s", msg.From.ID, textfmt.FormatTelegramSendError(err))
+		telegram.SendPlainText(bot, msg.Chat.ID, "❌ 求书确认消息发送失败，请重试上一步。")
+		return
+	}
+	session.SetTemp("book_quoted_price", quotedPrice)
+	session.SetTemp("book_confirm_command", command)
+	session.SetTemp("book_confirm_message_id", strconv.Itoa(sent.MessageID))
+	session.SetStep("WAITING_BOOK_CONFIRM")
+	telegram.UserSessions.Store(msg.From.ID, session)
+}
+
 func SubmitBookRequest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *telegram.SessionState) {
 	if msg == nil || msg.From == nil {
 		return
 	}
 
+	const accountInactiveText = "📚 求书提交失败。\n\n该功能仅限当前有效的 ABS 用户使用，请先注册 / 绑定 ABS 账号，或完成续期后再提交。"
 	if !hasActiveAbsAccount(msg.From.ID) {
-		telegram.SendPlainText(bot, msg.Chat.ID,
-			"📚 求书提交失败。\n\n"+
-				"该功能仅限当前有效的 ABS 用户使用，请先注册 / 绑定 ABS 账号，或完成续期后再提交。",
-		)
-		telegram.ClearSession(msg.From.ID)
-		return
-	}
-
-	limitMsg := checkBookRequestLimits(msg.From.ID)
-	if limitMsg != "" {
-		telegram.SendPlainText(bot, msg.Chat.ID, "⚠️ "+limitMsg)
+		telegram.SendPlainText(bot, msg.Chat.ID, accountInactiveText)
 		telegram.ClearSession(msg.From.ID)
 		return
 	}
@@ -458,6 +501,11 @@ func SubmitBookRequest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *tel
 	xmlyLink := session.GetTemp("book_xmly_link")
 	userNote := session.GetTemp("book_user_note")
 	userName := textfmt.GetTelegramDisplayName(msg.From)
+	quotedPrice, err := strconv.Atoi(session.GetTemp("book_quoted_price"))
+	if err != nil {
+		PreviewBookRequest(bot, msg, session)
+		return
+	}
 
 	now := time.Now()
 	req := model.BookRequest{
@@ -469,20 +517,29 @@ func SubmitBookRequest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *tel
 		LastActionAt: now,
 	}
 
-	limitMsg, err := createBookRequestWithinLimits(&req, now)
-	if limitMsg != "" {
-		telegram.SendPlainText(bot, msg.Chat.ID, "⚠️ "+limitMsg)
-		telegram.ClearSession(msg.From.ID)
-		return
-	}
+	limitMsg, err := createBookRequestWithinLimits(&req, now, quotedPrice)
 	if err != nil {
-		if errors.Is(err, storage.ErrInsufficientPoints) {
+		if errors.Is(err, errBookRequestPriceChanged) {
+			sendBookRequestConfirmation(bot, msg, session, req.CostPaid)
+			return
+		}
+		if errors.Is(err, errBookRequestAccountInactive) {
+			telegram.SendPlainText(bot, msg.Chat.ID, accountInactiveText)
+			telegram.ClearSession(msg.From.ID)
+			return
+		}
+		if errors.Is(err, storage.ErrPointsNotEnough) {
 			telegram.SendPlainText(bot, msg.Chat.ID, "❌ 积分不足，无法提交求书工单。")
 			telegram.ClearSession(msg.From.ID)
 			return
 		}
 		log.Printf("❌ 创建求书工单失败: user=%d err=%s", msg.From.ID, textfmt.FormatPlainError(err))
 		telegram.SendPlainText(bot, msg.Chat.ID, "❌ 提交失败，请稍后再试。")
+		telegram.ClearSession(msg.From.ID)
+		return
+	}
+	if limitMsg != "" {
+		telegram.SendPlainText(bot, msg.Chat.ID, "⚠️ "+limitMsg)
 		telegram.ClearSession(msg.From.ID)
 		return
 	}

@@ -212,8 +212,7 @@ func HandleLotteryCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text stri
 		return false
 	}
 
-	step := session.GetStep()
-	if strings.HasPrefix(step, "WAITING_LOTTERY_") {
+	if msg.Chat.IsPrivate() && strings.HasPrefix(session.GetStep(), "WAITING_LOTTERY_") {
 		handleLotteryCreateStep(bot, msg, text, session, role)
 		return true
 	}

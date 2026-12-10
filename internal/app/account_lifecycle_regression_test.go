@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,27 @@ import (
 	"ccoff-abs-bot/internal/storage"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
+
+func TestLifecycleNoticeDisplaysExactBeijingExpiry(t *testing.T) {
+	bot, requests := groupReplyFixture(t)
+	config.AppConfig.NotifyBeforeDays = 3
+	if err := storage.DB.AutoMigrate(&model.AccountLifecycleClaim{}, &model.AccountLifecycleNotice{}); err != nil {
+		t.Fatal(err)
+	}
+	expiresAt := time.Date(2026, 12, 11, 18, 30, 56, 0, time.UTC)
+	if err := storage.DB.Model(&model.User{}).Where("telegram_id = ?", 2).Updates(map[string]any{
+		"abs_user_id": "lifecycle_abs", "expire_at": expiresAt,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := runAccountLifecycleAt(bot, expiresAt.Add(-30*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got := (*requests)[len(*requests)-1].fields["text"]
+	if !strings.Contains(got, "2026-12-12 02:30:56") || !strings.Contains(got, "北京时间") || strings.Contains(got, "天后") {
+		t.Fatalf("unexpected expiry notice: %q", got)
+	}
+}
 
 func lifecycleFixture(t *testing.T, expireAt time.Time, suspended bool, handler http.HandlerFunc) *tgbotapi.BotAPI {
 	t.Helper()

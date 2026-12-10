@@ -185,6 +185,9 @@ func InitDB() {
 	if err := storage.InitializeDatabaseIndexes(storage.DB); err != nil {
 		log.Fatalf("数据库索引初始化失败: %s", textfmt.FormatPlainError(err))
 	}
+	if err := storage.MigrateLegacyInviteRegistrationReservations(storage.DB); err != nil {
+		log.Fatalf("历史邀请码注册占用迁移失败: %s", textfmt.FormatPlainError(err))
+	}
 	if err := storage.InitializeGardenProductionTotals(storage.DB); err != nil {
 		log.Fatalf("药园累计产出初始化失败: %s", textfmt.FormatPlainError(err))
 	}

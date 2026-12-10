@@ -71,6 +71,10 @@ func BreakthroughGuardSuccessRate(base float64, count int) float64 {
 }
 
 func CreateBreakthroughRitual(userID int64, name string, originChatID, groupID int64, mode string, now time.Time) (*model.BreakthroughRitual, error) {
+	return createBreakthroughRitual(userID, name, originChatID, groupID, mode, nil, now)
+}
+
+func createBreakthroughRitual(userID int64, name string, originChatID, groupID int64, mode string, confirmation *breakthroughConfirmation, now time.Time) (*model.BreakthroughRitual, error) {
 	if err := requireFreshListening(userID); err != nil {
 		return nil, err
 	}
@@ -88,6 +92,9 @@ func CreateBreakthroughRitual(userID int64, name string, originChatID, groupID i
 			return err
 		}
 		req, ok := getBreakthroughSettingFromRules(cul.MajorRealm)
+		if !confirmation.matches(cul, req) {
+			return storage.ErrCultivationStateChanged
+		}
 		if !ok || isMaxCultivationRealm(cul.MajorRealm) {
 			return storage.ErrMaxRealmReached
 		}
@@ -340,6 +347,10 @@ func breakthroughRitualMarkup(id uint) tgbotapi.InlineKeyboardMarkup {
 }
 
 func BeginBreakthroughWithGuards(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode string) {
+	beginBreakthroughWithGuards(bot, msg, mode, nil)
+}
+
+func beginBreakthroughWithGuards(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode string, confirmation *breakthroughConfirmation) {
 	groupID := int64(0)
 	if config.AppConfig != nil {
 		groupID = config.AppConfig.NoticeGroupID
@@ -348,13 +359,15 @@ func BeginBreakthroughWithGuards(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mo
 	if name == "" {
 		name = msg.From.FirstName
 	}
-	ritual, err := CreateBreakthroughRitual(msg.From.ID, name, msg.Chat.ID, groupID, mode, time.Now())
+	ritual, err := createBreakthroughRitual(msg.From.ID, name, msg.Chat.ID, groupID, mode, confirmation, time.Now())
 	if errors.Is(err, ErrBreakthroughGuardUnavailable) {
-		ExecuteBreakthrough(bot, msg, mode)
+		executeBreakthrough(bot, msg, mode, 0, confirmation)
 		return
 	}
 	if err != nil {
-		if errors.Is(err, ErrBreakthroughRitualPending) || errors.Is(err, ErrBreakthroughGuardIneligible) || errors.Is(err, ErrListeningNotFresh) {
+		if errors.Is(err, storage.ErrCultivationStateChanged) {
+			telegram.ReplyTextToMessage(bot, msg, "⚠️ 突破条件已变化，请重新发送 `突破` 指令确认。")
+		} else if errors.Is(err, ErrBreakthroughRitualPending) || errors.Is(err, ErrBreakthroughGuardIneligible) || errors.Is(err, ErrListeningNotFresh) {
 			telegram.ReplyTextToMessage(bot, msg, err.Error())
 		} else {
 			telegram.ReplyTextToMessage(bot, msg, "❌ 无法发起突破，请检查修为、冷却和资源后重试。")
@@ -543,7 +556,7 @@ func ProcessDueBreakthroughRituals(bot *tgbotapi.BotAPI, now time.Time) {
 			continue
 		}
 		message := &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: ritual.OriginChatID}, From: &tgbotapi.User{ID: ritual.UserID, FirstName: ritual.UserName}}
-		executeBreakthrough(bot, message, ritual.Mode, ritual.ID)
+		executeBreakthrough(bot, message, ritual.Mode, ritual.ID, nil)
 	}
 }
 

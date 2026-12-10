@@ -59,7 +59,7 @@ func TestBreakthroughPoolFailureRollsBackThenRetrySettlesOnce(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'injected award failure'); END`).Error)
 	now := time.Now()
 	roll := func() (int, error) { return 1, nil }
-	if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, now, roll, -100); err == nil || !strings.Contains(err.Error(), "injected award failure") {
+	if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, nil, now, roll, -100); err == nil || !strings.Contains(err.Error(), "injected award failure") {
 		t.Fatalf("pool write failure did not abort the breakthrough: %v", err)
 	}
 	var cul model.Cultivation
@@ -76,12 +76,12 @@ func TestBreakthroughPoolFailureRollsBackThenRetrySettlesOnce(t *testing.T) {
 	}
 
 	contributionMust(t, db.Exec("DROP TRIGGER reject_breakthrough_pool_update").Error)
-	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, now, roll, -100)
+	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, nil, now, roll, -100)
 	contributionMust(t, err)
 	if !result.IsSuccess || result.RefundPoints != 20 || !result.PoolBurst || result.PoolCurrent != 10 {
 		t.Fatalf("retry did not settle the breakthrough and pool together: %+v", result)
 	}
-	if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, now, roll, -100); !errors.Is(err, storage.ErrConsolidating) {
+	if _, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, nil, now, roll, -100); !errors.Is(err, storage.ErrConsolidating) {
 		t.Fatalf("repeated settlement was not stopped by the cooldown: %v", err)
 	}
 	contributionMust(t, db.Model(&model.BreakthroughAttempt{}).Count(&attempts).Error)
@@ -121,14 +121,14 @@ func TestCultivationStarsTurnsAndSaintPeakBoundaries(t *testing.T) {
 	if err := storage.DB.Model(&model.Cultivation{}).Where("user_id = ?", 1).Updates(map[string]any{"major_realm": 5, "minor_realm": 8, "total_audio_time": 1500}).Error; err != nil {
 		t.Fatal(err)
 	}
-	_, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, time.Now(), func() (int, error) { return 1, nil })
+	_, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, nil, time.Now(), func() (int, error) { return 1, nil })
 	if !errors.Is(err, storage.ErrBreakthroughNotReady) {
 		t.Fatal("eight stars could break through", err)
 	}
 	if err := storage.DB.Model(&model.Cultivation{}).Where("user_id = ?", 1).Update("minor_realm", 9).Error; err != nil {
 		t.Fatal(err)
 	}
-	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, time.Now(), func() (int, error) { return 1, nil })
+	result, err := resolveBreakthroughWithRoll(1, "USE_INVENTORY", 0, nil, time.Now(), func() (int, error) { return 1, nil })
 	if err != nil || result == nil {
 		t.Fatal("nine stars could not break through", err)
 	}

@@ -32,8 +32,9 @@ func ReserveInviteCodeForRegistrationWithAudit(userID int64, inviteHash string) 
 		res := tx.Model(&model.InviteCode{}).
 			Where("id = ? AND is_used = ?", txInvite.ID, false).
 			Updates(map[string]interface{}{
-				"is_used":    true,
-				"used_by_id": userID,
+				"is_used":               true,
+				"used_by_id":            userID,
+				"registration_reserved": true,
 			})
 		if res.Error != nil {
 			return res.Error
@@ -52,6 +53,9 @@ func ReserveInviteCodeForRegistrationWithAudit(userID int64, inviteHash string) 
 		); err != nil {
 			return err
 		}
+		txInvite.IsUsed = true
+		txInvite.UsedByID = userID
+		txInvite.RegistrationReserved = true
 		invite = txInvite
 		return nil
 	})
@@ -61,6 +65,19 @@ func ReserveInviteCodeForRegistrationWithAudit(userID int64, inviteHash string) 
 	return invite, nil
 }
 
+func CompleteInviteCodeReservationInTx(tx *gorm.DB, userID int64, inviteID uint) error {
+	res := tx.Model(&model.InviteCode{}).
+		Where("id = ? AND used_by_id = ? AND is_used = ? AND registration_reserved = ?", inviteID, userID, true, true).
+		Update("registration_reserved", false)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return storage.ErrInvalidInviteCode
+	}
+	return nil
+}
+
 func ReleaseInviteCodeReservationWithAudit(userID int64, inviteHash string, reason string) error {
 	if inviteHash == "" {
 		return storage.ErrInvalidInviteCode
@@ -68,7 +85,7 @@ func ReleaseInviteCodeReservationWithAudit(userID int64, inviteHash string, reas
 
 	return storage.DB.Transaction(func(tx *gorm.DB) error {
 		var invite model.InviteCode
-		if err := tx.Where("code_hash = ? AND is_used = ? AND used_by_id = ?", inviteHash, true, userID).First(&invite).Error; err != nil {
+		if err := tx.Where("code_hash = ? AND is_used = ? AND used_by_id = ? AND registration_reserved = ?", inviteHash, true, userID, true).First(&invite).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return storage.ErrInvalidInviteCode
 			}
@@ -76,10 +93,11 @@ func ReleaseInviteCodeReservationWithAudit(userID int64, inviteHash string, reas
 		}
 
 		res := tx.Model(&model.InviteCode{}).
-			Where("id = ? AND is_used = ? AND used_by_id = ?", invite.ID, true, userID).
+			Where("id = ? AND is_used = ? AND used_by_id = ? AND registration_reserved = ?", invite.ID, true, userID, true).
 			Updates(map[string]interface{}{
-				"is_used":    false,
-				"used_by_id": 0,
+				"is_used":               false,
+				"used_by_id":            0,
+				"registration_reserved": false,
 			})
 		if res.Error != nil {
 			return res.Error

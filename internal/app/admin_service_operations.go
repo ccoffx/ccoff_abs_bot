@@ -687,19 +687,20 @@ func HandleAdminServiceOperations(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, t
 		return false
 	}
 	step := session.GetStep()
-	isSession := strings.HasPrefix(step, "WAITING_OPEN_REG_") || strings.HasPrefix(step, "WAITING_COMPENSATION_")
+	isSession := msg.Chat.IsPrivate() && (strings.HasPrefix(step, "WAITING_OPEN_REG_") || strings.HasPrefix(step, "WAITING_COMPENSATION_"))
 	isCommand := text == "开放注册" || text == "用户补偿"
 	if !isSession && !isCommand {
 		return false
 	}
 	if role != "super_admin" {
 		telegram.SendPlainText(bot, msg.Chat.ID, "❌ 该操作仅限超级管理员。")
-		telegram.ClearSession(msg.From.ID)
+		if msg.Chat.IsPrivate() {
+			telegram.ClearSession(msg.From.ID)
+		}
 		return true
 	}
 	if !msg.Chat.IsPrivate() {
 		telegram.SendPlainText(bot, msg.Chat.ID, "❌ 高危管理操作只能在私聊中执行。")
-		telegram.ClearSession(msg.From.ID)
 		return true
 	}
 

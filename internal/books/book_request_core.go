@@ -28,13 +28,13 @@ const (
 
 	bookRequestPendingLimit = 5
 
-	bookRequestWhitelistCost         = 10
+	BookRequestPriceKey              = "book_request_price"
+	BookRequestDefaultPrice          = 0
+	BookRequestConfirmCommand        = "确认提交"
 	bookRequestWhitelistWeeklyLimit  = 3
 	bookRequestWhitelistMonthlyLimit = 10
-	bookRequestNormalCost            = 15
 	bookRequestNormalWeeklyLimit     = 3
 	bookRequestNormalMonthlyLimit    = 5
-	bookRequestShortCost             = 20
 	bookRequestShortWeeklyLimit      = 1
 	bookRequestShortMonthlyLimit     = 3
 
@@ -53,6 +53,11 @@ const (
 
 	BookRequestLinkRequirementText = "必须以 https:// 开头，仅支持 ximalaya.com / www.ximalaya.com / m.ximalaya.com 的 /album/数字ID 专辑首页（可带 .html），不接受单集或短链接；不能包含空格、换行、制表符、URL 账号密码信息或其他控制/分隔字符"
 	BookRequestNoteInvalidText     = "内容不符合要求，请输入最多 300 字、可换行且不含制表符或其他控制字符的说明。"
+)
+
+var (
+	errBookRequestPriceChanged    = errors.New("book request price changed")
+	errBookRequestAccountInactive = errors.New("book request requires an active account")
 )
 
 type bookRequestUserPlan struct {
@@ -386,7 +391,7 @@ func CreateBookRequestLogInTx(tx *gorm.DB, requestID uint, actorID int64, actorN
 
 func IsMenuLikeBookRequestReply(text string) bool {
 	text = strings.TrimSpace(text)
-	if text == "" {
+	if text == "" || text == "重新填写" || text == BookRequestConfirmCommand || strings.HasPrefix(text, BookRequestConfirmCommand+" ") {
 		return true
 	}
 
@@ -502,10 +507,10 @@ func bookRequestMonthRange(t time.Time) (time.Time, time.Time) {
 	return start, start.AddDate(0, 1, 0)
 }
 
-func bookRequestUserPlanForUser(u model.User, now time.Time) bookRequestUserPlan {
+func bookRequestUserPlanForUser(u model.User, now time.Time, price int) bookRequestUserPlan {
 	if u.IsWhitelist {
 		return bookRequestUserPlan{
-			Cost:         bookRequestWhitelistCost,
+			Cost:         price,
 			WeeklyLimit:  bookRequestWhitelistWeeklyLimit,
 			MonthlyLimit: bookRequestWhitelistMonthlyLimit,
 		}
@@ -514,29 +519,51 @@ func bookRequestUserPlanForUser(u model.User, now time.Time) bookRequestUserPlan
 	// 永久用户（无到期时间）视为长期有效，按“有效期 >= 3 个月”档位处理。
 	if u.ExpireAt == nil || !u.ExpireAt.Before(now.AddDate(0, 3, 0)) {
 		return bookRequestUserPlan{
-			Cost:         bookRequestNormalCost,
+			Cost:         price,
 			WeeklyLimit:  bookRequestNormalWeeklyLimit,
 			MonthlyLimit: bookRequestNormalMonthlyLimit,
 		}
 	}
 
 	return bookRequestUserPlan{
-		Cost:         bookRequestShortCost,
+		Cost:         price,
 		WeeklyLimit:  bookRequestShortWeeklyLimit,
 		MonthlyLimit: bookRequestShortMonthlyLimit,
 	}
 }
 
-func LoadBookRequestUserPlanWithDB(db *gorm.DB, userID int64, now time.Time) (model.User, bookRequestUserPlan, error) {
+func BookRequestPrice(db *gorm.DB) (int, error) {
+	price, err := storage.GetConfigIntFromDBChecked(db, BookRequestPriceKey, BookRequestDefaultPrice)
+	if err != nil {
+		return 0, err
+	}
+	if price < 0 {
+		return 0, fmt.Errorf("invalid book request price: %d", price)
+	}
+	return price, nil
+}
+
+func loadBookRequestUserPlan(db *gorm.DB, userID int64, now time.Time) (model.User, bookRequestUserPlan, error) {
 	var u model.User
 	if err := db.Where("telegram_id = ?", userID).First(&u).Error; err != nil {
 		return u, bookRequestUserPlan{}, err
 	}
-	return u, bookRequestUserPlanForUser(u, now), nil
+	price, err := BookRequestPrice(db)
+	if err != nil {
+		return u, bookRequestUserPlan{}, err
+	}
+	return u, bookRequestUserPlanForUser(u, now, price), nil
 }
 
 func bookRequestPlanText(plan bookRequestUserPlan) string {
-	return fmt.Sprintf("每次提交消耗 %d 积分；本周限 %d 条，本月限 %d 条。", plan.Cost, plan.WeeklyLimit, plan.MonthlyLimit)
+	return fmt.Sprintf("每条工单 %s。本周限 %d 条，本月限 %d 条。", bookRequestPriceText(plan.Cost), plan.WeeklyLimit, plan.MonthlyLimit)
+}
+
+func bookRequestPriceText(price int) string {
+	if price == 0 {
+		return "免费"
+	}
+	return fmt.Sprintf("%d 积分", price)
 }
 
 func bookRequestLimitMessageFromCounts(weeklyCount int64, monthlyCount int64, pendingCount int64, plan bookRequestUserPlan) string {
@@ -591,7 +618,7 @@ func checkBookRequestLimitsWithDB(db *gorm.DB, userID int64, now time.Time) (str
 	if db == nil || userID == 0 {
 		return "", fmt.Errorf("BOOK_REQUEST_LIMIT_DB_EMPTY")
 	}
-	_, plan, err := LoadBookRequestUserPlanWithDB(db, userID, now)
+	_, plan, err := loadBookRequestUserPlan(db, userID, now)
 	if err != nil {
 		return "", err
 	}
@@ -611,7 +638,7 @@ func checkBookRequestLimits(userID int64) string {
 	return limitMsg
 }
 
-func createBookRequestWithinLimits(req *model.BookRequest, now time.Time) (string, error) {
+func createBookRequestWithinLimits(req *model.BookRequest, now time.Time, quotedPrice int) (string, error) {
 	if req == nil {
 		return "", fmt.Errorf("BOOK_REQUEST_EMPTY")
 	}
@@ -620,25 +647,39 @@ func createBookRequestWithinLimits(req *model.BookRequest, now time.Time) (strin
 	}
 
 	var limitMsg string
-	err := storage.DB.Transaction(func(tx *gorm.DB) error {
-		_, plan, err := LoadBookRequestUserPlanWithDB(tx, req.UserID, now)
+	var current model.BookRequest
+	err := storage.RetrySQLiteTransaction(storage.DB, func(tx *gorm.DB) error {
+		u, plan, err := loadBookRequestUserPlan(tx, req.UserID, now)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errBookRequestAccountInactive
+		}
 		if err != nil {
 			return err
+		}
+		usable, err := storage.UserHasUsableLocalAbsAccountTxAt(tx, u, now)
+		if err != nil {
+			return err
+		}
+		if !usable {
+			return errBookRequestAccountInactive
 		}
 		weeklyCount, monthlyCount, pendingCount, err := queryBookRequestLimitCounts(tx, req.UserID, now)
 		if err != nil {
 			return err
 		}
-		msg := bookRequestLimitMessageFromCounts(weeklyCount, monthlyCount, pendingCount, plan)
-		if msg != "" {
-			limitMsg = msg
+		limitMsg = bookRequestLimitMessageFromCounts(weeklyCount, monthlyCount, pendingCount, plan)
+		if limitMsg != "" {
 			return nil
 		}
 
 		// 记录创建时的实际扣费金额，作为取消/拒绝时退款的唯一依据（不按当前档位重算）。
-		req.CostPaid = plan.Cost
+		current = *req
+		current.CostPaid = plan.Cost
+		if plan.Cost != quotedPrice {
+			return errBookRequestPriceChanged
+		}
 
-		res := tx.Create(req)
+		res := tx.Create(&current)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -654,16 +695,21 @@ func createBookRequestWithinLimits(req *model.BookRequest, now time.Time) (strin
 				"book_request_cost",
 				fmt.Sprintf("提交求书工单，消耗 %d 积分", plan.Cost),
 				"book_request",
-				fmt.Sprintf("%d", req.ID),
+				fmt.Sprintf("%d", current.ID),
 			); err != nil {
 				return err
 			}
 		}
 
-		if err := CreateBookRequestLogInTx(tx, req.ID, req.UserID, req.UserName, "create", "", bookRequestStatusPending, "user created book request"); err != nil {
+		if err := CreateBookRequestLogInTx(tx, current.ID, req.UserID, req.UserName, "create", "", bookRequestStatusPending, "user created book request"); err != nil {
 			return err
 		}
-		return storage.WriteAuditLogInTx(tx, req.UserID, "CREATE_BOOK_REQUEST", fmt.Sprintf("%d", req.ID), 0, "user created book request")
+		return storage.WriteAuditLogInTx(tx, req.UserID, "CREATE_BOOK_REQUEST", fmt.Sprintf("%d", current.ID), 0, "user created book request")
 	})
+	if err == nil && limitMsg == "" {
+		*req = current
+	} else if errors.Is(err, errBookRequestPriceChanged) {
+		req.CostPaid = current.CostPaid
+	}
 	return limitMsg, err
 }
