@@ -23,6 +23,7 @@ type hornAPICapture struct {
 	sync.Mutex
 	sends map[int64]int
 	codes map[int64]int
+	texts map[int64]string
 }
 
 func (capture *hornAPICapture) count(userID int64) int {
@@ -57,7 +58,7 @@ func setupHornDeliveryTest(t *testing.T) (*tgbotapi.BotAPI, *hornAPICapture, mod
 			t.Fatal(err)
 		}
 	}
-	capture := &hornAPICapture{sends: make(map[int64]int), codes: make(map[int64]int)}
+	capture := &hornAPICapture{sends: make(map[int64]int), codes: make(map[int64]int), texts: make(map[int64]string)}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/getMe") {
@@ -70,6 +71,7 @@ func setupHornDeliveryTest(t *testing.T) (*tgbotapi.BotAPI, *hornAPICapture, mod
 		id, _ := strconv.ParseInt(r.Form.Get("chat_id"), 10, 64)
 		capture.Lock()
 		capture.sends[id]++
+		capture.texts[id] = r.Form.Get("text")
 		code := capture.codes[id]
 		capture.Unlock()
 		if code != 0 {
@@ -84,6 +86,26 @@ func setupHornDeliveryTest(t *testing.T) (*tgbotapi.BotAPI, *hornAPICapture, mod
 		t.Fatal(err)
 	}
 	return bot, capture, broadcast
+}
+
+func TestHornDeliveryPreservesNicknameBackticks(t *testing.T) {
+	for _, scope := range []string{sectHornScopeSect, sectHornScopeWorld} {
+		t.Run(scope, func(t *testing.T) {
+			bot, capture, broadcast := setupHornDeliveryTest(t)
+			const nickname = "发送`星河`"
+			contributionMust(t, storage.DB.AutoMigrate(&model.User{}))
+			contributionMust(t, storage.DB.Create(&model.User{TelegramID: broadcast.SenderID, Username: "abs_login", Nickname: nickname}).Error)
+			contributionMust(t, storage.DB.Model(&broadcast).Update("scope", scope).Error)
+			deliverSectHornBroadcast(bot, broadcast.HornID)
+			capture.Lock()
+			defer capture.Unlock()
+			for _, recipientID := range []int64{1, 2} {
+				if text := capture.texts[recipientID]; !strings.Contains(text, "来自："+nickname+"（") {
+					t.Fatalf("nickname corrupted for recipient %d: %q", recipientID, text)
+				}
+			}
+		})
+	}
 }
 
 func ageHornAttempt(t *testing.T, hornID string) {

@@ -265,7 +265,7 @@ func HandleSpiritFireListingCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.Callback
 			break
 		}
 		if created {
-			notifyMarketplaceListingCreated(bot, listing.ID, spiritfire.ListingType, listing.Name, listing.Price, 1, listing.SellerName)
+			notifyMarketplaceListingCreated(bot, listing.ID, 1)
 		}
 		show(quote.FireID, fmt.Sprintf("✅ 挂牌回执：商品 #%d，单价 %d 积分，原挂牌时长 48 小时。", listing.ID, listing.Price))
 	case "delist":

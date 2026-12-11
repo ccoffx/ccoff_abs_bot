@@ -11,6 +11,7 @@ import (
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
+	"ccoff-abs-bot/internal/textfmt"
 	"gorm.io/gorm"
 )
 
@@ -189,8 +190,8 @@ func TestSeekingAnnouncesEachFireOnce(t *testing.T) {
 		t.Fatalf("expected one group notice per fire: %+v", notices)
 	}
 	for i, name := range []string{"九龙雷罡火", "玄黄炎"} {
-		if text := notices[i].Text; !strings.Contains(text, name) || !strings.Contains(text, "异火寻缘") ||
-			!strings.Contains(text, "道友 1") {
+		if text := RenderNoticeText(db, notices[i].Text); !strings.Contains(text, name) || !strings.Contains(text, "异火寻缘") ||
+			!strings.Contains(text, textfmt.Copyable("道友")+"通过") || strings.Contains(text, "道友 1") {
 			t.Fatalf("unexpected seeking announcement: %q", text)
 		}
 	}

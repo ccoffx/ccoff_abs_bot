@@ -179,6 +179,33 @@ func groupAdminTestPreview(t *testing.T, f *groupAdminFixture) *tgbotapi.Callbac
 	return groupAdminTestCallback(draft.Nonce, "apply")
 }
 
+func TestGroupAdminDraftRefreshesTargetNickname(t *testing.T) {
+	f := newGroupAdminFixture(t)
+	user := model.User{TelegramID: groupAdminTestTarget, Username: "abs_admin_candidate", Nickname: "原昵称"}
+	if err := storage.DB.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	groupAdminTestOpen(t, f)
+
+	if err := storage.DB.Model(&user).Update("nickname", "新昵称").Error; err != nil {
+		t.Fatal(err)
+	}
+	handleGroupAdminCallback(f.bot, groupAdminTestCallback(currentGroupAdminDraft(t).Nonce, "preview"))
+	edits := f.calls("editMessageText")
+	if len(edits) == 0 || !strings.Contains(edits[len(edits)-1].fields["text"], "用户：新昵称（TGID 6254916849）") {
+		t.Fatalf("confirmation did not refresh the nickname: %v", edits)
+	}
+
+	if err := storage.DB.Model(&user).Update("nickname", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	handleGroupAdminCallback(f.bot, groupAdminTestCallback(currentGroupAdminDraft(t).Nonce, "edit"))
+	edits = f.calls("editMessageText")
+	if len(edits) < 2 || !strings.Contains(edits[len(edits)-1].fields["text"], "用户：测试管理员（TGID 6254916849）") {
+		t.Fatalf("panel did not return to the Telegram name: %v", edits)
+	}
+}
+
 func TestGroupAdminPermissionSelectionConfirmationAndTitleResync(t *testing.T) {
 	f := newGroupAdminFixture(t)
 	command, superOnly, ok := adminMenuCommandText("group_admins")

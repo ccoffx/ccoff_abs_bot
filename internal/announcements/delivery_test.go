@@ -158,7 +158,7 @@ func TestPublishAndReminderPersistIndependently(t *testing.T) {
 	bot, c := announcementFixture(t)
 	d := queueTest(t, "service:test", true)
 	c.failGroup = 400
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	r := loadDelivery(t, d.ID)
 	if r.State != "sent" || r.MessageID == 0 || r.ReminderState != "failed" {
 		t.Fatalf("bad states: %+v", r)
@@ -169,7 +169,7 @@ func TestPublishAndReminderPersistIndependently(t *testing.T) {
 	if err := Resolve(bot, d.ID, "频道提醒重试", 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	r = loadDelivery(t, d.ID)
 	if r.ReminderState != "sent" || c.sends["-100200"] != 1 || c.sends["-100300"] != 2 {
 		t.Fatal("reminder retry duplicated main post")
@@ -180,7 +180,7 @@ func TestPublishAndReminderPersistIndependently(t *testing.T) {
 	if err := Queue(storage.DB, model.AnnouncementDelivery{Key: d.Key, TargetChatID: -100999, Text: "changed"}); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if c.sends["-100200"] != 1 || loadDelivery(t, d.ID).TargetChatID != -100200 {
 		t.Fatal("queue replay changed destination or duplicated post")
 	}
@@ -192,8 +192,8 @@ func TestLinkedDiscussionGroupDoesNotReceiveDuplicateReminder(t *testing.T) {
 			bot, c := announcementFixture(t)
 			c.linkedChatID = linked
 			d := queueTest(t, "linked:discussion", true)
-			Dispatch(bot)
-			Dispatch(bot)
+			Dispatch(bot, nil)
+			Dispatch(bot, nil)
 			r := loadDelivery(t, d.ID)
 			if r.State != "sent" || c.sends["-100200"] != 1 {
 				t.Fatal("channel publication missing or duplicated")
@@ -212,12 +212,12 @@ func TestUncertainSendRequiresExplicitResolution(t *testing.T) {
 	bot, c := announcementFixture(t)
 	d := queueTest(t, "uncertain", true)
 	c.failChannel = 502
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	r := loadDelivery(t, d.ID)
 	if r.State != "uncertain" || c.sends["-100300"] != 0 {
 		t.Fatalf("unknown send must stop: %+v", r)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if c.sends["-100200"] != 1 {
 		t.Fatal("unknown send retried")
 	}
@@ -227,7 +227,7 @@ func TestUncertainSendRequiresExplicitResolution(t *testing.T) {
 	if err := Resolve(bot, d.ID, "频道公告已发", 22, 1); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	r = loadDelivery(t, d.ID)
 	if r.State != "sent" || r.MessageID != 22 || c.sends["-100200"] != 1 || c.sends["-100300"] != 1 {
 		t.Fatal("manual confirmation should only release reminder")
@@ -242,14 +242,14 @@ func TestRestartConvertsSendsToUncertainAndRetriesEdits(t *testing.T) {
 	if err := Recover(storage.DB); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if loadDelivery(t, d.ID).State != "uncertain" || c.sends["-100200"] != 0 {
 		t.Fatal("restarted send must not repeat")
 	}
 	if err := Resolve(bot, d.ID, "频道公告未发", 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if err := QueueEdit(storage.DB, "restart:edit", d.Key, "service_edit", "新状态", 1, false); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestRestartConvertsSendsToUncertainAndRetriesEdits(t *testing.T) {
 	if err := Recover(storage.DB); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if c.sends["-100200"] != 1 || c.edits != 1 {
 		t.Fatal("edit recovery must edit, not publish again")
 	}
@@ -268,14 +268,14 @@ func TestDefiniteFailureRetryAndExhaustedRowsDoNotStarveQueue(t *testing.T) {
 	bot, c := announcementFixture(t)
 	d := queueTest(t, "retry", false)
 	c.failChannel = 400
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if loadDelivery(t, d.ID).State != "failed" {
 		t.Fatal("definite API rejection must be retryable")
 	}
 	if err := Resolve(bot, d.ID, "频道公告重试", 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if loadDelivery(t, d.ID).State != "sent" || c.sends["-100200"] != 2 {
 		t.Fatal("confirmed failure did not retry")
 	}
@@ -284,7 +284,7 @@ func TestDefiniteFailureRetryAndExhaustedRowsDoNotStarveQueue(t *testing.T) {
 		storage.DB.Model(&d).Updates(map[string]any{"state": "failed", "attempts": 3, "retry_at": time.Time{}})
 	}
 	fresh := queueTest(t, "fresh", false)
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if loadDelivery(t, fresh.ID).State != "sent" {
 		t.Fatal("exhausted deliveries starved new announcement")
 	}
@@ -296,12 +296,12 @@ func TestSentButAuditFinalizationFailedDoesNotRepublish(t *testing.T) {
 	if err := storage.DB.Exec(`CREATE TRIGGER fail_announcement_sent BEFORE INSERT ON audit_logs WHEN NEW.action = 'CHANNEL_ANNOUNCEMENT_SENT' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`).Error; err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	r := loadDelivery(t, d.ID)
 	if r.State != "uncertain" || r.MessageID != 1 || c.sends["-100300"] != 0 {
 		t.Fatal("sent-but-unrecorded post must stop before reminder")
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if c.sends["-100200"] != 1 {
 		t.Fatal("finalization failure duplicated publication")
 	}
@@ -311,7 +311,7 @@ func TestSentButAuditFinalizationFailedDoesNotRepublish(t *testing.T) {
 	if err := Resolve(bot, d.ID, "频道公告已发", 1, 1); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if c.sends["-100200"] != 1 || c.sends["-100300"] != 1 {
 		t.Fatal("recovery republished content")
 	}
@@ -326,7 +326,7 @@ func TestMarkupPersistenceFailureRetriesBeforeSending(t *testing.T) {
 	if err := storage.DB.Exec(`CREATE TRIGGER fail_announcement_markup BEFORE UPDATE OF markup_json ON announcement_deliveries BEGIN SELECT RAISE(ABORT, 'markup unavailable'); END`).Error; err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	r := loadDelivery(t, d.ID)
 	if r.State != "failed" || r.Attempts != 1 || c.sends["-100200"] != 0 {
 		t.Fatalf("unsent announcement must remain safely retryable: %+v sends=%d", r, c.sends["-100200"])
@@ -337,8 +337,8 @@ func TestMarkupPersistenceFailureRetriesBeforeSending(t *testing.T) {
 	if err := Resolve(bot, d.ID, "频道公告重试", 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	Dispatch(bot)
-	Dispatch(bot)
+	Dispatch(bot, nil)
+	Dispatch(bot, nil)
 	r = loadDelivery(t, d.ID)
 	if r.State != "sent" || r.MessageID == 0 || r.MarkupJSON == "" || c.sends["-100200"] != 1 {
 		t.Fatalf("retry must publish exactly once with its button: %+v sends=%d", r, c.sends["-100200"])
@@ -432,7 +432,7 @@ func TestEditsWaitingForUnknownParentsDoNotStarveNewPosts(t *testing.T) {
 		}
 	}
 	fresh := queueTest(t, "ready", false)
-	Dispatch(bot)
+	Dispatch(bot, nil)
 	if loadDelivery(t, fresh.ID).State != "sent" || c.sends["-100200"] != 1 {
 		t.Fatal("waiting edits blocked a ready post")
 	}

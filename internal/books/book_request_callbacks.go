@@ -611,7 +611,7 @@ func HandleBookRequestCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery)
 
 	log.Printf("✅ 求书工单处理完成: req=%d status=%s admin=%d refunded=%d", reqID, textfmt.FormatPlainValue(status), cb.From.ID, refunded)
 
-	telegram.SendPlainText(bot, req.UserID, formatBookRequestUserResultText(req))
+	telegram.SendLiteralText(bot, req.UserID, formatBookRequestUserResultText(req))
 	callbackText := "已处理"
 	if status == bookRequestStatusUploaded {
 		callbackText = maybePromptBookRequestGroupAnnouncement(bot, cb.From.ID, req)

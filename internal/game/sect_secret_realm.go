@@ -1996,7 +1996,7 @@ func sectSecretRealmTopParticipants(realmID string, limit int) ([]model.SectSecr
 	if err := query.Find(&participants).Error; err != nil {
 		return nil, err
 	}
-	names := storage.LoadGroupNicknames(storage.DB, participants, func(participant model.SectSecretRealmParticipant) int64 { return participant.UserID })
+	names := storage.LoadGroupNames(storage.DB, participants, func(participant model.SectSecretRealmParticipant) int64 { return participant.UserID })
 	for index := range participants {
 		participant := &participants[index]
 		participant.UserName = names.Or(participant.UserID, participant.UserName)
@@ -2185,7 +2185,7 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 	var participant model.SectSecretRealmParticipant
 	if err := storage.DB.Where("realm_id = ? AND user_id = ?", event.RealmID, targetUserID).First(&participant).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			if status, found, statusErr := activityEntryStatus(activityEntryRealm, event.RealmID, targetUserID); statusErr == nil && found {
+			if status, found, statusErr := activityEntryStatus(activityEntryRealm, event.RealmID, targetUserID, msg.From); statusErr == nil && found {
 				telegram.ReplyTextToMessage(bot, msg, status)
 				return
 			}
@@ -2212,6 +2212,12 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 	if participant.ListeningSnapshot.BaselineDay != "" {
 		baselineText = fmt.Sprintf("%s，%.2f 小时", participant.ListeningSnapshot.BaselineDay, participant.ListeningSnapshot.BaselineSeconds/3600)
 	}
+	var name string
+	if participant.UserID == userID {
+		name = storage.GroupNameWithFallback(msg.From, participant.UserName)
+	} else {
+		name = storage.GroupNameIn(storage.DB, participant.UserID, participant.UserName)
+	}
 	telegram.ReplyHTML(bot, chatID, fmt.Sprintf(
 		"📜 <b>宗门秘境明细 · %s</b>\n\n"+
 			"道友：%s\n"+
@@ -2228,7 +2234,7 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 			"最终秘境净修为：<code>%.2f</code> 小时\n\n"+
 			"积分 +<code>%d</code>，贡献 +<code>%d</code>，声望 +<code>%d</code>，掉落 %s%s",
 		html.EscapeString(event.Name),
-		textfmt.TelegramNameHTML(participant.UserID, storage.GroupNameIn(storage.DB, participant.UserID, participant.UserName)),
+		textfmt.TelegramNameHTML(participant.UserID, name),
 		sectSecretRealmRealmHTML(participant.MajorRealm, participant.MinorRealm),
 		html.EscapeString(profile.Name),
 		html.EscapeString(event.Status),

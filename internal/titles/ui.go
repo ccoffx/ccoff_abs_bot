@@ -86,7 +86,7 @@ func Render(chatID, userID int64, ranking bool) (string, tgbotapi.InlineKeyboard
 			if holder.UserID == 0 {
 				b.WriteString("当前空缺\n")
 			} else {
-				name := storage.GroupNameIn(tx, holder.UserID, textfmt.LotteryDisplayText(holder.UserName, 24, "道友"))
+				name := storage.GroupNameIn(tx, holder.UserID, textfmt.TelegramNameText(holder.UserName, 24))
 				fmt.Fprintf(&b, "现任：%s · %d 次\n", textfmt.TelegramNameHTML(holder.UserID, name), holder.Count)
 			}
 			if ranking {
@@ -98,7 +98,7 @@ func Render(chatID, userID int64, ranking bool) (string, tgbotapi.InlineKeyboard
 					return err
 				}
 				for i, leader := range leaders {
-					name := storage.GroupNameIn(tx, leader.UserID, textfmt.LotteryDisplayText(leader.UserName, 24, "道友"))
+					name := storage.GroupNameIn(tx, leader.UserID, textfmt.TelegramNameText(leader.UserName, 24))
 					fmt.Fprintf(&b, "%d. %s · %d 次\n", i+1, textfmt.TelegramNameHTML(leader.UserID, name), leader.Count)
 				}
 			} else {

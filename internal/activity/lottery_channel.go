@@ -1,12 +1,15 @@
 package activity
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"ccoff-abs-bot/internal/announcements"
 	"ccoff-abs-bot/internal/model"
+	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/textfmt"
 	"gorm.io/gorm"
 )
@@ -39,4 +42,30 @@ func queueLotteryResult(tx *gorm.DB, a model.LotteryActivity, count, winnerCount
 		return nil
 	}
 	return announcements.Queue(tx, model.AnnouncementDelivery{Key: fmt.Sprintf("lottery:%d:result", a.ID), Kind: "lottery_result", TargetChatID: a.AnnounceChatID, ReminderGroupID: a.AnnounceReminderGroupID, ActorID: a.CreatedByID, Text: lotteryResultText(tx, a, count, winnerCount, winners)})
+}
+
+// RenderChannelAnnouncementText resolves winner names just before a channel post is sent.
+func RenderChannelAnnouncementText(delivery model.AnnouncementDelivery) (string, error) {
+	if delivery.Kind != "lottery_result" {
+		return delivery.Text, nil
+	}
+	key, ok := strings.CutPrefix(delivery.Key, "lottery:")
+	id, valid := strings.CutSuffix(key, ":result")
+	activityID, err := strconv.ParseUint(id, 10, 64)
+	if !ok || !valid || err != nil || activityID == 0 {
+		return "", fmt.Errorf("invalid lottery result announcement key")
+	}
+	db := storage.DB
+	var a model.LotteryActivity
+	if err := db.First(&a, activityID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return delivery.Text, nil
+		}
+		return "", err
+	}
+	count, err := countLotteryParticipants(a.ID)
+	if err != nil {
+		return "", err
+	}
+	return renderRecordedLotteryResult(a, int(count), a.WinnersCount, false)
 }

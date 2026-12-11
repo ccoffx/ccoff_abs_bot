@@ -395,7 +395,8 @@ func handleQueryDailyListeningStat(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, 
 		return
 	}
 
-	reply := formatDailyListeningStat(fmt.Sprintf("📊 用户 `%d` 每日净修为", targetID), stat, totalEffective)
+	name := storage.GroupNameIn(storage.DB, targetID, "")
+	reply := formatDailyListeningStat(fmt.Sprintf("📊 %s 每日净修为\nTG ID：`%d`", textfmt.Copyable(name), targetID), stat, totalEffective)
 	if freshness.Notice != "" {
 		reply += "\n\n" + freshness.Notice
 	}

@@ -77,14 +77,7 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 		return true
 	}
 	send := func(s string) {
-		r := []rune(s)
-		for len(r) > 3000 {
-			telegram.SendPlainText(bot, msg.Chat.ID, string(r[:3000]))
-			r = r[3000:]
-		}
-		if len(r) > 0 {
-			telegram.SendPlainText(bot, msg.Chat.ID, string(r))
-		}
+		telegram.SendLongPlainText(bot, msg.Chat.ID, s)
 	}
 	fail := func(err error) { send("❌ 异火操作未完成：" + textfmt.FormatPlainError(err)) }
 	now := time.Now()
@@ -257,19 +250,9 @@ func spiritFireBoard(holders bool, now time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var users []model.User
-	if err := storage.DB.Select("telegram_id", "username", "display_name", "nickname").Find(&users).Error; err != nil {
-		return "", err
-	}
-	names := map[int64]string{}
-	for _, u := range users {
-		names[u.TelegramID] = textfmt.FormatPlainValue(u.GroupDisplayLabel())
-	}
+	names := storage.LoadGroupNames(storage.DB, fs, func(fire model.SpiritFire) int64 { return fire.OwnerID })
 	ownerName := func(id int64) string {
-		if n := names[id]; n != "" {
-			return fmt.Sprintf("%s（%d）", n, id)
-		}
-		return fmt.Sprint(id)
+		return textfmt.TelegramNameText(names.Or(id, ""), textfmt.TelegramNameMaxUTF16)
 	}
 	var b strings.Builder
 	if !holders {

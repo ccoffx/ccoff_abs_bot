@@ -196,16 +196,27 @@ func RebindLocalUserWithAudit(actorID int64, targetID uint, expectedAbsUserID st
 		}
 
 		oldTelegramID := target.TelegramID
+		displayName := target.DisplayName
+		nickname := target.Nickname
+		nicknameChanged := target.NicknameChanged
+		nicknameVersion := target.NicknameVersion
 		if actorID != oldTelegramID {
 			if storage.IsSuperAdminUser(target) || target.Role == "admin" {
 				return fmt.Errorf("管理员账号不能跨 Telegram 换绑，请先联系管理员处理")
 			}
+			displayName = ""
 			var wallet model.User
 			err := tx.Where("telegram_id = ?", actorID).First(&wallet).Error
 			if err == nil {
 				if wallet.AbsUserID != "" || storage.IsSuperAdminUser(wallet) || wallet.Role == "admin" {
 					return ErrRebindAssetConflict
 				}
+				displayName = wallet.DisplayName
+				if wallet.Nickname != "" {
+					nickname = wallet.Nickname
+				}
+				nicknameChanged = nicknameChanged || wallet.NicknameChanged
+				nicknameVersion = max(nicknameVersion, wallet.NicknameVersion)
 				if err := tx.Model(&target).Update("points", gorm.Expr("points + ?", wallet.Points)).Error; err != nil {
 					return err
 				}
@@ -227,8 +238,12 @@ func RebindLocalUserWithAudit(actorID int64, targetID uint, expectedAbsUserID st
 		res := tx.Model(&model.User{}).
 			Where("id = ? AND telegram_id = ? AND abs_user_id = ?", target.ID, oldTelegramID, expectedAbsUserID).
 			Updates(map[string]interface{}{
-				"telegram_id": actorID,
-				"status":      "active",
+				"telegram_id":      actorID,
+				"display_name":     displayName,
+				"nickname":         nickname,
+				"nickname_changed": nicknameChanged,
+				"nickname_version": nicknameVersion,
+				"status":           "active",
 			})
 		if res.Error != nil {
 			return res.Error

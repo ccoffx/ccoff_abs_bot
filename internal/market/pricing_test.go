@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/security"
 	"ccoff-abs-bot/internal/storage"
@@ -68,6 +69,11 @@ func TestMarketplacePricingIntegerBounds(t *testing.T) {
 func TestSecretWizardQuotesActualCodeAndRechecksCurrentPrice(t *testing.T) {
 	setupCodeOwnershipTest(t)
 	bot, msg, last := newMarketplacePricingBot(t)
+	config.AppConfig.NoticeGroupID = -100200
+	msg.From.UserName = "new_seller_name"
+	if err := storage.DB.Model(&model.User{}).Where("telegram_id = ?", msg.From.ID).Update("display_name", "old_seller_name").Error; err != nil {
+		t.Fatal(err)
+	}
 	raw := "pricing-renew-secret"
 	if err := storage.CreateRenewCodeRecordWithMeta(storage.DB, raw, 60, storage.RenewCodeSourcePointExchange, 1); err != nil {
 		t.Fatal(err)
@@ -107,6 +113,17 @@ func TestSecretWizardQuotesActualCodeAndRechecksCurrentPrice(t *testing.T) {
 	if err := storage.DB.First(&listing).Error; err != nil || listing.Price != 340 {
 		t.Fatalf("corrected price not listed: %+v err=%v", listing, err)
 	}
+	assertSeller := func(surface string) {
+		t.Helper()
+		if !strings.Contains(last(), "卖家：`new_seller_name`") || strings.Contains(last(), "old_seller_name") {
+			t.Fatalf("%s displayed the wrong seller: %q", surface, last())
+		}
+	}
+	assertSeller("group notice")
+	showMarketplaceListings(bot, msg.Chat.ID, "交易行")
+	assertSeller("listing")
+	handleMarketplaceDetail(bot, msg.Chat.ID, fmt.Sprintf("交易行详情 %d", listing.ID))
+	assertSeller("detail")
 	if _, exists := telegram.UserSessions.Load(int64(1)); exists {
 		t.Fatal("completed listing retained pending codes")
 	}

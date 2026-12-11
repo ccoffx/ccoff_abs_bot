@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"ccoff-abs-bot/internal/model"
+	"ccoff-abs-bot/internal/spiritfire"
 	"ccoff-abs-bot/internal/storage"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"gorm.io/driver/sqlite"
@@ -187,5 +188,101 @@ func TestConcurrentSpiritFireNoticeDispatchDoesNotDuplicate(t *testing.T) {
 	firstErr := <-done
 	if err != nil || firstErr != nil || sends.Load() != 1 {
 		t.Fatalf("concurrent dispatch: sends=%d errors=%v/%v", sends.Load(), err, firstErr)
+	}
+}
+
+func TestSpiritFireNoticeUsesOwnerChangedBeforeClaim(t *testing.T) {
+	var captured atomic.Value
+	bot, sends, notice := setupSpiritFireNoticeDelivery(t, func(w http.ResponseWriter, r *http.Request) {
+		captured.Store(r.FormValue("text"))
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":42,"chat":{"id":-100,"type":"supergroup"}}}`)
+	})
+	db := storage.DB
+	if err := db.AutoMigrate(&model.User{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.User{TelegramID: 202, Username: "abs_login", Nickname: "换绑后的昵称"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&notice).Updates(map[string]any{
+		"user_id": -100,
+		"text":    "🔥 异火出世！道友 101 通过异火寻缘获得全服唯一的【测试异火】。",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	changed := false
+	if err := db.Callback().Query().After("gorm:after_query").Register("test:rebind_before_notice_claim", func(tx *gorm.DB) {
+		batch, ok := tx.Statement.Dest.(*[]model.SpiritFireNotice)
+		if changed || !ok || len(*batch) == 0 {
+			return
+		}
+		changed = true
+		tx.AddError(spiritfire.RebindUnsentAnnouncementOwner(db, 101, 202))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatchSpiritFireNotices(bot); err != nil {
+		t.Fatal(err)
+	}
+	sentText, _ := captured.Load().(string)
+	if !changed || sends.Load() != 1 || !strings.Contains(sentText, "换绑后的昵称通过") ||
+		readSpiritFireNotice(t, notice.ID).Status != spiritFireNoticeSent {
+		t.Fatalf("sent a stale notice after rebind: changed=%v sends=%d text=%q", changed, sends.Load(), sentText)
+	}
+}
+
+func TestSpiritFireNoticeRateLimitRetryUsesOwnerReboundDuringSend(t *testing.T) {
+	const nickname = "发送`星河`"
+	var first, second atomic.Value
+	var requests atomic.Int64
+	bot, sends, notice := setupSpiritFireNoticeDelivery(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			first.Store(r.FormValue("text"))
+			if err := storage.DB.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Model(&model.User{}).Where("telegram_id = ?", 101).
+					Updates(map[string]any{"telegram_id": 202, "nickname": nickname}).Error; err != nil {
+					return err
+				}
+				return spiritfire.RebindUnsentAnnouncementOwner(tx, 101, 202)
+			}); err != nil {
+				t.Error(err)
+			}
+			fmt.Fprint(w, `{"ok":false,"error_code":429,"description":"rate limited","parameters":{"retry_after":600}}`)
+			return
+		}
+		second.Store(r.FormValue("text"))
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":42,"chat":{"id":-100,"type":"supergroup"}}}`)
+	})
+	db := storage.DB
+	if err := db.AutoMigrate(&model.User{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.User{TelegramID: 101, Username: "abs_login", Nickname: "原异火得主"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&notice).Updates(map[string]any{
+		"user_id": -100,
+		"text":    "🔥 异火出世！道友 101 通过异火寻缘获得全服唯一的【测试异火】。",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatchSpiritFireNotices(bot); err != nil {
+		t.Fatal(err)
+	}
+	notice = readSpiritFireNotice(t, notice.ID)
+	if notice.Status != spiritFireNoticePending || notice.Attempts != 1 || notice.NextAttemptAt == nil {
+		t.Fatalf("rate-limited notice did not return to pending: %+v", notice)
+	}
+	if err := db.Model(&notice).Update("next_attempt_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatchSpiritFireNotices(bot); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := first.Load().(string)
+	after, _ := second.Load().(string)
+	if sends.Load() != 2 || !strings.Contains(before, "原异火得主通过") ||
+		!strings.Contains(after, nickname+"通过") || readSpiritFireNotice(t, notice.ID).Status != spiritFireNoticeSent {
+		t.Fatalf("retry used stale owner: sends=%d before=%q after=%q", sends.Load(), before, after)
 	}
 }

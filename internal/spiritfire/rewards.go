@@ -3,11 +3,15 @@ package spiritfire
 import (
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/security"
+	"ccoff-abs-bot/internal/storage"
+	"ccoff-abs-bot/internal/textfmt"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -36,9 +40,41 @@ type AwardResult struct {
 	ScrollUsers []int64
 }
 
+const fireAnnouncementPrefix = "🔥 异火出世！道友 "
+
+func fireAnnouncementOwnerPrefix(owner int64) string {
+	return fmt.Sprintf("%s%d 通过", fireAnnouncementPrefix, owner)
+}
+
+// RebindUnsentAnnouncementOwner also updates in-flight notices in case Telegram
+// rejects the current send and the outbox returns them to the pending queue.
+func RebindUnsentAnnouncementOwner(tx *gorm.DB, oldID, newID int64) error {
+	oldPrefix := fireAnnouncementOwnerPrefix(oldID)
+	newPrefix := fireAnnouncementOwnerPrefix(newID)
+	return tx.Model(&model.SpiritFireNotice{}).
+		Where("status IN ? AND text LIKE ?", []string{"pending", "sending"}, oldPrefix+"%").
+		UpdateColumn("text", gorm.Expr("? || substr(text, length(?) + 1)", newPrefix, oldPrefix)).Error
+}
+
+// RenderNoticeText resolves the player when the outbox sends the announcement.
+// Older queued announcements use the same format, while private notices are already complete.
+func RenderNoticeText(db *gorm.DB, text string) string {
+	payload, ok := strings.CutPrefix(text, fireAnnouncementPrefix)
+	if !ok {
+		return text
+	}
+	id, detail, found := strings.Cut(payload, " 通过")
+	owner, err := strconv.ParseInt(id, 10, 64)
+	if !found || err != nil || owner <= 0 {
+		return text
+	}
+	name := textfmt.TelegramNameText(storage.GroupNameIn(db, owner, ""), textfmt.TelegramNameMaxUTF16)
+	return "🔥 异火出世！" + textfmt.Copyable(name) + "通过" + detail
+}
+
 func queueFireAnnouncement(tx *gorm.DB, owner int64, fireName, source string, activityChatID int64) error {
-	text := fmt.Sprintf("🔥 异火出世！道友 %d 通过%s获得全服唯一的【%s】。发送“异火榜”查看归属。", owner, source, fireName)
 	var notices []model.SpiritFireNotice
+	text := fmt.Sprintf("%s%s获得全服唯一的【%s】。发送“异火榜”查看归属。", fireAnnouncementOwnerPrefix(owner), source, fireName)
 	if activityChatID != 0 {
 		notices = append(notices, model.SpiritFireNotice{UserID: activityChatID, Text: text})
 	}

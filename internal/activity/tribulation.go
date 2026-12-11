@@ -202,7 +202,7 @@ func CloseTribulationRound(id uint, now time.Time) (bool, error) {
 			// 避雷属于实际参与的 Telegram 身份。途中注销或换绑不会
 			// 令该玩家应得的奖励阻塞整局；仅恢复普通钱包，不恢复 ABS 账号。
 			if reward > 0 {
-				if _, _, err := storage.EnsureUserWalletInTx(tx, &tgbotapi.User{ID: entry.UserID, FirstName: entry.UserName}); err != nil {
+				if err := storage.EnsureUserWalletFromSnapshotInTx(tx, entry.UserID, entry.UserName); err != nil {
 					return err
 				}
 			}

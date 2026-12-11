@@ -56,7 +56,8 @@ func nicknameButton(label, action string) tgbotapi.InlineKeyboardButton {
 	return tgbotapi.NewInlineKeyboardButtonData(label, nicknamePrefix+action)
 }
 
-func openNickname(bot *tgbotapi.BotAPI, userID int64, action string) {
+func openNickname(bot *tgbotapi.BotAPI, telegramUser *tgbotapi.User, action string) {
+	userID := telegramUser.ID
 	if session := telegram.FindSession(userID); session != nil {
 		switch session.GetStep() {
 		case "IDLE", nicknameInput, nicknameConfirm:
@@ -71,6 +72,7 @@ func openNickname(bot *tgbotapi.BotAPI, userID int64, action string) {
 		nicknameError(bot, userID, err)
 		return
 	}
+	storage.RefreshUserDisplayName(&user, telegramUser)
 	switch action {
 	case "edit":
 		telegram.GetSession(userID).SetStep(nicknameInput)
@@ -136,7 +138,7 @@ func handleNicknameMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session 
 		return true
 	}
 	if step == "IDLE" && strings.TrimSpace(msg.Text) == nicknameCommand {
-		openNickname(bot, msg.From.ID, "home")
+		openNickname(bot, msg.From, "home")
 		return true
 	}
 	return false
@@ -155,7 +157,7 @@ func handleNicknameCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bo
 	switch action {
 	case "home", "edit", "reset":
 		telegram.AnswerCallback(bot, cb.ID, "")
-		openNickname(bot, userID, action)
+		openNickname(bot, cb.From, action)
 	case "ok", "cancel":
 		session := telegram.FindSession(userID)
 		if nonce == "" || session == nil || session.GetStep() != nicknameConfirm || nonce != session.GetTemp("nickname_nonce") {

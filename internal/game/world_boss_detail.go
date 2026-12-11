@@ -37,7 +37,7 @@ func handleWorldBossDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		return tx.Where("boss_id = ? AND user_id = ?", event.BossID, msg.From.ID).First(&participant).Error
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		if status, found, statusErr := activityEntryStatus(activityEntryBoss, event.BossID, msg.From.ID); statusErr == nil && found {
+		if status, found, statusErr := activityEntryStatus(activityEntryBoss, event.BossID, msg.From.ID, msg.From); statusErr == nil && found {
 			telegram.ReplyTextToMessage(bot, msg, status)
 			return
 		}
@@ -50,11 +50,7 @@ func handleWorldBossDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		return
 	}
 
-	name := participant.UserName
-	if name == "" {
-		name = textfmt.GetTelegramDisplayName(msg.From)
-	}
-	name = storage.GroupNameIn(storage.DB, msg.From.ID, name)
+	name := storage.GroupNameWithFallback(msg.From, participant.UserName)
 	baseline := "旧记录未保存日基线"
 	if participant.ListeningSnapshot.BaselineDay != "" {
 		baseline = fmt.Sprintf("%s，%.2f 小时", participant.ListeningSnapshot.BaselineDay, participant.ListeningSnapshot.BaselineSeconds/3600)

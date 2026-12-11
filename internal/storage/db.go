@@ -31,11 +31,15 @@ var sqliteWriteTransactionMu sync.Mutex
 // RetrySQLiteTransaction restarts the full transaction with a fresh snapshot on lock contention.
 // The callback must not perform side effects outside the transaction.
 func RetrySQLiteTransaction(db *gorm.DB, fn func(*gorm.DB) error) error {
-	const attempts = 8
+	return RetrySQLiteBusy(8, func() error { return runSQLiteWriteTransaction(db, fn) })
+}
+
+// RetrySQLiteBusy retries an operation on SQLite lock contention.
+func RetrySQLiteBusy(attempts int, fn func() error) error {
 	for attempt := 0; ; attempt++ {
-		err := runSQLiteWriteTransaction(db, fn)
+		err := fn()
 		var sqliteErr sqlite3.Error
-		if err == nil || attempt == attempts-1 || !errors.As(err, &sqliteErr) ||
+		if err == nil || attempt+1 >= attempts || !errors.As(err, &sqliteErr) ||
 			(sqliteErr.Code != sqlite3.ErrBusy && sqliteErr.Code != sqlite3.ErrLocked) {
 			return err
 		}

@@ -126,7 +126,7 @@ func definite(err error) bool {
 	}
 	return false
 }
-func Dispatch(bot *tgbotapi.BotAPI) {
+func Dispatch(bot *tgbotapi.BotAPI, renderText func(model.AnnouncementDelivery) (string, error)) {
 	dispatchMu.Lock()
 	defer dispatchMu.Unlock()
 	var rows []model.AnnouncementDelivery
@@ -136,7 +136,7 @@ func Dispatch(bot *tgbotapi.BotAPI) {
 	}
 	for _, d := range rows {
 		if d.Attempts < 3 {
-			deliver(bot, &d)
+			deliver(bot, &d, renderText)
 		}
 	}
 	var reminders []model.AnnouncementDelivery
@@ -147,7 +147,7 @@ func Dispatch(bot *tgbotapi.BotAPI) {
 		remind(bot, &d)
 	}
 }
-func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery) {
+func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText func(model.AnnouncementDelivery) (string, error)) {
 	if d.Kind == "lottery_intro" {
 		parts := strings.Split(d.Key, ":")
 		if len(parts) != 3 {
@@ -185,6 +185,15 @@ func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery) {
 	}
 	d.State = "sending"
 	d.Attempts++
+	text := d.Text
+	if renderText != nil {
+		var err error
+		text, err = renderText(*d)
+		if err != nil {
+			fail(bot, d, err, true)
+			return
+		}
+	}
 	if d.Kind == "registration_closed" {
 		d.MarkupJSON = `{"inline_keyboard":[]}`
 	}
@@ -234,14 +243,14 @@ func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery) {
 	var msg tgbotapi.Message
 	var err error
 	if d.ParentKey != "" {
-		edit := tgbotapi.NewEditMessageText(d.TargetChatID, d.MessageID, d.Text)
+		edit := tgbotapi.NewEditMessageText(d.TargetChatID, d.MessageID, text)
 		edit.ReplyMarkup = &markup
 		msg, err = bot.Send(telegram.PrepareCopyable(edit))
 		if err != nil && strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
 			err = nil
 		}
 	} else {
-		send := tgbotapi.NewMessage(d.TargetChatID, d.Text)
+		send := tgbotapi.NewMessage(d.TargetChatID, text)
 		if d.MarkupJSON != "" {
 			send.ReplyMarkup = markup
 		}

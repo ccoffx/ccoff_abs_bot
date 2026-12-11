@@ -41,6 +41,12 @@ func TestWorldBossDetailShowsParticipantOutsideTopTen(t *testing.T) {
 			if status == "settled" && (!strings.Contains(reply, "最终结算有效听书") || !strings.Contains(reply, "结算奖励：积分 +<code>5</code>，贡献 +<code>2</code>，声望 +<code>1</code>")) {
 				t.Fatalf("missing final personal result: %s", reply)
 			}
+			contributionMust(t, storage.DB.Model(&model.User{}).Where("telegram_id = ?", 12).Update("display_name", "@old_name").Error)
+			msg.From.UserName = "new_name"
+			HandleWorldBossCommand(bot, msg, "Boss明细")
+			if reply := replies(); !strings.Contains(reply, `道友：<a href="tg://user?id=12">@new_name</a>`) || strings.Contains(reply, "@old_name") {
+				t.Fatalf("detail did not prefer the name in the incoming message: %s", reply)
+			}
 		})
 	}
 }

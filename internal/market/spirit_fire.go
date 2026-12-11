@@ -64,7 +64,7 @@ func handleSpiritFireListingCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 		return true
 	}
 	telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("🔥 异火已锁定并上架，商品 #%d，单价%d积分，48小时有效。可用“下架商品 %d”取消。", listing.ID, price, listing.ID))
-	notifyMarketplaceListingCreated(bot, listing.ID, spiritfire.ListingType, listing.Name, price, 1, listing.SellerName)
+	notifyMarketplaceListingCreated(bot, listing.ID, 1)
 	return true
 }
 func createSpiritFireListing(db *gorm.DB, user int64, name string, id uint, price int, now time.Time) (model.MarketplaceListing, error) {
@@ -103,6 +103,7 @@ func insertSpiritFireListing(tx *gorm.DB, user int64, name string, fire model.Sp
 	if err := tx.Where("telegram_id = ?", user).First(&account).Error; err != nil {
 		return model.MarketplaceListing{}, err
 	}
+	storage.RefreshUserDisplayNameInTx(tx, &account, name)
 	listing := model.MarketplaceListing{SellerID: user, SellerName: marketplaceStoredSellerName(name), Name: fire.Name, ItemName: fire.Name, ListingType: spiritfire.ListingType, Price: price, Status: marketplaceStatusActive, ExpiresAt: marketplaceListingExpiresAtPtr(now)}
 	if err := createMarketplaceListingInTx(tx, &listing); err != nil {
 		return listing, err

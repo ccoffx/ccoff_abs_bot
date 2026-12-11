@@ -1344,7 +1344,7 @@ func worldBossTopParticipants(bossID string, limit int) ([]model.WorldBossPartic
 	if err := query.Find(&participants).Error; err != nil {
 		return nil, err
 	}
-	names := storage.LoadGroupNicknames(storage.DB, participants, func(participant model.WorldBossParticipant) int64 { return participant.UserID })
+	names := storage.LoadGroupNames(storage.DB, participants, func(participant model.WorldBossParticipant) int64 { return participant.UserID })
 	for index := range participants {
 		participant := &participants[index]
 		participant.UserName = names.Or(participant.UserID, participant.UserName)

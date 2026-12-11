@@ -3,6 +3,7 @@ package account
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,7 +12,9 @@ import (
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/security"
+	"ccoff-abs-bot/internal/spiritfire"
 	"ccoff-abs-bot/internal/storage"
+	"ccoff-abs-bot/internal/textfmt"
 )
 
 func auditAccountSetup(t *testing.T) model.User {
@@ -143,6 +146,9 @@ func TestAuditUnbindWalletMustNotBlockRebind(t *testing.T) {
 
 func TestRebindMigratesRelatedAssetsAndEncryptedReward(t *testing.T) {
 	u := auditAccountSetup(t)
+	if err := storage.DB.Model(&u).Updates(map[string]any{"display_name": "old_telegram", "nickname": "群内昵称"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	config.AppConfig.SecurityPepper = "rebind-regression-pepper"
 	for _, asset := range rebindAssetModels {
 		if err := storage.DB.AutoMigrate(asset.value); err != nil {
@@ -152,9 +158,18 @@ func TestRebindMigratesRelatedAssetsAndEncryptedReward(t *testing.T) {
 	if err := storage.DB.Exec(`CREATE UNIQUE INDEX test_inventory_unique ON inventories(user_id,item_name) WHERE deleted_at IS NULL`).Error; err != nil {
 		t.Fatal(err)
 	}
-	ghost := model.User{TelegramID: 202, Username: "ghost_tg_202", Points: 25}
+	ghost := model.User{TelegramID: 202, Username: "ghost_tg_202", DisplayName: "new_telegram", Points: 25}
 	winner := model.LotteryWinner{ActivityID: 12, UserID: 101}
 	plot := model.GardenPlot{UserID: 101, PlotNo: 1}
+	fireNoticeText := "🔥 异火出世！道友 101 通过异火寻缘获得全服唯一的【测试异火】。发送“异火榜”查看归属。"
+	pendingFireNotice := model.SpiritFireNotice{UserID: -100, Text: fireNoticeText, Status: "pending"}
+	sentFireNotice := model.SpiritFireNotice{UserID: -100, Text: fireNoticeText, Status: "sent"}
+	treasureRound := model.TreasureRound{ChatID: -100, FireOwnerID: 101}
+	for _, row := range []any{&pendingFireNotice, &sentFireNotice, &treasureRound} {
+		if err := storage.DB.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	exchangeEncrypted, err := security.EncryptSecretReceipt("exchange-code", "EXC-pending", "test-code")
 	if err != nil {
 		t.Fatal(err)
@@ -192,6 +207,19 @@ func TestRebindMigratesRelatedAssetsAndEncryptedReward(t *testing.T) {
 	if err := storage.DB.First(&rebound, u.ID).Error; err != nil || rebound.TelegramID != 202 || rebound.Points != 125 || rebound.AccountType != storage.AccountTypeTrial {
 		t.Fatalf("bad merged account: %+v %v", rebound, err)
 	}
+	if rebound.DisplayName != ghost.DisplayName || rebound.Nickname != "群内昵称" {
+		t.Fatalf("rebind selected the wrong display name or nickname: %+v", rebound)
+	}
+	if err := storage.DB.First(&treasureRound, treasureRound.ID).Error; err != nil || treasureRound.FireOwnerID != 202 {
+		t.Fatalf("treasure announcement still links to the old Telegram owner: %+v %v", treasureRound, err)
+	}
+	if err := storage.DB.First(&pendingFireNotice, pendingFireNotice.ID).Error; err != nil ||
+		!strings.Contains(spiritfire.RenderNoticeText(storage.DB, pendingFireNotice.Text), textfmt.Copyable("群内昵称")+"通过") {
+		t.Fatalf("pending fire announcement did not follow the rebound player: %+v %v", pendingFireNotice, err)
+	}
+	if err := storage.DB.First(&sentFireNotice, sentFireNotice.ID).Error; err != nil || sentFireNotice.Text != fireNoticeText {
+		t.Fatalf("sent fire announcement was changed: %+v %v", sentFireNotice, err)
+	}
 	var inv model.Inventory
 	if err := storage.DB.First(&inv, "user_id = ?", 202).Error; err != nil || inv.Quantity != 12 {
 		t.Fatalf("inventory lost: %+v %v", inv, err)
@@ -221,6 +249,46 @@ func TestRebindMigratesRelatedAssetsAndEncryptedReward(t *testing.T) {
 	}
 	if plain, err := security.DecryptSecretReceipt("exchange-code", exchangeReceipt.ID, exchangeReceipt.ReplyEncrypted); err != nil || plain != "test-code" {
 		t.Fatalf("pending exchange lost during rebind: %q %v", plain, err)
+	}
+}
+
+func TestCrossTelegramRebindPreservesRecipientNicknameAndFeeHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, sourceName, recipientName, wantName string
+	}{
+		{"recipient nickname", "", "已付费的昵称", "已付费的昵称"},
+		{"both named", "原档案昵称", "接收方昵称", "接收方昵称"},
+		{"recipient reset", "", "", ""},
+		{"source nickname", "原档案昵称", "", "原档案昵称"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := auditAccountSetup(t)
+			if tc.sourceName != "" {
+				if err := storage.DB.Model(&source).Updates(map[string]any{
+					"nickname": tc.sourceName, "nickname_changed": true, "nickname_version": 1,
+				}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			wallet := model.User{TelegramID: 202, Username: "ghost_tg_202", Nickname: tc.recipientName,
+				NicknameChanged: true, NicknameVersion: 4, Points: 25}
+			if err := storage.DB.Create(&wallet).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := RebindLocalUserWithAudit(wallet.TelegramID, source.ID, source.AbsUserID); err != nil {
+				t.Fatal(err)
+			}
+			var rebound model.User
+			if err := storage.DB.First(&rebound, source.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			price, err := storage.NicknameQuote(rebound, "下一个昵称")
+			if rebound.TelegramID != wallet.TelegramID || rebound.Nickname != tc.wantName ||
+				!rebound.NicknameChanged || rebound.NicknameVersion != wallet.NicknameVersion ||
+				price != storage.NicknameChangePrice || err != nil {
+				t.Fatalf("nickname or fee history lost: %+v price=%d err=%v", rebound, price, err)
+			}
+		})
 	}
 }
 

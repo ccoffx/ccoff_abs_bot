@@ -61,7 +61,12 @@ func registerIncomingGroupMessageForDeletion(msg *tgbotapi.Message, delay time.D
 }
 
 func SendAutoDelete(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable) (tgbotapi.Message, error) {
-	sentMsg, err := bot.Send(PrepareCopyable(chattable))
+	return SendAutoDeleteLiteral(bot, PrepareCopyable(chattable))
+}
+
+// SendAutoDeleteLiteral sends a prepared message without interpreting its text as copyable markup.
+func SendAutoDeleteLiteral(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable) (tgbotapi.Message, error) {
+	sentMsg, err := bot.Send(chattable)
 	if err == nil && sentMsg.Chat.ID < 0 {
 		registerAutoDeleteMessage(sentMsg.Chat.ID, sentMsg.MessageID, botMessageAutoDeleteDelay)
 	}
@@ -99,6 +104,12 @@ func EnqueueNoAutoDelete(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable, kin
 func SendPlainText(bot *tgbotapi.BotAPI, chatID int64, text string) {
 	msg := tgbotapi.NewMessage(chatID, text)
 	if _, err := SendAutoDelete(bot, msg); err != nil {
+		log.Printf("发送 Telegram 文本消息失败: %s", textfmt.FormatTelegramSendError(err))
+	}
+}
+
+func SendLiteralText(bot *tgbotapi.BotAPI, chatID int64, text string) {
+	if _, err := SendAutoDeleteLiteral(bot, tgbotapi.NewMessage(chatID, text)); err != nil {
 		log.Printf("发送 Telegram 文本消息失败: %s", textfmt.FormatTelegramSendError(err))
 	}
 }

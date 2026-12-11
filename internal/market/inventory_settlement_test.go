@@ -2,6 +2,8 @@ package market
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"ccoff-abs-bot/internal/model"
@@ -37,9 +39,82 @@ func inventorySettlementQuantity(t *testing.T, user int64) int {
 	return quantity
 }
 
+func TestSellerOrderListDistinguishesBuyersWithSameNickname(t *testing.T) {
+	id := setupInventorySettlement(t)
+	if err := storage.DB.Model(&model.User{}).Where("telegram_id IN ?", []int64{2, 3}).Update("nickname", "同名买家").Error; err != nil {
+		t.Fatal(err)
+	}
+	orders := make(map[int64]uint)
+	for _, buyer := range []int64{2, 3} {
+		result, err := purchaseMarketplaceListing(buyer, id, 1, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		orders[buyer] = result.PurchaseIDs[0]
+	}
+	bot, msg, last := newMarketplacePricingBot(t)
+	handleMarketplaceListingOrders(bot, msg, fmt.Sprintf("交易行订单 %d", id))
+	text := last()
+	for buyer, order := range orders {
+		_, block, found := strings.Cut(text, fmt.Sprintf("订单 #%d｜", order))
+		block, _, _ = strings.Cut(block, "\n\n")
+		if !found || !strings.Contains(block, "买家：同名买家") || !strings.Contains(block, fmt.Sprintf("买家 TG ID：%d", buyer)) {
+			t.Fatalf("seller cannot match buyer %d to order %d: %s", buyer, order, text)
+		}
+	}
+}
+
+func TestMarketplacePurchaseRefreshesBuyerNameForNoticeAndOrders(t *testing.T) {
+	id := setupInventorySettlement(t)
+	if err := storage.DB.Model(&model.User{}).Where("telegram_id = ?", 2).Update("display_name", "old_buyer").Error; err != nil {
+		t.Fatal(err)
+	}
+	bot, msg, last := newMarketplacePricingBot(t)
+	msg.From.ID, msg.From.UserName, msg.Chat.ID = 2, "new_buyer", 2
+	executeMarketplaceBuy(bot, msg, id, 1)
+	if got := last(); !strings.Contains(got, "买家：new_buyer（Telegram ID：2）") || strings.Contains(got, "old_buyer") {
+		t.Fatalf("seller notice showed the wrong buyer: %s", got)
+	}
+
+	msg.From.ID, msg.Chat.ID = 1, 1
+	handleMarketplaceListingOrders(bot, msg, fmt.Sprintf("交易行订单 %d", id))
+	if got := last(); !strings.Contains(got, "买家：new_buyer") ||
+		!strings.Contains(got, "买家 TG ID：2") || strings.Contains(got, "old_buyer") {
+		t.Fatalf("seller order list showed the wrong buyer: %s", got)
+	}
+}
+
+func TestMarketplaceSellerNoticeAndOrdersPreserveBackticksInNicknames(t *testing.T) {
+	id := setupInventorySettlement(t)
+	buyerName := "发送" + "`星河`"
+	sellerName := "例如" + "`天河`"
+	for userID, nickname := range map[int64]string{1: sellerName, 2: buyerName} {
+		var user model.User
+		if err := storage.DB.Where("telegram_id = ?", userID).Take(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.ApplyNickname(storage.DB, userID, user.ID, user.NicknameVersion, nickname, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bot, msg, last := newMarketplacePricingBot(t)
+	msg.From.ID, msg.Chat.ID = 2, 2
+	executeMarketplaceBuy(bot, msg, id, 1)
+	if got := last(); !strings.Contains(got, "买家："+buyerName+"（Telegram ID：2）") {
+		t.Fatalf("seller notice lost nickname characters: %q", got)
+	}
+
+	msg.From.ID, msg.Chat.ID = 1, 1
+	handleMarketplaceListingOrders(bot, msg, fmt.Sprintf("交易行订单 %d", id))
+	if got := last(); !strings.Contains(got, "买家："+buyerName+"｜卖家："+sellerName) {
+		t.Fatalf("order list lost nickname characters: %q", got)
+	}
+}
+
 func TestInventoryPurchaseAndCloseConserveStockAndPoints(t *testing.T) {
 	id := setupInventorySettlement(t)
-	result, err := purchaseMarketplaceListing(2, id, 2)
+	result, err := purchaseMarketplaceListing(2, id, 2, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +161,7 @@ func TestInventorySettlementRejectsMissingOrInconsistentItem(t *testing.T) {
 			if err := storage.DB.Model(&model.MarketplaceListing{}).Where("id = ?", id).Update("item_name", itemName).Error; err != nil {
 				t.Fatal(err)
 			}
-			if _, err := purchaseMarketplaceListing(2, id, 1); !errors.Is(err, storage.ErrInvalidMarketplaceListing) {
+			if _, err := purchaseMarketplaceListing(2, id, 1, ""); !errors.Is(err, storage.ErrInvalidMarketplaceListing) {
 				t.Fatalf("invalid asset was purchased: %v", err)
 			}
 			if _, err := closeMarketplaceListingInTx(storage.DB, 1, id); !errors.Is(err, storage.ErrInvalidMarketplaceListing) {
@@ -113,7 +188,7 @@ func TestInventorySettlementRejectsMissingOrInconsistentItem(t *testing.T) {
 func TestMarketplacePurchaseRejectsNonpositiveQuantity(t *testing.T) {
 	id := setupInventorySettlement(t)
 	for _, quantity := range []int{0, -1} {
-		if _, err := purchaseMarketplaceListing(2, id, quantity); !errors.Is(err, storage.ErrInvalidMarketplaceListing) {
+		if _, err := purchaseMarketplaceListing(2, id, quantity, ""); !errors.Is(err, storage.ErrInvalidMarketplaceListing) {
 			t.Fatalf("invalid quantity %d became a purchase: %v", quantity, err)
 		}
 	}

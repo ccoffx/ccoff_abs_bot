@@ -13,6 +13,7 @@ import (
 	"ccoff-abs-bot/internal/textfmt"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -70,22 +71,34 @@ func dispatchSpiritFireNotices(bot *tgbotapi.BotAPI) error {
 		return err
 	}
 	var notices []model.SpiritFireNotice
-	if err := storage.DB.Where("status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", spiritFireNoticePending, now).Order("id").Limit(50).Find(&notices).Error; err != nil {
+	if err := storage.DB.Select("id", "attempts").Where("status = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", spiritFireNoticePending, now).Order("id").Limit(50).Find(&notices).Error; err != nil {
 		return err
 	}
 	for _, n := range notices {
 		started := time.Now()
-		claim := storage.DB.Model(&model.SpiritFireNotice{}).
-			Where("id = ? AND status = ? AND attempts = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", n.ID, spiritFireNoticePending, n.Attempts, started).
-			Updates(map[string]any{"status": spiritFireNoticeSending, "sending_at": started, "next_attempt_at": nil, "attempts": gorm.Expr("attempts + 1")})
-		if claim.Error != nil {
-			return claim.Error
+		var claimed model.SpiritFireNotice
+		var text string
+		if err := storage.DB.Transaction(func(tx *gorm.DB) error {
+			claim := tx.Model(&claimed).Clauses(clause.Returning{}).
+				Where("id = ? AND status = ? AND attempts = ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", n.ID, spiritFireNoticePending, n.Attempts, started).
+				Updates(map[string]any{"status": spiritFireNoticeSending, "sending_at": started, "next_attempt_at": nil, "attempts": gorm.Expr("attempts + 1")})
+			if claim.Error != nil {
+				return claim.Error
+			}
+			if claim.RowsAffected != 0 {
+				// Resolve the owner in the same transaction as the claim so a rebind
+				// cannot change the profile between reading the notice and its owner.
+				text = spiritfire.RenderNoticeText(tx, claimed.Text)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		if claim.RowsAffected == 0 {
+		if claimed.ID == 0 {
 			continue
 		}
-		_, sendErr := telegram.SendNoAutoDelete(bot, tgbotapi.NewMessage(n.UserID, n.Text))
-		status, next := spiritFireNoticeResult(sendErr, n.Attempts+1, time.Now())
+		_, sendErr := telegram.SendNoAutoDelete(bot, tgbotapi.NewMessage(claimed.UserID, text))
+		status, next := spiritFireNoticeResult(sendErr, claimed.Attempts, time.Now())
 		if sendErr != nil {
 			log.Printf("异火通知发送未完成: notice=%d status=%s err=%s", n.ID, status, textfmt.FormatTelegramSendError(sendErr))
 		}

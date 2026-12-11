@@ -776,7 +776,8 @@ func deliverSectLotteryWinner(bot *tgbotapi.BotAPI, winner model.SectLotteryWinn
 	})
 	if err != nil {
 		log.Printf("sect lottery delivery status write failed: lottery=%d winner=%d user=%d err=%s", winner.LotteryID, winner.ID, winner.UserID, textfmt.FormatPlainError(err))
-		telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("Sect lottery #%d user %d has received the private secret, but delivery status write failed. Please verify before resending.", winner.LotteryID, winner.UserID))
+		name := textfmt.TelegramNameCopyable(storage.GroupNameIn(storage.DB, winner.UserID, winner.UserName), textfmt.TelegramNameMaxUTF16)
+		telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ 宗门抽奖 #%d 的卡密已私聊发送给 %s，但送达状态写入失败。请先核对再重发。\nTG ID：%d", winner.LotteryID, name, winner.UserID))
 		return false
 	}
 	return true
@@ -928,9 +929,10 @@ func handleSectLotteryDetailCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 	}
 	if len(winners) > 0 {
 		b.WriteString("\n中奖记录：\n")
-		names := storage.LoadGroupNicknames(storage.DB, winners, func(winner model.SectLotteryWinner) int64 { return winner.UserID })
+		names := storage.LoadGroupNames(storage.DB, winners, func(winner model.SectLotteryWinner) int64 { return winner.UserID })
 		for _, w := range winners {
-			b.WriteString(fmt.Sprintf("- %s(%d) 状态:%s\n", names.Or(w.UserID, textfmt.LotteryDisplayText(w.UserName, 40, "-")), w.UserID, sectLotteryWinnerStatusText(w.Status)))
+			name := textfmt.TelegramNameCopyable(names.Or(w.UserID, w.UserName), 40)
+			b.WriteString(fmt.Sprintf("- %s（TG ID：%d） 状态:%s\n", name, w.UserID, sectLotteryWinnerStatusText(w.Status)))
 		}
 	}
 	telegram.SendLongPlainText(bot, msg.Chat.ID, strings.TrimSpace(b.String()))
@@ -1159,9 +1161,10 @@ func sectLotteryCreatorSummaryText(lot model.SectLottery, winners []model.SectLo
 		return b.String()
 	}
 	b.WriteString("\n\n中奖名单：\n")
+	names := storage.LoadGroupNames(storage.DB, winners, func(winner model.SectLotteryWinner) int64 { return winner.UserID })
 	for i, winner := range winners {
-		name := textfmt.LotteryDisplayText(winner.UserName, 40, "-")
-		b.WriteString(fmt.Sprintf("%d. %s(%d) - %s\n", i+1, name, winner.UserID, sectLotteryWinnerStatusText(winner.Status)))
+		name := textfmt.TelegramNameCopyable(names.Or(winner.UserID, winner.UserName), 40)
+		b.WriteString(fmt.Sprintf("%d. %s（TG ID：%d） - %s\n", i+1, name, winner.UserID, sectLotteryWinnerStatusText(winner.Status)))
 	}
 	b.WriteString("\n卡密已仅私聊发送给中奖者，摘要不展示卡密明文。")
 	return strings.TrimSpace(b.String())

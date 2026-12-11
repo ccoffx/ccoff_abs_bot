@@ -139,7 +139,7 @@ func TestActivityEntryReturnsBeforeABSAndDeduplicatesPendingAndJoined(t *testing
 					t.Fatal("pending request increased Boss participant count")
 				}
 			}
-			status, found, err := activityEntryStatus(kind, eventID, userID)
+			status, found, err := activityEntryStatus(kind, eventID, userID, nil)
 			contributionMust(t, err)
 			if !found || !strings.Contains(status, "尚未正式入场") {
 				t.Fatal("pending entry was not queryable")
@@ -193,6 +193,28 @@ func TestActivityEntryReturnsBeforeABSAndDeduplicatesPendingAndJoined(t *testing
 	}
 }
 
+func TestPendingBossEntryPrefersSignupNameOverOlderCache(t *testing.T) {
+	eventID, userID, _, _ := entryTestFixture(t, activityEntryBoss)
+	user := storage.DB.Model(&model.User{}).Where("telegram_id = ?", userID)
+	contributionMust(t, user.Update("display_name", "旧缓存名字").Error)
+	request := model.ActivityEntryRequest{Kind: activityEntryBoss, EventID: eventID, UserID: userID, UserName: "@new_name", Status: "pending"}
+	contributionMust(t, storage.DB.Create(&request).Error)
+
+	assertName := func(want string, viewer *tgbotapi.User) {
+		t.Helper()
+		status, found, err := activityEntryStatus(activityEntryBoss, eventID, userID, viewer)
+		if err != nil || !found || !strings.Contains(status, want) || strings.Contains(status, "旧缓存名字") {
+			t.Fatalf("wrong pending entry name: found=%v status=%q err=%v", found, status, err)
+		}
+	}
+	assertName("@new_name", nil)
+	assertName("@new_name", &tgbotapi.User{ID: 1234, UserName: "other_viewer"})
+	viewer := &tgbotapi.User{ID: userID, UserName: "newer_name"}
+	assertName("@newer_name", viewer)
+	contributionMust(t, user.Update("nickname", "当前群内昵称").Error)
+	assertName("当前群内昵称", viewer)
+}
+
 func TestActivityEntryCommitsWhileTelegramReceiptIsBlocked(t *testing.T) {
 	eventID, userID, _, submit := entryTestFixture(t, activityEntryBoss)
 	bossEvidenceServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -244,8 +266,9 @@ func TestActivityEntryCommitsWhileTelegramReceiptIsBlocked(t *testing.T) {
 func TestActivityEntryResultSurvivesDeletedGroupCommand(t *testing.T) {
 	eventID, userID, _, _ := entryTestFixture(t, activityEntryBoss)
 	request := model.ActivityEntryRequest{Kind: activityEntryBoss, EventID: eventID, UserID: userID, AbsUserID: "abs2", Status: "joined", Generation: 1,
-		ChatID: -100, MessageID: 42, ResultText: "✅ 道友：`入场道友` 已加入世界Boss讨伐。"}
+		ChatID: -100, MessageID: 42, ResultText: "✅ 已加入世界Boss讨伐。\n\n道友：`旧称呼`\nBoss：测试 Boss"}
 	contributionMust(t, storage.DB.Create(&request).Error)
+	contributionMust(t, storage.DB.Model(&model.User{}).Where("telegram_id = ?", userID).Update("nickname", "入场道友").Error)
 	var delivered atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -254,7 +277,8 @@ func TestActivityEntryResultSurvivesDeletedGroupCommand(t *testing.T) {
 			return
 		}
 		_ = r.ParseForm()
-		if r.Form.Get("reply_to_message_id") != "42" || r.Form.Get("allow_sending_without_reply") != "true" {
+		if r.Form.Get("reply_to_message_id") != "42" || r.Form.Get("allow_sending_without_reply") != "true" ||
+			!strings.Contains(r.Form.Get("text"), "道友：`入场道友`\nBoss：测试 Boss") {
 			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: message to be replied not found"}`)
 			return
 		}

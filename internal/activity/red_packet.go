@@ -331,19 +331,20 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		userName = msg.From.FirstName
 	}
 	snapshotName := textfmt.EscapeMarkdown(userName)
-	safeName := textfmt.TelegramNameHTML(userID, textfmt.GetTelegramDisplayName(msg.From))
+	displayName := textfmt.GetTelegramDisplayName(msg.From)
 
 	var u model.User
 	if walletUser, _, err := storage.EnsureUserWallet(msg.From); err != nil {
 		log.Printf("❌ 创建幽灵钱包失败: user=%d err=%s", userID, textfmt.FormatPlainError(err))
+		safeName := textfmt.TelegramNameHTML(userID, (model.User{TelegramID: userID, DisplayName: displayName}).GroupDisplayLabel())
 		telegram.ReplyHTML(bot, chatID, fmt.Sprintf("❌ %s 钱包初始化失败，请稍后重试。", safeName))
 		return
 	} else {
 		u = walletUser
 	}
-	if u.Nickname != "" {
-		safeName = textfmt.TelegramNameHTML(userID, u.Nickname)
-	}
+	profile := u
+	profile.DisplayName = displayName
+	safeName := textfmt.TelegramNameHTML(userID, profile.GroupDisplayLabel())
 
 	prefix := "HB-"
 	actionWord := "抢到"
@@ -428,7 +429,7 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 
 		senderName := textfmt.TelegramNameHTML(packet.SenderID, storage.GroupNameIn(storage.DB, packet.SenderID, textfmt.UnescapeMarkdown(packet.SenderName)))
 		summary := fmt.Sprintf("\n\n%s\n\n🧧 %s: %s\n💰 总积分: %d\n📦 总份数: %d\n\n<b>📊 气运争夺风云榜：</b>\n", title, senderTitle, senderName, packet.TotalPoints, packet.Count)
-		names := storage.LoadGroupNicknames(storage.DB, grabs, func(grab model.RedPacketGrab) int64 { return grab.UserID })
+		names := storage.LoadGroupNames(storage.DB, grabs, func(grab model.RedPacketGrab) int64 { return grab.UserID })
 		grabLabel := func(grab model.RedPacketGrab) string {
 			return textfmt.TelegramNameHTML(grab.UserID, names.Or(grab.UserID, textfmt.UnescapeMarkdown(grab.GrabberName)))
 		}

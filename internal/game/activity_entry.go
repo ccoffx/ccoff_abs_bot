@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -173,7 +174,7 @@ func enqueueActivityEntryResult(bot *tgbotapi.BotAPI, r model.ActivityEntryReque
 		if claim.Error != nil || claim.RowsAffected != 1 {
 			return
 		}
-		if err := sendActivityEntryMessage(bot, r, r.ResultText); err != nil {
+		if err := sendActivityEntryMessage(bot, r, renderActivityEntryResult(r)); err != nil {
 			log.Printf("活动入场结果发送失败: request=%d err=%s", r.ID, textfmt.FormatTelegramSendError(err))
 			return
 		}
@@ -181,6 +182,20 @@ func enqueueActivityEntryResult(bot *tgbotapi.BotAPI, r model.ActivityEntryReque
 			log.Printf("活动入场通知确认失败: request=%d err=%s", r.ID, textfmt.FormatPlainError(err))
 		}
 	}, false)
+}
+
+func renderActivityEntryResult(r model.ActivityEntryRequest) string {
+	label := "\n\n道友："
+	if strings.HasPrefix(r.ResultText, "❌ 道友：") {
+		label = "❌ 道友："
+	}
+	prefix, nameLine, found := strings.Cut(r.ResultText, label)
+	_, details, complete := strings.Cut(nameLine, "\n")
+	if !found || !complete {
+		return r.ResultText
+	}
+	name := storage.GroupNameIn(storage.DB, r.UserID, r.UserName)
+	return prefix + label + textfmt.Copyable(name) + "\n" + details
 }
 
 func submitActivityEntry(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, request model.ActivityEntryRequest) {
@@ -195,6 +210,7 @@ func submitActivityEntry(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, request mo
 		if err := validateActivityEntryTx(tx, request, time.Now()); err != nil {
 			return err
 		}
+		storage.RefreshUserDisplayNameInTx(tx, &model.User{TelegramID: request.UserID}, request.UserName)
 		var saved model.ActivityEntryRequest
 		err := tx.Where("kind = ? AND event_id = ? AND user_id = ?", request.Kind, request.EventID, request.UserID).First(&saved).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -383,7 +399,7 @@ func failActivityEntry(r model.ActivityEntryRequest, cause error) {
 	}
 }
 
-func activityEntryStatus(kind, eventID string, userID int64) (string, bool, error) {
+func activityEntryStatus(kind, eventID string, userID int64, viewer *tgbotapi.User) (string, bool, error) {
 	var r model.ActivityEntryRequest
 	err := storage.DB.Where("kind = ? AND event_id = ? AND user_id = ?", kind, eventID, userID).First(&r).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -393,9 +409,14 @@ func activityEntryStatus(kind, eventID string, userID int64) (string, bool, erro
 		return "", false, err
 	}
 	if r.Status == "pending" {
-		return "⏳ 道友：" + textfmt.Copyable(storage.GroupNameIn(storage.DB, r.UserID, r.UserName)) + "\n入场正在处理中，尚未正式入场；完成后会通知成功或失败。", true, nil
+		telegramName := r.UserName
+		if viewer != nil && viewer.ID == r.UserID && (viewer.UserName != "" || strings.TrimSpace(viewer.FirstName) != "") {
+			telegramName = textfmt.GetTelegramDisplayName(viewer)
+		}
+		name := storage.GroupNameFromTelegram(storage.DB, r.UserID, telegramName, r.UserName)
+		return "⏳ 道友：" + textfmt.Copyable(name) + "\n入场正在处理中，尚未正式入场；完成后会通知成功或失败。", true, nil
 	}
-	return r.ResultText, true, nil
+	return renderActivityEntryResult(r), true, nil
 }
 
 func activityEntryAlreadyJoinedText(kind string) string {

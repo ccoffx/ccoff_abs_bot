@@ -16,12 +16,14 @@ import (
 	"ccoff-abs-bot/internal/textfmt"
 )
 
+const bookRequestNameMaxUTF16 = 80
+
 func formatBookRequestAdminText(req model.BookRequest) string {
 	lastActionText := req.LastActionAt.Format("2006-01-02 15:04")
 
 	assigneeText := "未接单"
-	if strings.TrimSpace(req.AssigneeName) != "" {
-		assigneeText = req.AssigneeName
+	if req.AssigneeID != 0 || req.AssigneeName != "" {
+		assigneeText = textfmt.TelegramNameText(storage.GroupNameIn(storage.DB, req.AssigneeID, req.AssigneeName), bookRequestNameMaxUTF16)
 	}
 
 	text := fmt.Sprintf(
@@ -38,7 +40,7 @@ func formatBookRequestAdminText(req model.BookRequest) string {
 		bookRequestStatusText(req.Status),
 		DisplayBookRequestText(assigneeText, "未接单"),
 		lastActionText,
-		DisplayBookRequestText(req.UserName, "未知用户"),
+		textfmt.TelegramNameText(storage.GroupNameIn(storage.DB, req.UserID, req.UserName), bookRequestNameMaxUTF16),
 		req.UserID,
 		req.XmlyLink,
 		DisplayBookRequestText(req.UserNote, "无"),
@@ -46,9 +48,13 @@ func formatBookRequestAdminText(req model.BookRequest) string {
 	)
 
 	if isBookRequestClosedStatus(req.Status) {
+		adminName := req.AdminName
+		if req.AdminID != 0 {
+			adminName = storage.GroupNameIn(storage.DB, req.AdminID, adminName)
+		}
 		text += fmt.Sprintf(
 			"\n\n处理人：%s\n处理时间：%s",
-			DisplayBookRequestText(req.AdminName, "未知管理员"),
+			textfmt.TelegramNameText(DisplayBookRequestText(adminName, "未知管理员"), bookRequestNameMaxUTF16),
 			formatBookRequestTime(req.CompletedAt),
 		)
 	}
@@ -185,7 +191,7 @@ func notifyBookRequestAdmins(bot *tgbotapi.BotAPI, req model.BookRequest) {
 		msg.DisableWebPagePreview = true
 		msg.ReplyMarkup = keyboard
 
-		sentMsg, err := telegram.SendAutoDelete(bot, msg)
+		sentMsg, err := telegram.SendAutoDeleteLiteral(bot, msg)
 		if err != nil {
 			log.Printf("⚠️ 求书工单通知管理员失败: req=%d admin=%d err=%s", req.ID, adminID, textfmt.FormatTelegramSendError(err))
 			continue
@@ -262,12 +268,13 @@ func ShowMyBookRequests(bot *tgbotapi.BotAPI, chatID int64, userID int64) {
 	b.WriteString("📋 我的求书记录\n")
 	b.WriteString("以下显示最近 5 条：\n\n")
 
+	names := storage.LoadGroupNames(storage.DB, reqs, func(req model.BookRequest) int64 { return req.AssigneeID })
 	for _, req := range reqs {
 		lastActionText := req.LastActionAt.Format("2006-01-02 15:04")
 
 		assigneeText := "未接单"
-		if strings.TrimSpace(req.AssigneeName) != "" {
-			assigneeText = req.AssigneeName
+		if req.AssigneeID != 0 || req.AssigneeName != "" {
+			assigneeText = textfmt.TelegramNameText(names.Or(req.AssigneeID, req.AssigneeName), bookRequestNameMaxUTF16)
 		}
 
 		b.WriteString(fmt.Sprintf("#%d  %s\n", req.ID, bookRequestStatusText(req.Status)))
@@ -296,7 +303,7 @@ func ShowMyBookRequests(bot *tgbotapi.BotAPI, chatID int64, userID int64) {
 		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(cancelRows...)
 	}
 
-	if _, err := telegram.SendAutoDelete(bot, msg); err != nil {
+	if _, err := telegram.SendAutoDeleteLiteral(bot, msg); err != nil {
 		log.Printf("⚠️ 发送我的求书记录失败: user=%d err=%s", userID, textfmt.FormatTelegramSendError(err))
 	}
 }
@@ -322,12 +329,13 @@ func ShowPendingBookRequests(bot *tgbotapi.BotAPI, chatID int64) {
 	builder.WriteString("📚 待接单求书工单\n\n")
 
 	rows := make([][]tgbotapi.InlineKeyboardButton, 0)
+	names := storage.LoadGroupNames(storage.DB, reqs, func(req model.BookRequest) int64 { return req.UserID })
 
 	for _, req := range reqs {
 		builder.WriteString(fmt.Sprintf(
 			"#%d\n用户：%s\n提交时间：%s\n\n",
 			req.ID,
-			DisplayBookRequestText(req.UserName, "未知用户"),
+			textfmt.TelegramNameCopyable(names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16),
 			req.CreatedAt.Format("2006-01-02 15:04"),
 		))
 
@@ -370,6 +378,7 @@ func ShowMyClaimedBookRequests(bot *tgbotapi.BotAPI, chatID int64, adminID int64
 	builder.WriteString("📚 我的处理工单\n\n")
 
 	rows := make([][]tgbotapi.InlineKeyboardButton, 0)
+	names := storage.LoadGroupNames(storage.DB, reqs, func(req model.BookRequest) int64 { return req.UserID })
 
 	for _, req := range reqs {
 		lastActionText := req.LastActionAt.Format("2006-01-02 15:04")
@@ -378,7 +387,7 @@ func ShowMyClaimedBookRequests(bot *tgbotapi.BotAPI, chatID int64, adminID int64
 			"#%d  %s\n用户：%s\n最近更新：%s\n\n",
 			req.ID,
 			bookRequestStatusText(req.Status),
-			DisplayBookRequestText(req.UserName, "未知用户"),
+			textfmt.TelegramNameCopyable(names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16),
 			lastActionText,
 		))
 
@@ -430,7 +439,7 @@ func sendBookRequestDetail(bot *tgbotapi.BotAPI, chatID int64, req model.BookReq
 		)
 	}
 
-	if _, err := telegram.SendAutoDelete(bot, msg); err != nil {
+	if _, err := telegram.SendAutoDeleteLiteral(bot, msg); err != nil {
 		log.Printf("⚠️ 发送求书详情失败: req=%d err=%s", req.ID, textfmt.FormatTelegramSendError(err))
 	}
 }

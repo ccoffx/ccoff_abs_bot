@@ -13,6 +13,7 @@ import (
 
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
+	"ccoff-abs-bot/internal/textfmt"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -459,9 +460,11 @@ func TestActivityFireAnnouncements(t *testing.T) {
 			if len(notices) != len(tc.wantChats) {
 				t.Fatalf("unexpected group notices: %+v", notices)
 			}
+			must(t, db.Model(&model.User{}).Where("telegram_id = ?", 1).Update("nickname", "异火道友").Error)
 			for i, notice := range notices {
-				if notice.UserID != tc.wantChats[i] || !strings.Contains(notice.Text, tc.source) ||
-					!strings.Contains(notice.Text, fire.Name) || !strings.Contains(notice.Text, "道友 1") {
+				text := RenderNoticeText(db, notice.Text)
+				if notice.UserID != tc.wantChats[i] || !strings.Contains(text, tc.source) ||
+					!strings.Contains(text, fire.Name) || !strings.Contains(text, textfmt.Copyable("异火道友")+"通过") {
 					t.Fatalf("unexpected group notice: %+v", notice)
 				}
 			}

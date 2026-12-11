@@ -300,7 +300,7 @@ func scanListeningAbuseForDay(bot *tgbotapi.BotAPI, dayKey string, now time.Time
 	}
 
 	var users []model.User
-	if err := storage.DB.Select("telegram_id", "username", "display_name", "abs_user_id", "expire_at", "is_suspended", "is_whitelist", "role", "status").
+	if err := storage.DB.Select("telegram_id", "display_name", "nickname", "abs_user_id", "expire_at", "is_suspended", "is_whitelist", "role", "status").
 		Where("abs_user_id <> '' AND is_whitelist = ? AND role <> ?", false, "super_admin").
 		Where("status = ?", "active").
 		Find(&users).Error; err != nil {
@@ -579,7 +579,8 @@ func recordListeningAbuseReleaseError(recordID uint, userID int64, releaseErr er
 func writeListeningAbuseFailureAudit(bot *tgbotapi.BotAPI, action string, userID int64, label string, detail string) {
 	if err := storage.WriteAuditLogInTx(storage.DB, 0, action, strconv.FormatInt(userID, 10), 0, detail); err != nil {
 		log.Printf("listening abuse failure audit write failed: action=%s user=%d err=%s", textfmt.FormatPlainValue(action), userID, textfmt.FormatPlainError(err))
-		telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ %s，且失败审计写入失败。\n用户：%d\n审计动作：%s\n审计错误：%s", textfmt.FormatPlainValue(label), userID, textfmt.FormatPlainValue(action), textfmt.FormatPlainError(err)))
+		name := storage.GroupNameIn(storage.DB, userID, "")
+		telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ %s，且失败审计写入失败。\n用户：%s\nTG ID：%d\n审计动作：%s\n审计错误：%s", textfmt.FormatPlainValue(label), name, userID, textfmt.FormatPlainValue(action), textfmt.FormatPlainError(err)))
 	}
 }
 
@@ -615,12 +616,8 @@ func sendListeningAbuseGroupFreezeNotice(bot *tgbotapi.BotAPI, u model.User, day
 		return nil
 	}
 
-	name := textfmt.EscapeMarkdown(u.DisplayLabel())
-	if name == "" {
-		name = strconv.FormatInt(u.TelegramID, 10)
-	}
-	text := fmt.Sprintf("⚠️ **播放异常风控**\n\n道友 `%s` 因系统保存的连续两日听书报告时长超限，听书账号已临时暂停 `24` 小时。\n\n`%s`：`%.2f` 小时\n`%s`：`%.2f` 小时\n预计恢复：`%s`",
-		name, previousDayKey, previousRawHours, dayKey, rawHours, storage.DailyOperationsLocalTime(freezeEnd).Format("2006-01-02 15:04"))
+	text := fmt.Sprintf("⚠️ **播放异常风控**\n\n道友 %s 因系统保存的连续两日听书报告时长超限，听书账号已临时暂停 `24` 小时。\n\n`%s`：`%.2f` 小时\n`%s`：`%.2f` 小时\n预计恢复：`%s`",
+		textfmt.Copyable(u.GroupDisplayLabel()), previousDayKey, previousRawHours, dayKey, rawHours, storage.DailyOperationsLocalTime(freezeEnd).Format("2006-01-02 15:04"))
 	msg := tgbotapi.NewMessage(config.AppConfig.NoticeGroupID, text)
 	msg.ParseMode = "Markdown"
 	_, err := telegram.SendNoAutoDelete(bot, msg)

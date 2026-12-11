@@ -341,6 +341,13 @@ func TestRestoreLostResponseDoesNotOverrideModerator(t *testing.T) {
 }
 func TestAdminInterventionLeaveAndExemptions(t *testing.T) {
 	s, f, now := fixture(t)
+	s.admins = []int64{99}
+	if err := s.db.AutoMigrate(&model.User{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Create(&model.User{TelegramID: 1, Username: "abs_login", Nickname: "入群道友"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	f.group[2] = member{Status: "administrator"}
 	if ok, _ := s.Check(2); !ok {
 		t.Fatal("admin not exempt")
@@ -353,6 +360,15 @@ func TestAdminInterventionLeaveAndExemptions(t *testing.T) {
 	s.Check(1)
 	enqueue(t, s, event(1, -100, 1, 99, "restricted", "restricted", *now))
 	s.Sweep()
+	var notice string
+	for _, request := range f.requests {
+		if request.method == "sendMessage" && request.params["chat_id"] == "99" {
+			notice = request.params["text"]
+		}
+	}
+	if !strings.Contains(notice, "入群道友（TG ID：1）") || strings.Contains(notice, "abs_login") {
+		t.Fatalf("admin notification did not use the public name: %q", notice)
+	}
 	before := f.calls["restrictChatMember"]
 	bans := f.calls["banChatMember"]
 	// Keep the independent nonmember-status test round from timing out here.

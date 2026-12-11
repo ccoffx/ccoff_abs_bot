@@ -58,14 +58,14 @@ func TestFireMarketplaceTransferAndRebuy(t *testing.T) {
 	if visible != 1 {
 		t.Fatal("unique flames hidden from market")
 	}
-	result, err := purchaseMarketplaceListing(2, listing.ID, 1)
+	result, err := purchaseMarketplaceListing(2, listing.ID, 1, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Quantity != 1 || len(result.Codes) != 0 || result.FeeAmount != 100 || result.SellerAmount != 1900 {
 		t.Fatal(result)
 	}
-	if _, err := purchaseMarketplaceListing(3, listing.ID, 1); err == nil {
+	if _, err := purchaseMarketplaceListing(3, listing.ID, 1, ""); err == nil {
 		t.Fatal("flame purchased twice")
 	}
 	var f model.SpiritFire
@@ -84,7 +84,7 @@ func TestFireMarketplaceTransferAndRebuy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := purchaseMarketplaceListing(1, again.ID, 1); err != nil {
+	if _, err := purchaseMarketplaceListing(1, again.ID, 1, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := spiritfire.Quote(storage.DB, 1, 19, "learn", now); err == nil {
@@ -112,13 +112,13 @@ func TestFireMarketplacePriceExpiryAndAtomicFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := purchaseMarketplaceListing(2, l.ID, 2); err == nil {
+	if _, err := purchaseMarketplaceListing(2, l.ID, 2, ""); err == nil {
 		t.Fatal("unique quantity > 1")
 	}
 	if err := storage.DB.Model(&model.User{}).Where("telegram_id = 2").Update("points", 0).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := purchaseMarketplaceListing(2, l.ID, 1); err == nil {
+	if _, err := purchaseMarketplaceListing(2, l.ID, 1, ""); err == nil {
 		t.Fatal("insufficient points accepted")
 	}
 	var f model.SpiritFire
@@ -141,7 +141,7 @@ func TestFireMarketplacePriceExpiryAndAtomicFailure(t *testing.T) {
 	if err := storage.DB.Model(&l).Update("expires_at", expired).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := purchaseMarketplaceListing(2, l.ID, 1); err == nil {
+	if _, err := purchaseMarketplaceListing(2, l.ID, 1, ""); err == nil {
 		t.Fatal("expired listing sold")
 	}
 	if _, err := closeMarketplaceListingByID(storage.DB, l.ID); err != nil {

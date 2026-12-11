@@ -17,6 +17,8 @@ import (
 	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/telegram"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"github.com/mattn/go-sqlite3"
+	"gorm.io/gorm"
 )
 
 func seedClaimReward(t *testing.T, userID int64, kind string, amount int, deadline time.Time) (model.LotteryActivity, model.LotteryWinner) {
@@ -58,6 +60,7 @@ type claimBotCapture struct {
 	mu       sync.Mutex
 	messages []claimMessage
 	failUser int64
+	onSend   func(claimMessage)
 }
 
 func (c *claimBotCapture) snapshot() []claimMessage {
@@ -90,7 +93,11 @@ func newClaimBot(t *testing.T) (*tgbotapi.BotAPI, *claimBotCapture) {
 			capture.messages = append(capture.messages, msg)
 		}
 		fail := id == capture.failUser && id != 0
+		onSend := capture.onSend
 		capture.mu.Unlock()
+		if onSend != nil && msg.Text != "" {
+			onSend(msg)
+		}
 		if fail {
 			fmt.Fprint(w, `{"ok":false,"error_code":403,"description":"Forbidden: bot can't initiate conversation with a user"}`)
 			return
@@ -348,7 +355,7 @@ func TestLotteryDrawAnnouncementExplainsClaimDespitePrivateFailure(t *testing.T)
 	config.AppConfig.NoticeGroupID = -100
 	bot, capture := newClaimBot(t)
 	capture.setFailure(101)
-	notifyLotteryDrawn(bot, lot, 3, 1, []lotteryDrawWinnerInfo{{UserID: 101, UserName: "中奖道友", PrizeType: winner.PrizeType, DisplayName: "礼品卡"}})
+	notifyLotteryDrawn(bot, lot, 3, 1, []lotteryDrawWinnerInfo{{WinnerID: winner.ID, UserID: 101, UserName: "中奖道友", PrizeType: winner.PrizeType, DisplayName: "礼品卡"}})
 	var found bool
 	for _, msg := range capture.snapshot() {
 		if msg.ChatID != -100 {
@@ -371,6 +378,196 @@ func TestLotteryDrawAnnouncementExplainsClaimDespitePrivateFailure(t *testing.T)
 	claimAllLotteryRewards(bot, 101, 101)
 	if reloadWinner(t, winner.ID).Status != lotteryWinnerClaimed {
 		t.Fatal("cannot claim after failed notification")
+	}
+}
+
+func TestLotteryPrivateNoticeReloadsEachRecipientAfterRebind(t *testing.T) {
+	db := setupLotteryDB(t)
+	lot, first := seedClaimReward(t, 101, lotteryPrizePoints, 11, time.Now().Add(time.Hour))
+	second := model.LotteryWinner{ActivityID: lot.ID, UserID: 102, UserName: "旧账号", PrizeID: first.PrizeID, PrizeType: lotteryPrizePoints, Amount: 11}
+	if err := db.Create(&second).Error; err != nil {
+		t.Fatal(err)
+	}
+	bot, capture := newClaimBot(t)
+	capture.mu.Lock()
+	capture.onSend = func(message claimMessage) {
+		if message.ChatID == first.UserID {
+			if err := db.Model(&model.LotteryWinner{}).Where("id = ?", second.ID).Update("user_id", 202).Error; err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	capture.mu.Unlock()
+
+	notifyLotteryWinnersPrivately(bot, lot, []lotteryDrawWinnerInfo{
+		{WinnerID: first.ID, UserID: first.UserID, PrizeType: first.PrizeType, Amount: first.Amount},
+		{WinnerID: second.ID, UserID: second.UserID, PrizeType: second.PrizeType, Amount: second.Amount},
+	})
+	messages := capture.snapshot()
+	if len(messages) != 2 || messages[0].ChatID != 101 || messages[1].ChatID != 202 ||
+		!strings.Contains(messages[1].Text, "11 积分") || !strings.Contains(messages[1].Markup, "lottery_claim") {
+		t.Fatalf("private reminder used a stale recipient: %+v", messages)
+	}
+}
+
+func TestLotteryPrivateNoticeRetriesRecipientLookupOrAlertsAdmin(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		failures, wantAttempts int
+		wantChat               int64
+	}{
+		{"transient lock", 1, 2, 101},
+		{"persistent lock", lotteryReadAttempts, lotteryReadAttempts, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupLotteryDB(t)
+			lot, winner := seedClaimReward(t, 101, lotteryPrizePoints, 11, time.Now().Add(time.Hour))
+			bot, capture := newClaimBot(t)
+			attempts := 0
+			if err := db.Callback().Query().Before("gorm:query").Register("test:lock_recipient_read", func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Dest.(*model.LotteryWinner); !ok || len(tx.Statement.Selects) != 2 {
+					return
+				}
+				attempts++
+				if attempts <= tc.failures {
+					tx.AddError(sqlite3.Error{Code: sqlite3.ErrBusy})
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			notifyLotteryWinnersPrivately(bot, lot, []lotteryDrawWinnerInfo{
+				{WinnerID: winner.ID, UserID: winner.UserID, PrizeType: winner.PrizeType, Amount: winner.Amount},
+			})
+			messages := capture.snapshot()
+			if attempts != tc.wantAttempts || len(messages) != 1 || messages[0].ChatID != tc.wantChat {
+				t.Fatalf("unexpected retry or delivery: attempts=%d messages=%+v", attempts, messages)
+			}
+			if tc.wantChat == winner.UserID {
+				if !strings.Contains(messages[0].Text, "11 积分") {
+					t.Fatalf("winner did not receive the prize reminder: %+v", messages[0])
+				}
+			} else {
+				command := fmt.Sprintf("抽奖详情 %d", lot.ID)
+				if !strings.Contains(messages[0].Text, fmt.Sprintf("中奖记录 #%d", winner.ID)) || !strings.Contains(messages[0].Text, command) {
+					t.Fatalf("administrator did not receive a usable manual reminder: %+v", messages[0])
+				}
+				handleLotteryDetailCommand(bot, tc.wantChat, command)
+				messages = capture.snapshot()
+				if len(messages) != 2 || !strings.Contains(messages[1].Text, fmt.Sprintf("#%d 中奖道友（TG ID：%d）", winner.ID, winner.UserID)) {
+					t.Fatalf("lottery details did not identify the record and current account: %+v", messages)
+				}
+			}
+			if reloadWinner(t, winner.ID).Status != lotteryWinnerPending {
+				t.Fatal("recipient lookup changed the claim entitlement")
+			}
+		})
+	}
+}
+
+func TestLotteryGroupResultJobUsesWinnerReboundBeforeSend(t *testing.T) {
+	db := setupLotteryDB(t)
+	lot, winner := seedClaimReward(t, 101, lotteryPrizePoints, 11, time.Now().Add(time.Hour))
+	bot, capture := newClaimBot(t)
+	job := lotteryGroupResultJob(bot, lot, -100, 1, 1)
+
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.User{}).Where("telegram_id = ?", 101).
+			Updates(map[string]any{"telegram_id": 202, "nickname": "换绑后的得主"}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&winner).Update("user_id", 202).Error
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := job.Send(); err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range capture.snapshot() {
+		if message.ChatID != -100 {
+			continue
+		}
+		if !strings.Contains(message.Text, `<a href="tg://user?id=202">换绑后的得主</a> - 11 积分`) ||
+			strings.Contains(message.Text, "tg://user?id=101") || strings.Contains(message.Text, "中奖道友") {
+			t.Fatalf("group result used a stale winner identity: %s", message.Text)
+		}
+		return
+	}
+	t.Fatal("missing group result")
+}
+
+func TestGroupLotteryDrawRetriesLockedAnnouncementRead(t *testing.T) {
+	db := setupLotteryDB(t)
+	config.AppConfig.NoticeGroupID = -100
+	lot := newTestLottery("群抽奖读锁测试")
+	if err := db.Create(&lot).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.LotteryPrize{ActivityID: lot.ID, PrizeType: lotteryPrizePoints, Amount: 11, Quantity: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := joinLotteryActivity(lot.ID, &tgbotapi.User{ID: 2, FirstName: "中奖道友"}, -100); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	if err := db.Callback().Row().Before("gorm:row").Register("test:lock_lottery_result_once", func(tx *gorm.DB) {
+		if tx.Statement.Table == "lottery_winners" && len(tx.Statement.Joins) != 0 {
+			reads++
+			if reads == 1 {
+				tx.AddError(sqlite3.Error{Code: sqlite3.ErrBusy})
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bot, capture := newClaimBot(t)
+	if err := drawLotteryActivity(bot, lot.ID, "scheduled", 0); err != nil {
+		t.Fatal(err)
+	}
+	var groupPosts, privateNotices int
+	for _, message := range capture.snapshot() {
+		if message.ChatID == -100 && strings.Contains(message.Text, "已开奖") {
+			groupPosts++
+			if !strings.Contains(message.Text, `<a href="tg://user?id=2">中奖道友</a> - 11 积分`) {
+				t.Fatalf("retry sent an incorrect group result: %s", message.Text)
+			}
+		}
+		if message.ChatID == 2 && strings.Contains(message.Text, "恭喜中奖") {
+			privateNotices++
+		}
+	}
+	if reads != 2 || groupPosts != 1 || privateNotices != 1 {
+		t.Fatalf("lock interrupted or duplicated delivery: reads=%d group=%d private=%d", reads, groupPosts, privateNotices)
+	}
+}
+
+func TestGroupLotteryAnnouncementRetriesLockedNicknameLookup(t *testing.T) {
+	db := setupLotteryDB(t)
+	lot, winner := seedClaimReward(t, 101, lotteryPrizePoints, 11, time.Now().Add(time.Hour))
+	if err := db.Model(&model.User{}).Where("telegram_id = ?", winner.UserID).Update("nickname", "当前昵称").Error; err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	if err := db.Callback().Query().Before("gorm:query").Register("test:lock_lottery_names_once", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*[]model.User); ok {
+			reads++
+			if reads == 1 {
+				tx.AddError(sqlite3.Error{Code: sqlite3.ErrBusy})
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bot, capture := newClaimBot(t)
+	job := lotteryGroupResultJob(bot, lot, -100, 1, 1)
+	if err := job.Send(); err != nil {
+		t.Fatal(err)
+	}
+	messages := capture.snapshot()
+	if reads != 2 || len(messages) != 1 || messages[0].ChatID != -100 ||
+		!strings.Contains(messages[0].Text, `<a href="tg://user?id=101">当前昵称</a>`) ||
+		strings.Contains(messages[0].Text, winner.UserName) {
+		t.Fatalf("nickname lookup lock caused a stale or duplicate announcement: reads=%d messages=%+v", reads, messages)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
+	"ccoff-abs-bot/internal/activity"
 	"ccoff-abs-bot/internal/announcements"
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
@@ -27,7 +28,7 @@ func StartChannelAnnouncementDispatcher(bot *tgbotapi.BotAPI) {
 		defer ticker.Stop()
 		for {
 			reconcileChannelAnnouncements(bot)
-			announcements.Dispatch(bot)
+			announcements.Dispatch(bot, activity.RenderChannelAnnouncementText)
 			<-ticker.C
 		}
 	}()

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"ccoff-abs-bot/internal/announcements"
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
@@ -16,7 +17,7 @@ import (
 
 func TestChannelLotteryDrawWithWinnerAndSingleConnection(t *testing.T) {
 	db := setupLotteryDB(t)
-	bot, _ := newClaimBot(t)
+	bot, capture := newClaimBot(t)
 	if err := db.AutoMigrate(&model.AnnouncementDelivery{}); err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +53,35 @@ func TestChannelLotteryDrawWithWinnerAndSingleConnection(t *testing.T) {
 	if !strings.Contains(delivery.Text, nickname) || strings.Contains(delivery.Text, winner.FirstName) {
 		t.Fatalf("result does not use the winner's current nickname: %s", delivery.Text)
 	}
+	capture.setFailure(lottery.AnnounceChatID)
+	announcements.Dispatch(bot, RenderChannelAnnouncementText)
+	if err := db.First(&delivery, delivery.ID).Error; err != nil || delivery.State != "failed" {
+		t.Fatalf("channel announcement did not enter retry state: %+v, %v", delivery, err)
+	}
+	const updatedNickname = "发送`星河`"
+	if err := db.Model(&model.User{}).Where("telegram_id = ?", winner.ID).Update("nickname", updatedNickname).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&delivery).Update("retry_at", time.Time{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	capture.setFailure(0)
+	announcements.Dispatch(bot, RenderChannelAnnouncementText)
+	if err := db.First(&delivery, delivery.ID).Error; err != nil || delivery.State != "sent" {
+		t.Fatalf("channel announcement was not sent on retry: %+v, %v", delivery, err)
+	}
+	messages := capture.snapshot()
+	for i := len(messages) - 1; i >= 0; i-- {
+		message := messages[i]
+		if message.ChatID == lottery.AnnounceChatID && strings.Contains(message.Text, "已开奖") {
+			if !strings.Contains(message.Text, updatedNickname+" - 11 积分") ||
+				!strings.Contains(message.Text, "参与人数：1") || strings.Contains(message.Text, nickname) {
+				t.Fatalf("channel result did not refresh the winner's nickname: %s", message.Text)
+			}
+			return
+		}
+	}
+	t.Fatal("channel result was not sent")
 }
 
 func TestLotteryPrivateConfirmationDoesNotSpendUntilConfirmed(t *testing.T) {

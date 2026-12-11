@@ -1021,26 +1021,21 @@ func handleSectRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		return
 	}
 
-	medals := []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}
-	var b strings.Builder
-	b.WriteString("**宗门排行榜 Top 10**\n\n" + SectOwnerCultivationPerkText + "\n发送 `创建宗门 名称` 自立门户。\n\n")
-
+	names := storage.LoadGroupNames(storage.DB, sects, func(sect model.Sect) int64 { return sect.OwnerID })
+	header := fmt.Sprintf("<b>宗门排行榜 Top 10</b>\n\n👑 <b>宗主专享 · 每日基础净修为 +%d%%</b>（身份变更次日生效）\n发送 <code>创建宗门 名称</code> 自立门户。\n\n", sectbonus.Percent)
+	rows := make([]textfmt.TelegramNameRow, len(sects))
 	for i, sect := range sects {
 		maxMembersText := sectMaxMembersDisplayText(sect, "sect_rank", msg.From.ID)
-		b.WriteString(fmt.Sprintf(
-			"%s **%s**\n等级 `%d` 声望 `%d` 资金 `%d` 成员 `%d/%s`\n宗主：%s\n\n",
-			medals[i],
-			textfmt.EscapeMarkdown(sect.Name),
-			sect.Level,
-			sect.Prestige,
-			sect.Funds,
-			sect.MemberCount,
-			maxMembersText,
-			textfmt.Copyable(storage.GroupNameIn(storage.DB, sect.OwnerID, sect.OwnerName)),
-		))
+		rows[i] = textfmt.TelegramNameRow{
+			Prefix: fmt.Sprintf("%d <b>%s</b>\n等级 <code>%d</code> 声望 <code>%d</code> 资金 <code>%d</code> 成员 <code>%d/%s</code>\n宗主：",
+				i+1, html.EscapeString(sect.Name), sect.Level, sect.Prestige, sect.Funds, sect.MemberCount, html.EscapeString(maxMembersText)),
+			UserID: sect.OwnerID,
+			Name:   names.Or(sect.OwnerID, sect.OwnerName),
+			Suffix: "\n\n",
+		}
 	}
 
-	telegram.ReplyText(bot, msg.Chat.ID, b.String())
+	telegram.ReplyHTML(bot, msg.Chat.ID, textfmt.FormatTelegramNamePageHTML(header, "", rows))
 }
 
 func handleSectMembers(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
@@ -1170,7 +1165,7 @@ func formatSectMemberListPageWithMax(sect model.Sect, members []model.SectMember
 	startRank := (page-1)*sectMemberListPageSize + 1
 
 	realmNames := loadSectMemberRealmNames(members)
-	names := storage.LoadGroupNicknames(storage.DB, members, func(member model.SectMember) int64 { return member.UserID })
+	names := storage.LoadGroupNames(storage.DB, members, func(member model.SectMember) int64 { return member.UserID })
 
 	header := fmt.Sprintf("<b>%s 宗门成员</b>\n成员：<code>%d/%s</code>\n页码：<code>%d/%d</code>\n\n", html.EscapeString(sect.Name), totalMembers, html.EscapeString(maxMembersText), page, totalPages)
 	if len(members) == 0 {
@@ -1690,7 +1685,7 @@ func formatSectContributionRank(sect model.Sect, members []sectContributionRankR
 		title, valueName = "本周贡献排行", "本周贡献"
 	}
 	header := fmt.Sprintf("<b>%s %s</b>\n\n", html.EscapeString(sect.Name), title)
-	names := storage.LoadGroupNicknames(storage.DB, members, func(member sectContributionRankRow) int64 { return member.UserID })
+	names := storage.LoadGroupNames(storage.DB, members, func(member sectContributionRankRow) int64 { return member.UserID })
 	rows := make([]textfmt.TelegramNameRow, len(members))
 	for index, member := range members {
 		value := member.TotalContribution

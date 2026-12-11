@@ -556,7 +556,8 @@ func ProcessDueBreakthroughRituals(bot *tgbotapi.BotAPI, now time.Time) {
 			}
 			continue
 		}
-		message := &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: ritual.OriginChatID}, From: &tgbotapi.User{ID: ritual.UserID, FirstName: ritual.UserName}}
+		name := storage.GroupNameIn(storage.DB, ritual.UserID, ritual.UserName)
+		message := &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: ritual.OriginChatID}, From: &tgbotapi.User{ID: ritual.UserID, FirstName: name}}
 		executeBreakthrough(bot, message, ritual.Mode, ritual.ID, nil)
 	}
 }

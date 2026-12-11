@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode/utf16"
 
-	"github.com/rivo/uniseg"
+	"github.com/clipperhouse/uax29/v2/graphemes"
 )
 
 const TelegramNameMaxUTF16 = 192
@@ -43,7 +43,21 @@ func TelegramNameHTML(userID int64, name string) string {
 	return telegramNameHTMLWithLimit(userID, name, TelegramNameMaxUTF16)
 }
 
+// TelegramNameCopyable protects the name from legacy command formatting in plain messages.
+func TelegramNameCopyable(name string, maxUTF16 int) string {
+	return Copyable(TelegramNameText(name, maxUTF16))
+}
+
 func telegramNameHTMLWithLimit(userID int64, name string, maxUTF16 int) string {
+	escaped := html.EscapeString(TelegramNameText(name, maxUTF16))
+	if userID <= 0 || escaped == "" {
+		return escaped
+	}
+	return fmt.Sprintf(`<a href="tg://user?id=%d">%s</a>`, userID, escaped)
+}
+
+// TelegramNameText preserves the name's internal spacing and truncates at a grapheme boundary.
+func TelegramNameText(name string, maxUTF16 int) string {
 	maxUTF16 = min(maxUTF16, TelegramNameMaxUTF16)
 	if maxUTF16 <= 0 {
 		return ""
@@ -58,20 +72,18 @@ func telegramNameHTMLWithLimit(userID int64, name string, maxUTF16 int) string {
 		name = "道友"
 	}
 	if len(utf16.Encode([]rune(name))) > maxUTF16 {
-		clusters := uniseg.NewGraphemes(name)
+		clusters := graphemes.FromString(name)
 		length, end := 0, 0
 		for clusters.Next() {
-			length += len(utf16.Encode(clusters.Runes()))
+			for _, char := range clusters.Value() {
+				length += utf16.RuneLen(char)
+			}
 			if length >= maxUTF16 {
 				break
 			}
-			_, end = clusters.Positions()
+			end = clusters.End()
 		}
 		name = name[:end] + "…"
 	}
-	escaped := html.EscapeString(name)
-	if userID <= 0 {
-		return escaped
-	}
-	return fmt.Sprintf(`<a href="tg://user?id=%d">%s</a>`, userID, escaped)
+	return name
 }

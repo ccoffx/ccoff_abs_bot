@@ -234,9 +234,10 @@ func prepareGroupAdminDraft(bot *tgbotapi.BotAPI, userID int64) (*groupAdminDraf
 	for _, permission := range groupAdminPermissions {
 		rights[permission.field] = member.Status == "administrator" && member.Rights[permission.field]
 	}
+	storage.CacheTelegramDisplayName(member.User)
 	return &groupAdminDraft{
 		GroupID: groupID, GroupName: chat.Title, UserID: userID,
-		UserName: strings.TrimSpace(member.User.FirstName + " " + member.User.LastName),
+		UserName: textfmt.GetTelegramDisplayName(member.User),
 		Snapshot: groupAdminSnapshot(member), IntentID: intentID, Rights: rights, Available: available,
 		ExpiresAt: time.Now().Add(15 * time.Minute),
 	}, nil
@@ -284,7 +285,8 @@ func showGroupAdminDraft(bot *tgbotapi.BotAPI, actorID int64, messageID int, dra
 		return tgbotapi.NewInlineKeyboardButtonData(label, groupAdminPrefix+draft.Nonce+":"+action)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "🛡 群管理员管理\n群：%s（%d）\n用户：%s（TGID %d）\n\n", textfmt.LotteryDisplayText(draft.GroupName, 40, "交流群"), draft.GroupID, textfmt.LotteryDisplayText(draft.UserName, 40, "用户"), draft.UserID)
+	name := storage.GroupNameIn(storage.DB, draft.UserID, draft.UserName)
+	fmt.Fprintf(&b, "🛡 群管理员管理\n群：%s（%d）\n用户：%s（TGID %d）\n\n", textfmt.LotteryDisplayText(draft.GroupName, 40, "交流群"), draft.GroupID, textfmt.TelegramNameText(name, 40), draft.UserID)
 	b.WriteString("✅ 基础管理（必选，保留管理员身份）\n")
 	var rows [][]tgbotapi.InlineKeyboardButton
 	for index, permission := range groupAdminPermissions {
@@ -507,7 +509,8 @@ func applyGroupAdminDraft(bot *tgbotapi.BotAPI, actorID int64, draft *groupAdmin
 	action, result := "GROUP_ADMIN_PROMOTE_UNCERTAIN", "任命结果尚不确定，请先在 Telegram 群管理员列表核对；本次不会自动重试。"
 	if success {
 		action = "GROUP_ADMIN_PROMOTE_OK"
-		result = fmt.Sprintf("✅ 已按所选权限任命/更新 TGID %d 为群管理员。未授予机器人后台管理权限。", draft.UserID)
+		name := storage.GroupNameIn(storage.DB, draft.UserID, draft.UserName)
+		result = fmt.Sprintf("✅ 已按所选权限更新 %s 的群管理员权限。机器人后台权限保持原状。\nTG ID：%d", name, draft.UserID)
 	} else if requestErr != nil {
 		var apiErr *tgbotapi.Error
 		var apiValue tgbotapi.Error

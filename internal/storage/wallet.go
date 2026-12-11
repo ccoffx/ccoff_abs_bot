@@ -172,24 +172,36 @@ func AdminAdjustDailyLimitExceeded(todayTotal int, delta int) bool {
 	return todayTotal+AbsInt(delta) > 20000
 }
 
-// ghostWalletUsernamePrefix 钱包占位用户名前缀（用户没有 Telegram 用户名时）。
-// 该前缀的 username 是内部占位，对外展示应使用 DisplayName。
-const ghostWalletUsernamePrefix = "ghost_tg_"
-
-func ghostWalletUsername(userID int64) string {
-	return fmt.Sprintf("%s%d", ghostWalletUsernamePrefix, userID)
+func cachedTelegramDisplayName(displayName string, telegramID int64) string {
+	displayName = strings.TrimSpace(displayName)
+	name := strings.TrimSpace(strings.TrimPrefix(displayName, "@"))
+	if model.IsGroupDisplayPlaceholder(name, telegramID) && !model.IsGroupDisplayPlaceholder(displayName, telegramID) {
+		// Keep the @ when stripping it would turn a Telegram handle into a placeholder.
+		return displayName
+	}
+	return name
 }
 
 func EnsureUserWalletInTx(tx *gorm.DB, tgUser *tgbotapi.User) (model.User, string, error) {
 	if tgUser == nil {
 		return model.User{}, "", ErrTelegramUserMissing
 	}
+	return ensureUserWalletInTx(tx, tgUser.ID, textfmt.GetTelegramDisplayName(tgUser), true)
+}
 
-	displayName := textfmt.GetTelegramDisplayName(tgUser)
+// EnsureUserWalletFromSnapshotInTx restores a missing wallet without refreshing a live profile from old activity data.
+func EnsureUserWalletFromSnapshotInTx(tx *gorm.DB, userID int64, name string) error {
+	_, _, err := ensureUserWalletInTx(tx, userID, name, false)
+	return err
+}
+
+func ensureUserWalletInTx(tx *gorm.DB, userID int64, displayName string, refreshName bool) (model.User, string, error) {
 	var u model.User
-	err := tx.Where("telegram_id = ?", tgUser.ID).First(&u).Error
+	err := tx.Where("telegram_id = ?", userID).First(&u).Error
 	if err == nil {
-		syncUserDisplayNameTx(tx, &u, displayName)
+		if refreshName {
+			RefreshUserDisplayNameInTx(tx, &u, displayName)
+		}
 		return u, displayName, nil
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -197,16 +209,18 @@ func EnsureUserWalletInTx(tx *gorm.DB, tgUser *tgbotapi.User) (model.User, strin
 	}
 
 	u = model.User{
-		TelegramID:  tgUser.ID,
-		Username:    ghostWalletUsername(tgUser.ID),
-		DisplayName: strings.TrimSpace(strings.TrimPrefix(displayName, "@")),
+		TelegramID:  userID,
+		Username:    model.WalletPlaceholderUsername(userID),
+		DisplayName: cachedTelegramDisplayName(displayName, userID),
 		Points:      0,
 	}
 	res := tx.Create(&u)
 	if res.Error != nil {
 		if IsUniqueConstraintError(res.Error) {
-			if retryErr := tx.Where("telegram_id = ?", tgUser.ID).First(&u).Error; retryErr == nil {
-				syncUserDisplayNameTx(tx, &u, displayName)
+			if retryErr := tx.Where("telegram_id = ?", userID).First(&u).Error; retryErr == nil {
+				if refreshName {
+					RefreshUserDisplayNameInTx(tx, &u, displayName)
+				}
 				return u, displayName, nil
 			}
 		}
@@ -219,22 +233,39 @@ func EnsureUserWalletInTx(tx *gorm.DB, tgUser *tgbotapi.User) (model.User, strin
 	return u, displayName, nil
 }
 
-// syncUserDisplayNameTx 钱包事务内顺带刷新显示名缓存（尽力而为：失败仅记日志，不影响钱包主流程）。
+// RefreshUserDisplayNameInTx 钱包事务内顺带刷新显示名缓存（尽力而为：失败仅记日志，不影响钱包主流程）。
 // 对外展示使用缓存的真人称呼，替代 ghost_tg_* 占位用户名。
 // 仅在值变化时写入，避免热路径写放大。
-func syncUserDisplayNameTx(tx *gorm.DB, u *model.User, displayName string) {
-	if tx == nil || u == nil {
+func RefreshUserDisplayNameInTx(tx *gorm.DB, u *model.User, displayName string) {
+	if tx == nil || u == nil || u.TelegramID == 0 {
 		return
 	}
-	fresh := strings.TrimSpace(strings.TrimPrefix(displayName, "@"))
-	if fresh == "" || strings.TrimSpace(u.DisplayName) == fresh {
+	fresh := cachedTelegramDisplayName(displayName, u.TelegramID)
+	if fresh == "" || fresh == fmt.Sprint(u.TelegramID) || strings.TrimSpace(u.DisplayName) == fresh {
 		return
 	}
-	if err := tx.Model(&model.User{}).Where("id = ?", u.ID).Update("display_name", fresh).Error; err != nil {
-		log.Printf("⚠️ 用户显示名缓存刷新失败: user=%d err=%s", u.ID, textfmt.FormatPlainError(err))
+	query := tx.Model(&model.User{}).Where("telegram_id = ? AND COALESCE(display_name, '') <> ?", u.TelegramID, fresh)
+	if u.ID != 0 {
+		query = query.Where("id = ?", u.ID)
+	}
+	if err := query.Update("display_name", fresh).Error; err != nil {
+		log.Printf("⚠️ 用户显示名缓存刷新失败: user=%d err=%s", u.TelegramID, textfmt.FormatPlainError(err))
 		return
 	}
 	u.DisplayName = fresh
+}
+
+// CacheTelegramDisplayName refreshes an existing profile without creating a wallet.
+func CacheTelegramDisplayName(telegramUser *tgbotapi.User) {
+	if telegramUser != nil {
+		RefreshUserDisplayName(&model.User{TelegramID: telegramUser.ID}, telegramUser)
+	}
+}
+
+func RefreshUserDisplayName(user *model.User, telegramUser *tgbotapi.User) {
+	if user != nil && telegramUser != nil && user.TelegramID == telegramUser.ID {
+		RefreshUserDisplayNameInTx(DB, user, textfmt.GetTelegramDisplayName(telegramUser))
+	}
 }
 
 func EnsureUserWallet(tgUser *tgbotapi.User) (model.User, string, error) {

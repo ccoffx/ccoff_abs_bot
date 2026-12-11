@@ -80,9 +80,10 @@ func patrolStalePendingBookRequests(bot *tgbotapi.BotAPI, now time.Time) {
 	}
 
 	builder := fmt.Sprintf("⏰ 求书工单滞留提醒\n\n以下工单已超过 %s 无人接单：\n", formatBookRequestDurationText(bookRequestPendingRemindAfter))
+	names := storage.LoadGroupNames(storage.DB, due, func(req model.BookRequest) int64 { return req.UserID })
 	for _, req := range due {
 		createdText := req.CreatedAt.Format("2006-01-02 15:04")
-		builder += fmt.Sprintf("• #%d  %s（提交于 %s）\n", req.ID, DisplayBookRequestText(req.UserName, "未知用户"), createdText)
+		builder += fmt.Sprintf("• #%d  %s（提交于 %s）\n", req.ID, textfmt.TelegramNameCopyable(names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16), createdText)
 	}
 	builder += "\n请及时接单处理，避免用户久等。"
 
@@ -152,7 +153,7 @@ func patrolStaleNeedInfoBookRequests(bot *tgbotapi.BotAPI, now time.Time) {
 	}
 
 	for _, req := range remindReqs {
-		telegram.SendPlainText(bot, req.UserID, fmt.Sprintf(
+		telegram.SendLiteralText(bot, req.UserID, fmt.Sprintf(
 			"❓ 你的求书 #%d 需要补充信息已超过 %s：\n\n%s\n\n请在 %s 内直接回复补充内容，否则工单将自动取消并退还积分。",
 			req.ID,
 			formatBookRequestDurationText(bookRequestNeedInfoRemindAfter),

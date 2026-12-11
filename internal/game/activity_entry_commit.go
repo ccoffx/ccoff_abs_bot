@@ -122,6 +122,7 @@ func commitActivityEntry(r model.ActivityEntryRequest, baseline model.ActivityLi
 			if errHP != nil {
 				return errHP
 			}
+			participant.UserName = storage.GroupNameIn(tx, participant.UserID, participant.UserName)
 			result = formatWorldBossEntry(event, participant)
 		} else {
 			var event model.SectSecretRealmEvent
@@ -165,6 +166,7 @@ func commitActivityEntry(r model.ActivityEntryRequest, baseline model.ActivityLi
 			if res.RowsAffected != 1 {
 				return entryIneligible("秘境已停止入场")
 			}
+			participant.UserName = storage.GroupNameIn(tx, participant.UserID, participant.UserName)
 			result = formatSectSecretRealmEntry(event, participant, profile)
 		}
 		res := tx.Model(&model.ActivityEntryRequest{}).Where("id = ? AND generation = ? AND status = ?", r.ID, r.Generation, "pending").
@@ -181,13 +183,13 @@ func commitActivityEntry(r model.ActivityEntryRequest, baseline model.ActivityLi
 }
 
 func formatWorldBossEntry(event model.WorldBossEvent, p model.WorldBossParticipant) string {
-	return fmt.Sprintf("✅ 已加入世界Boss讨伐。\n\n道友：`%s`\nBoss：**%s**\n正式入场：`%s`（北京时间）\n入场当日有效听书基线：`%.2f` 小时\n当前血量：`%.2f/%d`\n参与人数：`%d`\n\n伤害从正式入场后开始计算；发送 `Boss明细` 查看个人战况。",
-		textfmt.EscapeMarkdown(p.UserName), textfmt.EscapeMarkdown(event.Name), p.CreatedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05"),
+	return fmt.Sprintf("✅ 已加入世界Boss讨伐。\n\n道友：%s\nBoss：**%s**\n正式入场：`%s`（北京时间）\n入场当日有效听书基线：`%.2f` 小时\n当前血量：`%.2f/%d`\n参与人数：`%d`\n\n伤害从正式入场后开始计算；发送 `Boss明细` 查看个人战况。",
+		textfmt.Copyable(p.UserName), textfmt.EscapeMarkdown(event.Name), p.CreatedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05"),
 		p.ListeningSnapshot.BaselineSeconds/3600, event.CurrentHP, event.MaxHP, event.ParticipantCount)
 }
 
 func formatSectSecretRealmEntry(event model.SectSecretRealmEvent, p model.SectSecretRealmParticipant, profile SectSecretRealmProfileConfig) string {
-	return fmt.Sprintf("✅ 已进入宗门秘境【%s】。\n\n道友：`%s`\n档位：`%s`\n当前境界：%s\n正式入场：`%s`（北京时间）\n当前基线净修为：`%.1f` 小时\n入场当日有效听书基线：`%.2f` 小时\n\n秘境进度从正式入场后开始计算；前 `%.1f` 小时全额计入，发送 `宗门秘境明细` 查看个人记录。",
-		textfmt.EscapeMarkdown(event.Name), textfmt.EscapeMarkdown(p.UserName), textfmt.EscapeMarkdown(profile.Name), sectSecretRealmRealmMarkdown(p.MajorRealm, p.MinorRealm),
+	return fmt.Sprintf("✅ 已进入宗门秘境【%s】。\n\n道友：%s\n档位：`%s`\n当前境界：%s\n正式入场：`%s`（北京时间）\n当前基线净修为：`%.1f` 小时\n入场当日有效听书基线：`%.2f` 小时\n\n秘境进度从正式入场后开始计算；前 `%.1f` 小时全额计入，发送 `宗门秘境明细` 查看个人记录。",
+		textfmt.EscapeMarkdown(event.Name), textfmt.Copyable(p.UserName), textfmt.EscapeMarkdown(profile.Name), sectSecretRealmRealmMarkdown(p.MajorRealm, p.MinorRealm),
 		p.CreatedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05"), p.BaseHours, p.ListeningSnapshot.BaselineSeconds/3600, profile.PressureFullHours)
 }

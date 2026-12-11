@@ -79,6 +79,12 @@ func (s *Service) audit(r *model.JoinVerification, action, detail string) {
 		log.Printf("join verification audit failed: %s", textfmt.FormatPlainError(err))
 	}
 }
+
+func (s *Service) adminUserLabel(userID int64, fallback string) string {
+	name := storage.GroupNameIn(s.db, userID, fallback)
+	return fmt.Sprintf("%s（TG ID：%d）", name, userID)
+}
+
 func (s *Service) failure(r *model.JoinVerification, err error) {
 	if err == nil {
 		return
@@ -95,9 +101,13 @@ func (s *Service) failure(r *model.JoinVerification, err error) {
 	}
 	if notify {
 		s.audit(r, "failure", r.LastError)
+		if len(s.admins) == 0 {
+			return
+		}
+		label := s.adminUserLabel(r.UserID, "")
 		for _, id := range s.admins {
 			q := params(id, 0)
-			q["text"] = fmt.Sprintf("⚠️ 入群验证操作失败：用户 %d，状态 %s。系统将重试；请检查群与频道管理权限。", r.UserID, r.State)
+			q["text"] = fmt.Sprintf("⚠️ %s 的入群验证操作失败，状态 %s。系统将重试；请检查群与频道管理权限。", label, r.State)
 			if e := s.call("sendMessage", q, nil); e != nil {
 				log.Printf("join verification admin notification failed: %s", textfmt.FormatTelegramSendError(e))
 			}
@@ -256,11 +266,8 @@ func (s *Service) handleEvent(e tgbotapi.ChatMemberUpdated) error {
 				if err := s.finish(&r, "manual", "administrator changed member permissions; automatic actions stopped"); err != nil {
 					return err
 				}
-				for _, admin := range s.admins {
-					q := params(admin, 0)
-					q["text"] = fmt.Sprintf("ℹ️ 用户 %d 的群权限被人工修改，本轮入群验证已停止自动恢复及移出，请人工处理。", id)
-					_ = s.call("sendMessage", q, nil)
-				}
+				fallback := textfmt.GetTelegramDisplayName(e.NewChatMember.User)
+				s.notifyAdminsOfPermissionChange(id, fallback, "被人工修改")
 			}
 			return nil
 		}
@@ -641,12 +648,20 @@ func (s *Service) manual(r *model.JoinVerification, detail string) error {
 	if err := s.finish(r, "manual", detail); err != nil {
 		return err
 	}
+	s.notifyAdminsOfPermissionChange(r.UserID, "", "发生变化")
+	return nil
+}
+
+func (s *Service) notifyAdminsOfPermissionChange(userID int64, fallback, change string) {
+	if len(s.admins) == 0 {
+		return
+	}
+	text := fmt.Sprintf("ℹ️ %s 的群权限%s，本轮入群验证已停止自动恢复及移出，请人工处理。", s.adminUserLabel(userID, fallback), change)
 	for _, id := range s.admins {
 		q := params(id, 0)
-		q["text"] = fmt.Sprintf("ℹ️ 用户 %d 的群权限发生变化，本轮验证已停止自动恢复及移出，请人工处理。", r.UserID)
+		q["text"] = text
 		_ = s.call("sendMessage", q, nil)
 	}
-	return nil
 }
 func (s *Service) finish(r *model.JoinVerification, state, detail string) error {
 	r.State = state

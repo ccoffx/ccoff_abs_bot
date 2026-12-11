@@ -8,6 +8,7 @@ import (
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/security"
+	"ccoff-abs-bot/internal/spiritfire"
 	"ccoff-abs-bot/internal/storage"
 )
 
@@ -31,6 +32,7 @@ var rebindAssetModels = []struct {
 	{&model.LotteryParticipant{}, []string{"UserID"}},
 	{&model.LotteryWinner{}, []string{"UserID"}},
 	{&model.LotteryClaimLog{}, []string{"UserID"}},
+	{&model.TreasureRound{}, []string{"FireOwnerID"}},
 	{&model.TreasurePick{}, []string{"UserID"}},
 	{&model.BlindBoxReceipt{}, []string{"UserID"}},
 	{&model.ExchangeCodeReceipt{}, []string{"UserID"}},
@@ -156,5 +158,5 @@ func migrateRebindAssets(tx *gorm.DB, oldID, newID int64) error {
 			}
 		}
 	}
-	return nil
+	return spiritfire.RebindUnsentAnnouncementOwner(tx, oldID, newID)
 }

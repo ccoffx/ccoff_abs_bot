@@ -9,6 +9,7 @@ import (
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
+	"ccoff-abs-bot/internal/telegram"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
@@ -24,11 +25,28 @@ func TestSectLotterySummaryDistinguishesUnavailableAndEmptyWinners(t *testing.T)
 		t.Fatalf("empty successful query lost its empty state: %s", empty)
 	}
 	populated := sectLotteryCreatorSummaryText(lot, []model.SectLotteryWinner{{UserID: 7, UserName: "中奖道友", Status: sectLotteryWinnerDelivered}}, 1, 0, 0, nil)
-	if !strings.Contains(populated, "中奖道友(7)") || strings.Contains(populated, "中奖名单：无") {
+	populated = telegram.PrepareCopyable(tgbotapi.NewMessage(1, populated)).(tgbotapi.MessageConfig).Text
+	if !strings.Contains(populated, "中奖道友（TG ID：7）") || strings.Contains(populated, "中奖名单：无") {
 		t.Fatalf("winner missing from summary: %s", populated)
 	}
 }
 
+func TestSectLotterySummaryPreservesWinnerNicknameBackticks(t *testing.T) {
+	setupGuardTestDB(t)
+	contributionMust(t, storage.DB.AutoMigrate(&model.SectLotteryWinner{}))
+	const nickname = "发送`星河`"
+	lot := model.SectLottery{Title: "测试抽奖", EntryCount: 1, PrizeCount: 1}
+	lot.ID = 42
+	contributionMust(t, storage.DB.Model(&model.User{}).Where("telegram_id = ?", 1).Update("nickname", nickname).Error)
+	contributionMust(t, storage.DB.Create(&model.SectLotteryWinner{
+		LotteryID: lot.ID, UserID: 1, UserName: "报名时的名字", Status: sectLotteryWinnerDelivered,
+	}).Error)
+	bot, replies := secretRealmQueryBot(t)
+	notifySectLotteryCreatorSummary(bot, 99, lot, 1, 0, 0)
+	if got := replies(); !strings.Contains(got, nickname+"（TG ID：1）") || strings.Contains(got, "报名时的名字") {
+		t.Fatalf("summary lost nickname characters: %q", got)
+	}
+}
 func TestSectLotteryActionErrorTextAlreadyJoined(t *testing.T) {
 	got := sectLotteryActionErrorText(storage.ErrLotteryAlreadyJoined)
 	want := "✅ 你当前已经参与过该宗门抽奖，请发送「宗门抽奖」查看活动列表。"

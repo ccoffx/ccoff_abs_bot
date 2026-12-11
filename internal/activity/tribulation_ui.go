@@ -89,9 +89,9 @@ func RenderTribulationPanel(round model.TribulationRound, entries []model.Tribul
 			limit = 12
 		}
 		b.WriteString("\n📜 避雷结果\n")
-		names := storage.LoadGroupNicknames(storage.DB, entries[:limit], func(entry model.TribulationEntry) int64 { return entry.UserID })
+		names := storage.LoadGroupNames(storage.DB, entries[:limit], func(entry model.TribulationEntry) int64 { return entry.UserID })
 		for _, entry := range entries[:limit] {
-			fmt.Fprintf(&b, "%s：净%+d 分", textfmt.TelegramNameHTML(entry.UserID, names.Or(entry.UserID, textfmt.LotteryDisplayText(entry.UserName, 20, "道友"))), entry.Reward-entry.Cost)
+			fmt.Fprintf(&b, "%s：净%+d 分", textfmt.TelegramNameHTML(entry.UserID, names.Or(entry.UserID, textfmt.TelegramNameText(entry.UserName, 20))), entry.Reward-entry.Cost)
 			b.WriteByte('\n')
 		}
 		if len(entries) > limit {
@@ -121,9 +121,9 @@ func RenderTribulationPanel(round model.TribulationRound, entries []model.Tribul
 			if start < 0 {
 				start = 0
 			}
-			names := storage.LoadGroupNicknames(storage.DB, entries[start:], func(entry model.TribulationEntry) int64 { return entry.UserID })
+			names := storage.LoadGroupNames(storage.DB, entries[start:], func(entry model.TribulationEntry) int64 { return entry.UserID })
 			for _, entry := range entries[start:] {
-				fmt.Fprintf(&b, "%s加入%s\n", textfmt.TelegramNameHTML(entry.UserID, names.Or(entry.UserID, textfmt.LotteryDisplayText(entry.UserName, 20, "道友"))), tribulationSideName(entry.Side))
+				fmt.Fprintf(&b, "%s加入%s\n", textfmt.TelegramNameHTML(entry.UserID, names.Or(entry.UserID, textfmt.TelegramNameText(entry.UserName, 20))), tribulationSideName(entry.Side))
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,11 +32,48 @@ type User struct {
 	AdminSuspended  bool `gorm:"default:false"` // 管理员封禁不能被续期、转正或补偿解除
 }
 
+const walletPlaceholderPrefix = "ghost_tg_"
+
+func WalletPlaceholderUsername(telegramID int64) string {
+	return walletPlaceholderPrefix + strconv.FormatInt(telegramID, 10)
+}
+
+// IsWalletPlaceholderUsername matches the generated login, including its canonical decimal ID.
+// A leading @ identifies a Telegram handle and is outside the placeholder format.
+func IsWalletPlaceholderUsername(name string) bool {
+	suffix, ok := strings.CutPrefix(name, walletPlaceholderPrefix)
+	if !ok {
+		return false
+	}
+	id, err := strconv.ParseInt(suffix, 10, 64)
+	return err == nil && name == WalletPlaceholderUsername(id)
+}
+
+func IsGroupDisplayPlaceholder(name string, telegramID int64) bool {
+	if IsWalletPlaceholderUsername(name) {
+		return true
+	}
+	if telegramID == 0 {
+		return false
+	}
+	id := strconv.FormatInt(telegramID, 10)
+	value := strings.TrimPrefix(name, "@")
+	return name == "tg_"+id || value == id || value == "道友"+id
+}
+
 func (u User) GroupDisplayLabel() string {
+	return u.GroupDisplayLabelOr("")
+}
+
+func (u User) GroupDisplayLabelOr(fallback string) string {
 	if name := strings.TrimSpace(u.Nickname); name != "" {
 		return name
 	}
-	if name := strings.TrimSpace(u.DisplayName); name != "" && !strings.HasPrefix(strings.TrimPrefix(name, "@"), "ghost_tg_") {
+	for _, label := range []string{u.DisplayName, fallback} {
+		name := strings.TrimSpace(label)
+		if name == "" || name == "@" || IsGroupDisplayPlaceholder(name, u.TelegramID) {
+			continue
+		}
 		return name
 	}
 	return "道友"
@@ -46,7 +84,7 @@ func (u User) GroupDisplayLabel() string {
 func (u User) DisplayLabel() string {
 	for _, value := range []string{u.DisplayName, u.Username} {
 		name := strings.TrimSpace(value)
-		if name != "" && !strings.HasPrefix(strings.TrimPrefix(name, "@"), "ghost_tg_") {
+		if name != "" && !IsWalletPlaceholderUsername(name) {
 			return name
 		}
 	}

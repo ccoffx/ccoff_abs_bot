@@ -51,7 +51,8 @@ func claimAllLotteryRewards(bot *tgbotapi.BotAPI, chatID, userID int64) {
 		}
 		if err := sendLotteryPlainText(bot, chatID, reply); err != nil {
 			log.Printf("抽奖领取结果发送失败，保留原结果供重试: winner=%d user=%d err=%s", winner.ID, userID, textfmt.FormatTelegramSendError(err))
-			telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ 抽奖 #%d 用户 %d 已领取奖励，但私聊发送失败。已加密保存领取结果，用户可再次点击「领取奖励」按钮重试。", winner.ActivityID, userID))
+			name := storage.GroupNameIn(storage.DB, userID, winner.UserName)
+			telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ %s 已领取抽奖 #%d 的奖励，但私聊发送失败。已加密保存领取结果，用户可再次点击「领取奖励」按钮重试。\nTG ID：%d", name, winner.ActivityID, userID))
 			continue
 		}
 		deliveredAt := time.Now()

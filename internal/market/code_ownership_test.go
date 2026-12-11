@@ -130,7 +130,7 @@ func TestMarketplaceRejectsSecretWithoutRecordedSource(t *testing.T) {
 	if err := storage.DB.Model(&model.MarketplaceSecret{}).Where("listing_id = ?", listing).Update("token_source", "").Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := purchaseMarketplaceListing(2, listing, 1); !errors.Is(err, storage.ErrMarketplaceUnverifiedSecret) {
+	if _, err := purchaseMarketplaceListing(2, listing, 1, ""); !errors.Is(err, storage.ErrMarketplaceUnverifiedSecret) {
 		t.Fatalf("missing source was inferred from its listing: %v", err)
 	}
 	var buyer model.User
@@ -167,7 +167,7 @@ func TestMarketplaceTransfersOwnershipAndAllowsResale(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := purchaseMarketplaceListing(2, listing, 1); err != nil {
+			if _, err := purchaseMarketplaceListing(2, listing, 1, ""); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := ExecuteCodeCashout(1, oldQuote); !errors.Is(err, storage.ErrCodeOwnerMismatch) {
@@ -180,7 +180,7 @@ func TestMarketplaceTransfersOwnershipAndAllowsResale(t *testing.T) {
 			if err != nil {
 				t.Fatal("buyer cannot resell", err)
 			}
-			if _, err := purchaseMarketplaceListing(3, resale, 1); err != nil {
+			if _, err := purchaseMarketplaceListing(3, resale, 1, ""); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := InspectCodeCashout(raw, 2); !errors.Is(err, storage.ErrCodeOwnerMismatch) {

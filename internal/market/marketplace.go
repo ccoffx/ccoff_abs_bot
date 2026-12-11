@@ -615,7 +615,7 @@ func handleMarketplaceStep(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text str
 				qty,
 				listingID,
 			))
-			notifyMarketplaceListingCreated(bot, listingID, marketplaceTypeInventory, itemName, price, qty, textfmt.GetTelegramDisplayName(msg.From))
+			notifyMarketplaceListingCreated(bot, listingID, qty)
 			return
 		}
 		handleMarketplaceSecretPrice(bot, msg, session, price)
@@ -688,7 +688,7 @@ func handleMarketplaceSecretPrice(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, s
 		"✅ 已上架交易行商品 #%d\n\n商品：%s\n单价：%d 积分\n库存：%d\n\n买家可私聊发送："+textfmt.Copyable("购买商品 %d"),
 		listingID, marketplaceVisibleItemName(name), price, len(secrets), listingID,
 	))
-	notifyMarketplaceListingCreated(bot, listingID, marketplaceTypeSecret, name, price, len(secrets), textfmt.GetTelegramDisplayName(msg.From))
+	notifyMarketplaceListingCreated(bot, listingID, len(secrets))
 }
 
 func parseMarketplaceSecrets(text string) ([]string, bool) {
@@ -723,13 +723,14 @@ func createMarketplaceSecretListing(sellerID int64, sellerName string, name stri
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
 		var txListingID uint
 		var seller model.User
-		if err := tx.Select("telegram_id", "username", "display_name").
+		if err := tx.Select("telegram_id", "nickname", "display_name").
 			Where("telegram_id = ?", sellerID).
 			First(&seller).Error; err != nil {
 			return err
 		}
+		storage.RefreshUserDisplayNameInTx(tx, &seller, sellerName)
 		if strings.TrimSpace(sellerName) == "" {
-			sellerName = seller.DisplayLabel()
+			sellerName = seller.GroupDisplayLabel()
 		}
 		if err := ensureMarketplaceSecretListingRealmTx(tx, sellerID); err != nil {
 			return err
@@ -1155,13 +1156,14 @@ func createMarketplaceInventoryListing(sellerID int64, sellerName string, itemNa
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
 		var txListingID uint
 		var seller model.User
-		if err := tx.Select("telegram_id", "username", "display_name").
+		if err := tx.Select("telegram_id", "nickname", "display_name").
 			Where("telegram_id = ?", sellerID).
 			First(&seller).Error; err != nil {
 			return err
 		}
+		storage.RefreshUserDisplayNameInTx(tx, &seller, sellerName)
 		if strings.TrimSpace(sellerName) == "" {
-			sellerName = seller.DisplayLabel()
+			sellerName = seller.GroupDisplayLabel()
 		}
 
 		if originalValue, ok := marketplaceInventoryOriginalValue(itemName); ok {
@@ -1409,7 +1411,9 @@ func showMarketplaceListings(bot *tgbotapi.BotAPI, chatID int64, text string) {
 	var b strings.Builder
 	title := marketplaceListTitle(filter)
 	b.WriteString(title + "\n\n")
+	names := storage.LoadGroupNames(storage.DB, listings, func(listing model.MarketplaceListing) int64 { return listing.SellerID })
 	for _, listing := range listings {
+		sellerName := textfmt.TelegramNameText(names.Or(listing.SellerID, listing.SellerName), marketplaceDisplayNameMaxLen)
 		stock, stockErr := countMarketplaceListingStock(listing.ID)
 		if stockErr != nil {
 			log.Printf("⚠️ 查询交易行库存失败: listing=%d err=%s", listing.ID, textfmt.FormatPlainError(stockErr))
@@ -1419,7 +1423,7 @@ func showMarketplaceListings(bot *tgbotapi.BotAPI, chatID int64, text string) {
 				marketplaceMarkdownItemName(listing.Name),
 				marketplaceTypeText(listing.ListingType),
 				listing.Price,
-				textfmt.EscapeMarkdown(displayMarketplaceSeller(listing)),
+				textfmt.Copyable(sellerName),
 				marketplaceListingPillEffectLine(listing.ListingType, listing.Name),
 				marketplaceSecretVerificationLine(listing.ListingType, listing.SecretSource),
 				textfmt.EscapeMarkdown(marketplaceListingRemainingText(listing, time.Now())),
@@ -1436,7 +1440,7 @@ func showMarketplaceListings(bot *tgbotapi.BotAPI, chatID int64, text string) {
 			marketplaceTypeText(listing.ListingType),
 			listing.Price,
 			stock,
-			textfmt.EscapeMarkdown(displayMarketplaceSeller(listing)),
+			textfmt.Copyable(sellerName),
 			marketplaceListingPillEffectLine(listing.ListingType, listing.Name),
 			marketplaceSecretVerificationLine(listing.ListingType, listing.SecretSource),
 			textfmt.EscapeMarkdown(marketplaceListingRemainingText(listing, time.Now())),
@@ -1451,22 +1455,17 @@ func showMarketplaceListings(bot *tgbotapi.BotAPI, chatID int64, text string) {
 	telegram.ReplyText(bot, chatID, outText)
 }
 
-func notifyMarketplaceListingCreated(bot *tgbotapi.BotAPI, listingID uint, listingType string, name string, price int, stock int, sellerName string) {
+func notifyMarketplaceListingCreated(bot *tgbotapi.BotAPI, listingID uint, stock int) {
 	if bot == nil || config.AppConfig == nil || config.AppConfig.NoticeGroupID == 0 || listingID == 0 {
 		return
 	}
 
-	secretSource := ""
-	if listingType == marketplaceTypeSecret || listingType == "" {
-		var listing model.MarketplaceListing
-		if err := storage.DB.Select("secret_source").Where("id = ?", listingID).First(&listing).Error; err == nil {
-			secretSource = listing.SecretSource
-		} else {
-			log.Printf("⚠️ 交易行上架群提醒读取卡密来源失败: listing=%d err=%s", listingID, textfmt.FormatPlainError(err))
-			return
-		}
+	var listing model.MarketplaceListing
+	if err := storage.DB.First(&listing, listingID).Error; err != nil {
+		log.Printf("⚠️ 交易行上架群提醒读取商品失败: listing=%d err=%s", listingID, textfmt.FormatPlainError(err))
+		return
 	}
-	text := formatMarketplaceListingGroupNotice(listingID, listingType, name, price, stock, sellerName, secretSource)
+	text := formatMarketplaceListingGroupNotice(listingID, listing.ListingType, listing.Name, listing.Price, stock, displayMarketplaceSeller(listing), listing.SecretSource)
 	msg := tgbotapi.NewMessage(config.AppConfig.NoticeGroupID, text)
 	msg.ParseMode = "Markdown"
 	if _, err := telegram.SendAutoDelete(bot, msg); err != nil {
@@ -1482,7 +1481,7 @@ func formatMarketplaceListingGroupNotice(listingID uint, listingType string, nam
 		stock = 0
 	}
 
-	seller := marketplaceDisplayText(sellerName, marketplaceDisplayNameMaxLen, "神秘道友")
+	seller := textfmt.TelegramNameText(sellerName, marketplaceDisplayNameMaxLen)
 	return fmt.Sprintf(
 		"🛒 **【交易行新货上架】**\n\n"+
 			"商品：%s\n"+
@@ -1501,7 +1500,7 @@ func formatMarketplaceListingGroupNotice(listingID uint, listingType string, nam
 		textfmt.EscapeMarkdown(marketplaceTypeText(listingType)),
 		price,
 		stock,
-		textfmt.EscapeMarkdown(seller),
+		textfmt.Copyable(seller),
 		listingID,
 		listingID,
 	)
@@ -1661,7 +1660,7 @@ func handleMarketplaceDetail(bot *tgbotapi.BotAPI, chatID int64, text string) {
 		stockText,
 		listing.SoldCount,
 		textfmt.EscapeMarkdown(marketplaceListingRemainingText(listing, now)),
-		textfmt.EscapeMarkdown(displayMarketplaceSeller(listing)),
+		textfmt.Copyable(displayMarketplaceSeller(listing)),
 		marketplaceDetailActionTextWithStockStatus(listing, stock, stockErr == nil),
 	))
 }
@@ -1762,7 +1761,7 @@ func handleMarketplaceBuy(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text stri
 }
 
 func executeMarketplaceBuy(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, listingID uint, buyQty int) {
-	result, err := purchaseMarketplaceListing(msg.From.ID, listingID, buyQty)
+	result, err := purchaseMarketplaceListing(msg.From.ID, listingID, buyQty, textfmt.GetTelegramDisplayName(msg.From))
 	if err != nil {
 		if errors.Is(err, storage.ErrMarketplaceSellerMismatch) {
 			handleMarketplaceSellerMismatch(bot, listingID, "purchase")
@@ -1774,8 +1773,6 @@ func executeMarketplaceBuy(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, listingI
 		return
 	}
 
-	result.BuyerID = msg.From.ID
-	result.BuyerName = textfmt.GetTelegramDisplayName(msg.From)
 	if result.Listing.ListingType == spiritfire.ListingType {
 		telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("🔥 购买成功：【%s】已归你所有，扣除%d积分。订单：%s。发送“我的异火”查看；掌控记录不随交易转移。", result.Listing.Name, result.GrossAmount, result.PurchaseIDText()))
 	} else if result.Listing.ListingType == marketplaceTypeInventory {
@@ -1817,7 +1814,7 @@ func marketplaceSecretPurchaseSuccessText(result marketplacePurchaseResult) stri
 }
 
 func marketplaceSellerDealNoticeText(result marketplacePurchaseResult) string {
-	buyerName := marketplaceDisplayText(result.BuyerName, marketplaceDisplayNameMaxLen, "-")
+	buyerName := textfmt.Copyable(textfmt.TelegramNameText(result.BuyerName, marketplaceDisplayNameMaxLen))
 	buyerLine := fmt.Sprintf("买家：%s（Telegram ID：%d）\n", buyerName, result.BuyerID)
 	secretLine := result.SellerSecretPreviewText()
 	if secretLine != "" {
@@ -2022,7 +2019,7 @@ func createMarketplacePurchaseInTx(tx *gorm.DB, purchase *model.MarketplacePurch
 	return nil
 }
 
-func purchaseMarketplaceListing(buyerID int64, listingID uint, buyQty int) (marketplacePurchaseResult, error) {
+func purchaseMarketplaceListing(buyerID int64, listingID uint, buyQty int, buyerTelegramName string) (marketplacePurchaseResult, error) {
 	if buyerID == 0 || listingID == 0 || buyQty <= 0 {
 		return marketplacePurchaseResult{}, storage.ErrInvalidMarketplaceListing
 	}
@@ -2039,6 +2036,7 @@ func purchaseMarketplaceListing(buyerID int64, listingID uint, buyQty int) (mark
 	feeAmount := 0
 	sellerAmount := 0
 	invalidSecretID := uint(0)
+	var buyerName string
 
 	runTx := func(tx *gorm.DB) error {
 		if err := spiritfire.Lock(tx); err != nil {
@@ -2229,6 +2227,8 @@ func purchaseMarketplaceListing(buyerID int64, listingID uint, buyQty int) (mark
 				return fmt.Errorf("MARKETPLACE_SOLD_OUT_CLOSE_MISSED")
 			}
 		}
+		storage.RefreshUserDisplayNameInTx(tx, &model.User{TelegramID: buyerID}, buyerTelegramName)
+		buyerName = storage.GroupNameIn(tx, buyerID, "")
 		return nil
 	}
 
@@ -2247,6 +2247,7 @@ func purchaseMarketplaceListing(buyerID int64, listingID uint, buyQty int) (mark
 		PurchasePreviews: purchasePreviews,
 		Listing:          listing,
 		BuyerID:          buyerID,
+		BuyerName:        buyerName,
 		PurchaseIDs:      purchaseIDs,
 		Quantity:         totalQuantity,
 		GrossAmount:      grossAmount,
@@ -2422,8 +2423,10 @@ func handleMarketplaceListingOrders(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("🧾 交易行订单 · #%d %s\n\n", listing.ID, marketplaceVisibleItemName(listing.Name)))
+	buyerNames := storage.LoadGroupNames(storage.DB, purchases, func(purchase model.MarketplacePurchase) int64 { return purchase.BuyerID })
+	sellerName := displayMarketplaceSeller(listing)
 	for _, purchase := range purchases {
-		b.WriteString(formatMarketplacePurchaseLine(purchase, false))
+		b.WriteString(formatMarketplacePurchaseLine(purchase, buyerNames.Or(purchase.BuyerID, ""), sellerName, false))
 	}
 	sendPlainTextNoMarkdown(bot, msg.Chat.ID, strings.TrimSpace(b.String()))
 }
@@ -2460,7 +2463,9 @@ func handleMarketplaceAdminOrderQuery(bot *tgbotapi.BotAPI, msg *tgbotapi.Messag
 
 	var b strings.Builder
 	b.WriteString("🧾 交易订单详情\n\n")
-	b.WriteString(formatMarketplacePurchaseLine(purchase, true))
+	buyerName := storage.GroupNameIn(storage.DB, purchase.BuyerID, "")
+	sellerName := storage.GroupNameIn(storage.DB, purchase.SellerID, "")
+	b.WriteString(formatMarketplacePurchaseLine(purchase, buyerName, sellerName, true))
 	if disputeErr != nil {
 		b.WriteString("\n争议记录：读取失败，请稍后重试。\n")
 	} else if len(disputes) > 0 {
@@ -2581,9 +2586,10 @@ func handleMarketplaceForceCloseConfirm(bot *tgbotapi.BotAPI, msg *tgbotapi.Mess
 	}
 
 	sendPlainTextNoMarkdown(bot, msg.Chat.ID, fmt.Sprintf(
-		"✅ 已强制下架交易行商品 #%d\n\n商品：%s\n卖家：%d\n退回未售背包数量：%d",
+		"✅ 已强制下架交易行商品 #%d\n\n商品：%s\n卖家：%s\n卖家 TG ID：%d\n退回未售背包数量：%d",
 		result.Listing.ID,
 		marketplaceVisibleItemName(result.Listing.Name),
+		displayMarketplaceSeller(result.Listing),
 		result.Listing.SellerID,
 		result.RefundQuantity,
 	))
@@ -2604,12 +2610,13 @@ func loadMarketplaceActiveListingForAdmin(listingID uint) (model.MarketplaceList
 
 func marketplaceForceCloseListingSummary(listing model.MarketplaceListing, stock int64) string {
 	return fmt.Sprintf(
-		"商品：#%d %s\n类型：%s\n单价：%d 积分\n库存：%d\n卖家：%d",
+		"商品：#%d %s\n类型：%s\n单价：%d 积分\n库存：%d\n卖家：%s\n卖家 TG ID：%d",
 		listing.ID,
 		marketplaceVisibleItemName(listing.Name),
 		marketplaceTypeText(listing.ListingType),
 		listing.Price,
 		stock,
+		displayMarketplaceSeller(listing),
 		listing.SellerID,
 	)
 }
@@ -2697,30 +2704,35 @@ func validMarketplaceDisputeReason(reason string) bool {
 	return !textfmt.ContainsDisallowedControl(reason, false)
 }
 
-func formatMarketplacePurchaseLine(purchase model.MarketplacePurchase, adminView bool) string {
+func formatMarketplacePurchaseLine(purchase model.MarketplacePurchase, buyerName, sellerName string, adminView bool) string {
 	gross := MarketplacePurchaseGrossAmount(purchase)
 	feeAmount := marketplacePurchaseFeeAmount(purchase, gross)
 	sellerAmount := MarketplacePurchaseSellerAmount(purchase, gross)
 	line := fmt.Sprintf(
-		"订单 #%d｜商品 #%d｜%s x%d\n买家：%d｜卖家：%d\n成交：%d｜手续费：%d｜卖家实收：%d｜状态：%s\n",
+		"订单 #%d｜商品 #%d｜%s x%d\n买家：%s｜卖家：%s\n成交：%d｜手续费：%d｜卖家实收：%d｜状态：%s\n",
 		purchase.ID,
 		purchase.ListingID,
 		marketplaceDisplayText(purchase.ItemName, marketplaceDisplayNameMaxLen, "-"),
 		purchase.Quantity,
-		purchase.BuyerID,
-		purchase.SellerID,
+		textfmt.Copyable(textfmt.TelegramNameText(buyerName, marketplaceDisplayNameMaxLen)),
+		textfmt.Copyable(textfmt.TelegramNameText(sellerName, marketplaceDisplayNameMaxLen)),
 		gross,
 		feeAmount,
 		sellerAmount,
 		marketplacePurchaseStatusText(purchase.Status),
 	)
+	line += fmt.Sprintf("买家 TG ID：%d", purchase.BuyerID)
 	if adminView {
+		line += fmt.Sprintf("｜卖家 TG ID：%d\n", purchase.SellerID)
 		line += fmt.Sprintf("类型：%s｜卡密预览：%s\n",
 			marketplaceTypeText(purchase.DeliveryType),
 			marketplaceDisplayText(purchase.CodePreview, marketplaceDisplayPreviewMaxLen, "-"),
 		)
-	} else if strings.TrimSpace(purchase.CodePreview) != "" {
-		line += fmt.Sprintf("卡密预览：%s\n", marketplaceDisplayText(purchase.CodePreview, marketplaceDisplayPreviewMaxLen, "-"))
+	} else {
+		line += "\n"
+		if strings.TrimSpace(purchase.CodePreview) != "" {
+			line += fmt.Sprintf("卡密预览：%s\n", marketplaceDisplayText(purchase.CodePreview, marketplaceDisplayPreviewMaxLen, "-"))
+		}
 	}
 	return line + "\n"
 }
@@ -3330,7 +3342,7 @@ func marketplaceStockText(stock int64, available bool) string {
 }
 
 func displayMarketplaceSeller(listing model.MarketplaceListing) string {
-	return marketplaceDisplayText(listing.SellerName, marketplaceDisplayNameMaxLen, fmt.Sprintf("%d", listing.SellerID))
+	return textfmt.TelegramNameText(storage.GroupNameIn(storage.DB, listing.SellerID, listing.SellerName), marketplaceDisplayNameMaxLen)
 }
 
 func marketplaceStatusText(status string) string {

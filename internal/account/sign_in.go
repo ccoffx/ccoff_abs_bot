@@ -223,13 +223,8 @@ func HandleUserSignIn(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return walletErr
 		}
 
-		result.UserName = displayName
-		if user.Nickname != "" {
-			result.UserName = user.Nickname
-		}
-		if strings.TrimSpace(result.UserName) == "" {
-			result.UserName = fmt.Sprintf("%d", userID)
-		}
+		user.DisplayName = displayName
+		result.UserName = user.GroupDisplayLabel()
 
 		// 先用签到日志唯一索引兜底防止并发重复签到。
 		// 这里先不 Create，等计算出 streak 后再写完整日志。
