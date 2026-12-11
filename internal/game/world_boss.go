@@ -3,6 +3,7 @@ package game
 import (
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"math"
 	"math/rand"
@@ -1183,23 +1184,24 @@ func handleWorldBossRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("🏆 **世界Boss伤害榜 · %s**\n\n", textfmt.EscapeMarkdown(event.Name)))
+	b.WriteString(fmt.Sprintf("🏆 <b>世界Boss伤害榜 · %s</b>\n\n", html.EscapeString(event.Name)))
 
+	labels := worldBossRankNames(participants)
 	for i, p := range participants {
 		preciseDamage := preciseWorldBossDamage(p)
 		b.WriteString(fmt.Sprintf(
-			"%d. `%s` 伤害：`%.2f`  实听：`%.0f`分  倍率：`%.2f`\n",
+			"%d. %s 伤害：<code>%.2f</code>  实听：<code>%.0f</code>分  倍率：<code>%.2f</code>\n",
 			i+1,
-			textfmt.EscapeMarkdown(p.UserName),
+			labels[p.UserID],
 			preciseDamage,
 			p.DeltaHours*60,
 			p.Multiplier,
 		))
 	}
 
-	b.WriteString("\n发送 `Boss明细` 查看本人的听书时长与伤害。\n")
+	b.WriteString("\n发送 <code>Boss明细</code> 查看本人的听书时长与伤害。\n")
 	b.WriteString(worldBossLiveRefreshNotice(event))
-	telegram.ReplyText(bot, msg.Chat.ID, b.String())
+	telegram.ReplyHTML(bot, msg.Chat.ID, b.String())
 }
 
 func sendWorldBossSettlement(bot *tgbotapi.BotAPI, event model.WorldBossEvent, killed bool, totalDamage float64) {
@@ -1207,10 +1209,11 @@ func sendWorldBossSettlement(bot *tgbotapi.BotAPI, event model.WorldBossEvent, k
 	participants, err := worldBossTopParticipants(event.BossID, 10)
 	if err != nil {
 		log.Printf("⚠️ 世界Boss结算排行读取失败: boss=%s err=%s", textfmt.FormatPlainValue(event.BossID), textfmt.FormatPlainError(err))
-		rankText.WriteString("排行读取失败，请稍后发送 `Boss排行` 查看。\n")
+		rankText.WriteString("排行读取失败，请稍后发送 <code>Boss排行</code> 查看。\n")
 	} else {
+		labels := worldBossRankNames(participants)
 		for i, p := range participants {
-			rankText.WriteString(fmt.Sprintf("%d. `%s` 伤害 `%.2f`\n", i+1, textfmt.EscapeMarkdown(p.UserName), p.Damage))
+			rankText.WriteString(fmt.Sprintf("%d. %s 伤害 <code>%.2f</code>\n", i+1, labels[p.UserID], p.Damage))
 		}
 		if rankText.Len() == 0 {
 			rankText.WriteString("本期暂无有效参与记录。\n")
@@ -1228,24 +1231,24 @@ func sendWorldBossSettlement(bot *tgbotapi.BotAPI, event model.WorldBossEvent, k
 			Where("boss_id = ? AND damage >= ? AND is_rewarded = ?", event.BossID, worldBossValidDamage, true).
 			Count(&validCount).Error; err != nil {
 			log.Printf("世界Boss有效奖励人数读取失败: %v", err)
-			rewardText = "击杀成功，奖励已结算；发送 `Boss明细` 查看个人奖励。"
+			rewardText = "击杀成功，奖励已结算；发送 <code>Boss明细</code> 查看个人奖励。"
 		} else if validCount == 0 {
-			rewardText = "击杀奖励：本期无人达到有效奖励门槛（最终伤害 ≥ 3），不发放个人积分、宗门贡献和声望，不生成 Boss 红包；天道奖池 `+10`。"
+			rewardText = "击杀奖励：本期无人达到有效奖励门槛（最终伤害 ≥ 3），不发放个人积分、宗门贡献和声望，不生成 Boss 红包；天道奖池 <code>+10</code>。"
 		} else {
-			rewardText = fmt.Sprintf("击杀奖励：有效参与 `%d` 人；积分池 `%d`、贡献池 `%d`、声望池 `6`，按有效伤害占比分配，先取整再按小数余数补齐；Boss 红包 `%d` 积分 / `%d` 份，仅本期有效参与修士可抢，发送 `抢` 领取；天道奖池 `+10`。", validCount, validCount+12, validCount*3+43, validCount*worldBossRedPacketPointsPerPerson, validCount)
+			rewardText = fmt.Sprintf("击杀奖励：有效参与 <code>%d</code> 人；积分池 <code>%d</code>、贡献池 <code>%d</code>、声望池 <code>6</code>，按有效伤害占比分配，先取整再按小数余数补齐；Boss 红包 <code>%d</code> 积分 / <code>%d</code> 份，仅本期有效参与修士可抢，发送 <code>抢</code> 领取；天道奖池 <code>+10</code>。", validCount, validCount+12, validCount*3+43, validCount*worldBossRedPacketPointsPerPerson, validCount)
 		}
 	}
 
 	notice := fmt.Sprintf(
-		"🌑 **【世界Boss结算】** 🌑\n\n"+
-			"Boss：**%s**\n"+
-			"结果：**%s**\n"+
-			"总伤害：`%.2f/%d`\n\n"+
+		"🌑 <b>【世界Boss结算】</b> 🌑\n\n"+
+			"Boss：<b>%s</b>\n"+
+			"结果：<b>%s</b>\n"+
+			"总伤害：<code>%.2f/%d</code>\n\n"+
 			"本期伤害仅按参与后的 Boss 时段实际听书时长计算，不计白天净修为。\n\n"+
 			"%s\n\n"+
-			"🏆 **伤害排行 Top 10**\n%s\n"+
-			"发送 `Boss排行` 可查看本期榜单。",
-		textfmt.EscapeMarkdown(event.Name),
+			"🏆 <b>伤害排行 Top 10</b>\n%s\n"+
+			"发送 <code>Boss排行</code> 可查看本期榜单。",
+		html.EscapeString(event.Name),
 		resultText,
 		totalDamage,
 		event.MaxHP,
@@ -1260,7 +1263,7 @@ func sendWorldBossSettlement(bot *tgbotapi.BotAPI, event model.WorldBossEvent, k
 		}
 	}
 	if targetChatID != 0 {
-		telegram.SendGroupAutoDeleteMessage(bot, targetChatID, notice)
+		telegram.ReplyHTML(bot, targetChatID, notice)
 	}
 }
 
@@ -1285,8 +1288,8 @@ func renderWorldBossLiveBoard(event model.WorldBossEvent) string {
 
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf(
-		"🌑 **世界Boss实时战榜**\n\nBoss：**%s**\n状态：`%s`\n血量：`%.2f/%d`\n参与人数：`%d`\n规则：实听小时 × `%.0f` ×（1 + 修为加成 + 宗门科技），无单人伤害上限\n\n",
-		textfmt.EscapeMarkdown(event.Name),
+		"🌑 <b>世界Boss实时战榜</b>\n\nBoss：<b>%s</b>\n状态：<code>%s</code>\n血量：<code>%.2f/%d</code>\n参与人数：<code>%d</code>\n规则：实听小时 × <code>%.0f</code> ×（1 + 修为加成 + 宗门科技），无单人伤害上限\n\n",
+		html.EscapeString(event.Name),
 		statusText,
 		event.CurrentHP,
 		event.MaxHP,
@@ -1295,7 +1298,7 @@ func renderWorldBossLiveBoard(event model.WorldBossEvent) string {
 	))
 
 	if participantsErr != nil {
-		b.WriteString("排行读取失败，请稍后发送 `Boss排行` 查看。\n")
+		b.WriteString("排行读取失败，请稍后发送 <code>Boss排行</code> 查看。\n")
 		b.WriteString(worldBossLiveRefreshNotice(event))
 		return b.String()
 	}
@@ -1305,12 +1308,13 @@ func renderWorldBossLiveBoard(event model.WorldBossEvent) string {
 		return b.String()
 	}
 
+	labels := worldBossRankNames(participants)
 	for i, p := range participants {
 		preciseDamage := preciseWorldBossDamage(p)
 		b.WriteString(fmt.Sprintf(
-			"%d. `%s` 伤害：`%.2f`  实听：`%.0f`分\n",
+			"%d. %s 伤害：<code>%.2f</code>  实听：<code>%.0f</code>分\n",
 			i+1,
-			textfmt.EscapeMarkdown(p.UserName),
+			labels[p.UserID],
 			preciseDamage,
 			p.DeltaHours*60,
 		))
@@ -1318,6 +1322,14 @@ func renderWorldBossLiveBoard(event model.WorldBossEvent) string {
 
 	b.WriteString(worldBossLiveRefreshNotice(event))
 	return b.String()
+}
+
+func worldBossRankNames(participants []model.WorldBossParticipant) map[int64]string {
+	labels := make(map[int64]string, len(participants))
+	for _, participant := range participants {
+		labels[participant.UserID] = textfmt.TelegramNameHTML(participant.UserID, participant.UserName)
+	}
+	return labels
 }
 
 func worldBossTopParticipants(bossID string, limit int) ([]model.WorldBossParticipant, error) {
@@ -1331,6 +1343,11 @@ func worldBossTopParticipants(bossID string, limit int) ([]model.WorldBossPartic
 	}
 	if err := query.Find(&participants).Error; err != nil {
 		return nil, err
+	}
+	names := storage.LoadGroupNicknames(storage.DB, participants, func(participant model.WorldBossParticipant) int64 { return participant.UserID })
+	for index := range participants {
+		participant := &participants[index]
+		participant.UserName = names.Or(participant.UserID, participant.UserName)
 	}
 	return participants, nil
 }
@@ -1379,7 +1396,7 @@ func ensureWorldBossLiveBoardSync(bot *tgbotapi.BotAPI, bossID string) error {
 	text := renderWorldBossLiveBoard(event)
 	if event.BoardChatID != 0 && event.BoardMessageID != 0 {
 		edit := tgbotapi.NewEditMessageText(event.BoardChatID, event.BoardMessageID, text)
-		edit.ParseMode = "Markdown"
+		edit.ParseMode = tgbotapi.ModeHTML
 		if _, err := bot.Send(telegram.PrepareCopyable(edit)); err == nil {
 			return nil
 		} else if telegram.IsTelegramMessageNotModifiedError(err) {
@@ -1392,8 +1409,7 @@ func ensureWorldBossLiveBoardSync(bot *tgbotapi.BotAPI, bossID string) error {
 		}
 	}
 
-	msg := tgbotapi.NewMessage(event.ChatID, text)
-	msg.ParseMode = "Markdown"
+	msg := telegram.NewHTMLMessage(event.ChatID, text)
 	sentMsg, err := telegram.SendNoAutoDelete(bot, msg)
 	if err != nil {
 		log.Printf("⚠️ 世界Boss实时战榜发送失败: boss=%s chat=%d err=%s", textfmt.FormatPlainValue(event.BossID), event.ChatID, textfmt.FormatTelegramSendError(err))

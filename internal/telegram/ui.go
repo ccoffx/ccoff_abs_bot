@@ -114,19 +114,30 @@ func ReplyTextChecked(bot *tgbotapi.BotAPI, chatID int64, text string) error {
 // replyTextToMessage 在群聊中引用用户原始消息回复，方便多人并发操作时确认反馈归属；
 // 私聊保持普通回复，引用发送失败时退回普通发送，避免反馈丢失。
 func ReplyTextToMessage(bot *tgbotapi.BotAPI, sourceMsg *tgbotapi.Message, text string) {
+	replyWithModeToMessage(bot, sourceMsg, text, tgbotapi.ModeMarkdown)
+}
+
+func ReplyHTMLToMessage(bot *tgbotapi.BotAPI, sourceMsg *tgbotapi.Message, text string) {
+	replyWithModeToMessage(bot, sourceMsg, text, tgbotapi.ModeHTML)
+}
+
+func replyWithModeToMessage(bot *tgbotapi.BotAPI, sourceMsg *tgbotapi.Message, text, mode string) {
 	if bot == nil || sourceMsg == nil || sourceMsg.Chat == nil {
 		return
 	}
-	if sourceMsg.Chat.IsPrivate() {
-		ReplyText(bot, sourceMsg.Chat.ID, text)
-		return
-	}
 	msg := tgbotapi.NewMessage(sourceMsg.Chat.ID, text)
-	msg.ParseMode = "Markdown"
-	msg.ReplyToMessageID = sourceMsg.MessageID
+	msg.ParseMode = mode
+	if !sourceMsg.Chat.IsPrivate() {
+		msg.ReplyToMessageID = sourceMsg.MessageID
+	}
 
 	if _, err := SendAutoDelete(bot, msg); err != nil {
 		log.Printf("发送 Telegram 引用回复失败: chat=%d message=%d err=%s", sourceMsg.Chat.ID, sourceMsg.MessageID, textfmt.FormatTelegramSendError(err))
-		ReplyText(bot, sourceMsg.Chat.ID, text)
+		if msg.ReplyToMessageID != 0 {
+			msg.ReplyToMessageID = 0
+			if _, err := SendAutoDelete(bot, msg); err != nil {
+				log.Printf("发送 Telegram 消息失败: chat=%d err=%s", sourceMsg.Chat.ID, textfmt.FormatTelegramSendError(err))
+			}
+		}
 	}
 }

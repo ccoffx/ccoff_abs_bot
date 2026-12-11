@@ -332,9 +332,9 @@ func formatBreakthroughRitualPanel(ritual model.BreakthroughRitual, guards []mod
 	if err := json.Unmarshal([]byte(ritual.RulesJSON), &rules); err != nil {
 		return "护道规则读取失败，请稍后再试。"
 	}
-	text := fmt.Sprintf("⚡ 护道招募 #%d\n\n道友：%s\n基础成功率：%.0f%% → 当前成功率：%.0f%%\n护道人数：%d/%d（每人 +1 个百分点）\n截止：%s（北京时间）；满5人提前渡劫\n\n参与先扣5积分；成功到账10积分，净赚5分；失败不返还，净损失5分。每人每天最多3次。\n未能执行突破时，护道投入原额退还。", ritual.ID, ritual.UserName, BreakthroughGuardSuccessRate(rules.SuccessRate, 0)*100, BreakthroughGuardSuccessRate(rules.SuccessRate, len(guards))*100, len(guards), BreakthroughGuardMax, ritual.Deadline.In(storage.DailyOperationsLocation).Format("15:04:05"))
+	text := fmt.Sprintf("⚡ 护道招募 #%d\n\n道友：%s\n基础成功率：%.0f%% → 当前成功率：%.0f%%\n护道人数：%d/%d（每人 +1 个百分点）\n截止：%s（北京时间）；满5人提前渡劫\n\n参与先扣5积分；成功到账10积分，净赚5分；失败不返还，净损失5分。每人每天最多3次。\n未能执行突破时，护道投入原额退还。", ritual.ID, textfmt.TelegramNameHTML(ritual.UserID, storage.GroupNameIn(storage.DB, ritual.UserID, ritual.UserName)), BreakthroughGuardSuccessRate(rules.SuccessRate, 0)*100, BreakthroughGuardSuccessRate(rules.SuccessRate, len(guards))*100, len(guards), BreakthroughGuardMax, ritual.Deadline.In(storage.DailyOperationsLocation).Format("15:04:05"))
 	for _, guard := range guards {
-		text += "\n🤝 " + guard.UserName
+		text += "\n🤝 " + textfmt.TelegramNameHTML(guard.UserID, storage.GroupNameIn(storage.DB, guard.UserID, guard.UserName))
 	}
 	return text
 }
@@ -374,7 +374,7 @@ func beginBreakthroughWithGuards(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mo
 		}
 		return
 	}
-	panel := tgbotapi.NewMessage(groupID, formatBreakthroughRitualPanel(*ritual, nil))
+	panel := telegram.NewHTMLMessage(groupID, formatBreakthroughRitualPanel(*ritual, nil))
 	panel.ReplyMarkup = breakthroughRitualMarkup(ritual.ID)
 	sent, err := telegram.SendAutoDelete(bot, panel)
 	if err == nil {
@@ -449,15 +449,16 @@ func refreshBreakthroughRitualPanelSync(bot *tgbotapi.BotAPI, id uint, result *B
 		if result.IsSuccess {
 			outcome = "成功；护道者各到账10积分（净赚5积分）"
 		}
-		text = fmt.Sprintf("⚡ 护道突破 #%d 已结算\n道友：%s\n结果：%s\n护道人数：%d\n最终成功率：%.0f%%，掷点：%d/100\n突破记录：#%d", id, ritual.UserName, outcome, result.GuardCount, result.SuccessRate*100, result.Roll, result.AttemptID)
+		text = fmt.Sprintf("⚡ 护道突破 #%d 已结算\n道友：%s\n结果：%s\n护道人数：%d\n最终成功率：%.0f%%，掷点：%d/100\n突破记录：#%d", id, textfmt.TelegramNameHTML(ritual.UserID, storage.GroupNameIn(storage.DB, ritual.UserID, ritual.UserName)), outcome, result.GuardCount, result.SuccessRate*100, result.Roll, result.AttemptID)
 	}
 	// Keep the persisted participants visible after settlement or cancellation.
 	if ritual.Status != BreakthroughRitualWaiting {
 		for _, guard := range guards {
-			text += "\n🤝 " + guard.UserName
+			text += "\n🤝 " + textfmt.TelegramNameHTML(guard.UserID, storage.GroupNameIn(storage.DB, guard.UserID, guard.UserName))
 		}
 	}
 	edit := tgbotapi.NewEditMessageText(ritual.ChatID, ritual.MessageID, text)
+	edit.ParseMode = tgbotapi.ModeHTML
 	edit.ReplyMarkup = &markup
 	if _, err := bot.Send(telegram.PrepareCopyable(edit)); err != nil && !telegram.IsTelegramMessageNotModifiedError(err) {
 		log.Printf("护道面板刷新失败: ritual=%d err=%s", id, textfmt.FormatTelegramSendError(err))

@@ -15,13 +15,14 @@ import (
 
 func TestCultivationRankShowsOwnerPerkAndHistoricalBonus(t *testing.T) {
 	setupListeningAbuseScheduleDB(t)
+	useCustomCultivationRealmTitle(t, 2, "斗师<进阶>&_试")
 	db := storage.DB
 	if err := db.AutoMigrate(&model.Cultivation{}, &model.Sect{}, &model.SectMember{}, &model.RankTitleHolder{}, &model.AutoDeleteMsg{}); err != nil {
 		t.Fatal(err)
 	}
 	for id := int64(1); id <= 4; id++ {
 		for _, row := range []any{
-			&model.User{TelegramID: id, Username: fmt.Sprintf("rank%d", id), AbsUserID: fmt.Sprintf("abs%d", id)},
+			&model.User{TelegramID: id, Username: fmt.Sprintf("login%d", id), DisplayName: fmt.Sprintf("rank%d", id), AbsUserID: fmt.Sprintf("abs%d", id)},
 			&model.Cultivation{UserID: id, ListeningInitialized: true, MajorRealm: 2, MinorRealm: 1, TotalAudioTime: float64(100 - id), PillAudioTime: 10},
 		} {
 			if err := db.Create(row).Error; err != nil {
@@ -98,6 +99,9 @@ func TestCultivationRankShowsOwnerPerkAndHistoricalBonus(t *testing.T) {
 	}
 	HandleCultivationRank(bot, 1)
 	text := <-texts
+	if strings.Count(text, "斗师&lt;进阶&gt;&amp;_试") != 4 {
+		t.Fatal("custom realm titles are not HTML-escaped", text)
+	}
 	entries := strings.Split(text, "\n\n")
 	if len(entries) < 6 {
 		t.Fatal("incomplete ranking", text)
@@ -109,14 +113,14 @@ func TestCultivationRankShowsOwnerPerkAndHistoricalBonus(t *testing.T) {
 		{"宗主专享", "+0.000"},
 	} {
 		entry := entries[i+1]
-		if !strings.Contains(entry, fmt.Sprintf("rank%d", i+1)) || strings.Contains(entry, "宗主专享") != (expected.perk != "") || strings.Contains(entry, "累计宗主额外修为") != (expected.bonus != "") {
+		if !strings.Contains(entry, fmt.Sprintf(`<a href="tg://user?id=%d">rank%d</a>`, i+1, i+1)) || strings.Contains(entry, "宗主专享") != (expected.perk != "") || strings.Contains(entry, "累计宗主额外修为") != (expected.bonus != "") {
 			t.Errorf("incorrect identity or bonus visibility for rank %d: %s", i+1, entry)
 		}
 		if expected.bonus != "" && !strings.Contains(entry, expected.bonus) {
 			t.Error("incorrect accumulated bonus", entry)
 		}
 	}
-	if !strings.Contains(text, "总修为 `109.0`") || !strings.Contains(text, "创建宗门成为宗主") || !strings.Contains(text, "身份变更次日生效") {
+	if !strings.Contains(text, "总修为 <code>109.0</code>") || !strings.Contains(text, "创建宗门成为宗主") || !strings.Contains(text, "身份变更次日生效") || strings.Contains(text, "login") {
 		t.Fatal("totals changed or perk promotion missing", text)
 	}
 }

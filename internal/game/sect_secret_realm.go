@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"html"
 	"log"
 	"math"
 	"strconv"
@@ -420,6 +421,10 @@ func sectSecretRealmRealmMarkdown(major int, minor int) string {
 	return textfmt.EscapeMarkdown(GetRealmName(&model.Cultivation{MajorRealm: major, MinorRealm: minor}))
 }
 
+func sectSecretRealmRealmHTML(major int, minor int) string {
+	return html.EscapeString(GetRealmName(&model.Cultivation{MajorRealm: major, MinorRealm: minor}))
+}
+
 func sectSecretRealmDropMarkdown(itemName string, quantity int) string {
 	itemName = strings.TrimSpace(itemName)
 	if itemName == "" || quantity <= 0 {
@@ -433,11 +438,28 @@ func sectSecretRealmGuardianSummaryMarkdown(event model.SectSecretRealmEvent) st
 		return "护道者：无\n"
 	}
 	return fmt.Sprintf(
-		"护道者：`%s`（%s，加持 +`%d%%`）\n",
-		textfmt.EscapeMarkdown(event.GuardianName),
+		"护道者：%s（%s，加持 +`%d%%`）\n",
+		textfmt.Copyable(storage.GroupNameIn(storage.DB, event.GuardianUserID, event.GuardianName)),
 		sectSecretRealmRealmMarkdown(event.GuardianMajorRealm, event.GuardianMinorRealm),
 		event.GuardianBonusPercent,
 	)
+}
+
+func sectSecretRealmDropHTML(itemName string, quantity int) string {
+	itemName = strings.TrimSpace(itemName)
+	if itemName == "" || quantity <= 0 {
+		return "无"
+	}
+	return fmt.Sprintf("%s x<code>%d</code>", html.EscapeString(itemName), quantity)
+}
+
+func sectSecretRealmGuardianSummaryHTML(event model.SectSecretRealmEvent) string {
+	if event.GuardianUserID == 0 || event.GuardianBonusPercent <= 0 {
+		return "护道者：无\n"
+	}
+	name := storage.GroupNameIn(storage.DB, event.GuardianUserID, event.GuardianName)
+	return fmt.Sprintf("护道者：%s（%s，加持 +<code>%d%%</code>）\n", textfmt.TelegramNameHTML(event.GuardianUserID, name),
+		sectSecretRealmRealmHTML(event.GuardianMajorRealm, event.GuardianMinorRealm), event.GuardianBonusPercent)
 }
 
 func applySectSecretRealmRewardMultiplier(base int, percent int) int {
@@ -1819,17 +1841,17 @@ func sendSectSecretRealmSettlement(bot *tgbotapi.BotAPI, event model.SectSecretR
 
 	var rankText strings.Builder
 	if participantsErr != nil {
-		rankText.WriteString("排行读取失败，请稍后发送 `宗门秘境排行` 查看。\n")
+		rankText.WriteString("排行读取失败，请稍后发送 <code>宗门秘境排行</code> 查看。\n")
 	} else if len(participants) == 0 {
 		rankText.WriteString("本次暂无有效参与记录。\n")
 	} else {
 		for i, p := range participants {
-			dropText := sectSecretRealmDropMarkdown(p.RewardDropItem, p.RewardDropQuantity)
+			dropText := sectSecretRealmDropHTML(p.RewardDropItem, p.RewardDropQuantity)
 			rankText.WriteString(fmt.Sprintf(
-				"%d. `%s` %s 新增 `%.1f` 小时，积分 +`%d`，贡献 +`%d`，声望 +`%d`，境界加成：积分 +`%d`，贡献/声望 +`%d/%d%%`，护道 +`%d%%`，掉落 %s\n",
+				"%d. %s %s 新增 <code>%.1f</code> 小时，积分 +<code>%d</code>，贡献 +<code>%d</code>，声望 +<code>%d</code>，境界加成：积分 +<code>%d</code>，贡献/声望 +<code>%d/%d%%</code>，护道 +<code>%d%%</code>，掉落 %s\n",
 				i+1,
-				textfmt.EscapeMarkdown(p.UserName),
-				sectSecretRealmRealmMarkdown(p.MajorRealm, p.MinorRealm),
+				textfmt.TelegramNameHTML(p.UserID, p.UserName),
+				sectSecretRealmRealmHTML(p.MajorRealm, p.MinorRealm),
 				p.DeltaHours,
 				p.RewardPoints,
 				p.RewardContribution,
@@ -1853,24 +1875,24 @@ func sendSectSecretRealmSettlement(bot *tgbotapi.BotAPI, event model.SectSecretR
 		log.Printf("宗门秘境结算公告配置快照读取失败: realm=%s err=%s", textfmt.FormatPlainValue(event.RealmID), textfmt.FormatPlainError(err))
 		return 0
 	}
-	guardianText := sectSecretRealmGuardianSummaryMarkdown(updatedEvent)
+	guardianText := sectSecretRealmGuardianSummaryHTML(updatedEvent)
 
 	notice := fmt.Sprintf(
-		"🏯 **【宗门秘境结算】** 🏯\n\n"+
-			"宗门：**%s**\n"+
-			"秘境：**%s**\n"+
-			"档位：`%s`\n"+
+		"🏯 <b>【宗门秘境结算】</b> 🏯\n\n"+
+			"宗门：<b>%s</b>\n"+
+			"秘境：<b>%s</b>\n"+
+			"档位：<code>%s</code>\n"+
 			"%s"+
-			"参与人数：`%d`\n"+
-			"累计新增净修为：`%.1f` 小时\n\n"+
-			"发放积分：`%d`\n"+
-			"发放贡献：`%d`\n"+
-			"发放声望：`%d`\n"+
-			"发放掉落：`%d` 件\n\n"+
-			"🏆 **秘境排行 Top 10**\n%s",
-		textfmt.EscapeMarkdown(sect.Name),
-		textfmt.EscapeMarkdown(updatedEvent.Name),
-		textfmt.EscapeMarkdown(profile.Name),
+			"参与人数：<code>%d</code>\n"+
+			"累计新增净修为：<code>%.1f</code> 小时\n\n"+
+			"发放积分：<code>%d</code>\n"+
+			"发放贡献：<code>%d</code>\n"+
+			"发放声望：<code>%d</code>\n"+
+			"发放掉落：<code>%d</code> 件\n\n"+
+			"🏆 <b>秘境排行 Top 10</b>\n%s",
+		html.EscapeString(sect.Name),
+		html.EscapeString(updatedEvent.Name),
+		html.EscapeString(profile.Name),
 		guardianText,
 		updatedEvent.ParticipantCount,
 		updatedEvent.TotalDeltaHours,
@@ -1886,8 +1908,7 @@ func sendSectSecretRealmSettlement(bot *tgbotapi.BotAPI, event model.SectSecretR
 		targetChatID = fallbackChatID
 	}
 	if targetChatID != 0 {
-		msg := tgbotapi.NewMessage(targetChatID, notice)
-		msg.ParseMode = "Markdown"
+		msg := telegram.NewHTMLMessage(targetChatID, notice)
 		if _, err := telegram.SendAutoDelete(bot, msg); err != nil {
 			log.Printf("宗门秘境结算公告发送失败: realm=%s err=%s", textfmt.FormatPlainValue(event.RealmID), textfmt.FormatTelegramSendError(err))
 			return 0
@@ -1926,10 +1947,10 @@ func renderSectSecretRealmLiveBoard(event model.SectSecretRealmEvent) string {
 
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf(
-		"🏯 **宗门秘境实时榜**\n\n宗门：**%s**\n秘境：**%s**\n档位：`%s`\n状态：`%s`\n剩余：`%d` 分钟\n参与人数：`%d`\n累计秘境净修为：`%.2f` 小时\n预计奖励：积分 +`%d` / 贡献 +`%d` / 声望 +`%d`\n%s\n",
-		textfmt.EscapeMarkdown(sect.Name),
-		textfmt.EscapeMarkdown(event.Name),
-		textfmt.EscapeMarkdown(profile.Name),
+		"🏯 <b>宗门秘境实时榜</b>\n\n宗门：<b>%s</b>\n秘境：<b>%s</b>\n档位：<code>%s</code>\n状态：<code>%s</code>\n剩余：<code>%d</code> 分钟\n参与人数：<code>%d</code>\n累计秘境净修为：<code>%.2f</code> 小时\n预计奖励：积分 +<code>%d</code> / 贡献 +<code>%d</code> / 声望 +<code>%d</code>\n%s\n",
+		html.EscapeString(sect.Name),
+		html.EscapeString(event.Name),
+		html.EscapeString(profile.Name),
 		statusText,
 		remaining,
 		event.ParticipantCount,
@@ -1937,21 +1958,21 @@ func renderSectSecretRealmLiveBoard(event model.SectSecretRealmEvent) string {
 		event.TotalRewardPoints,
 		event.TotalRewardContribution,
 		event.TotalRewardPrestige,
-		sectSecretRealmGuardianSummaryMarkdown(event),
+		sectSecretRealmGuardianSummaryHTML(event),
 	))
 
 	if participantsErr != nil {
-		b.WriteString("排行读取失败，请稍后发送 `宗门秘境排行` 查看。\n")
+		b.WriteString("排行读取失败，请稍后发送 <code>宗门秘境排行</code> 查看。\n")
 	} else if len(participants) == 0 {
 		b.WriteString("暂无道友进入秘境。\n")
 	} else {
-		b.WriteString("🏆 **实时排行 Top 10**\n")
+		b.WriteString("🏆 <b>实时排行 Top 10</b>\n")
 		for i, p := range participants {
 			b.WriteString(fmt.Sprintf(
-				"%d. `%s` %s 秘境净修为 `%.2f`h，实听 `%.0f`分，预计积分 +`%d`\n",
+				"%d. %s %s 秘境净修为 <code>%.2f</code>h，实听 <code>%.0f</code>分，预计积分 +<code>%d</code>\n",
 				i+1,
-				textfmt.EscapeMarkdown(p.UserName),
-				sectSecretRealmRealmMarkdown(p.MajorRealm, p.MinorRealm),
+				textfmt.TelegramNameHTML(p.UserID, p.UserName),
+				sectSecretRealmRealmHTML(p.MajorRealm, p.MinorRealm),
 				p.DeltaHours,
 				p.RawDeltaSeconds/60,
 				p.RewardPoints,
@@ -1974,6 +1995,11 @@ func sectSecretRealmTopParticipants(realmID string, limit int) ([]model.SectSecr
 	}
 	if err := query.Find(&participants).Error; err != nil {
 		return nil, err
+	}
+	names := storage.LoadGroupNicknames(storage.DB, participants, func(participant model.SectSecretRealmParticipant) int64 { return participant.UserID })
+	for index := range participants {
+		participant := &participants[index]
+		participant.UserName = names.Or(participant.UserID, participant.UserName)
 	}
 	return participants, nil
 }
@@ -2024,7 +2050,7 @@ func ensureSectSecretRealmLiveBoardSync(bot *tgbotapi.BotAPI, realmID string) er
 	text := renderSectSecretRealmLiveBoard(event)
 	if event.BoardChatID != 0 && event.BoardMessageID != 0 {
 		edit := tgbotapi.NewEditMessageText(event.BoardChatID, event.BoardMessageID, text)
-		edit.ParseMode = "Markdown"
+		edit.ParseMode = tgbotapi.ModeHTML
 		if _, err := bot.Send(telegram.PrepareCopyable(edit)); err == nil {
 			return nil
 		} else if telegram.IsTelegramMessageNotModifiedError(err) {
@@ -2037,8 +2063,7 @@ func ensureSectSecretRealmLiveBoardSync(bot *tgbotapi.BotAPI, realmID string) er
 		}
 	}
 
-	msg := tgbotapi.NewMessage(targetChatID, text)
-	msg.ParseMode = "Markdown"
+	msg := telegram.NewHTMLMessage(targetChatID, text)
 	sentMsg, err := telegram.SendNoAutoDelete(bot, msg)
 	if err != nil {
 		log.Printf("⚠️ 宗门秘境实时榜发送失败: realm=%s chat=%d err=%s", textfmt.FormatPlainValue(event.RealmID), targetChatID, textfmt.FormatTelegramSendError(err))
@@ -2101,15 +2126,15 @@ func handleSectSecretRealmRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		telegram.ReplyText(bot, chatID, "❌ 秘境配置快照读取失败，请联系管理员处理。")
 		return
 	}
-	b.WriteString(fmt.Sprintf("🏆 **宗门秘境排行 · %s**\n档位：`%s`\n\n", textfmt.EscapeMarkdown(event.Name), textfmt.EscapeMarkdown(profile.Name)))
+	b.WriteString(fmt.Sprintf("🏆 <b>宗门秘境排行 · %s</b>\n档位：<code>%s</code>\n\n", html.EscapeString(event.Name), html.EscapeString(profile.Name)))
 
 	for i, p := range participants {
-		dropText := sectSecretRealmDropMarkdown(p.RewardDropItem, p.RewardDropQuantity)
+		dropText := sectSecretRealmDropHTML(p.RewardDropItem, p.RewardDropQuantity)
 		b.WriteString(fmt.Sprintf(
-			"%d. `%s` %s 新增：`%.1f` 小时，积分 +`%d`，贡献 +`%d`，声望 +`%d`，掉落 %s\n",
+			"%d. %s %s 新增：<code>%.1f</code> 小时，积分 +<code>%d</code>，贡献 +<code>%d</code>，声望 +<code>%d</code>，掉落 %s\n",
 			i+1,
-			textfmt.EscapeMarkdown(p.UserName),
-			sectSecretRealmRealmMarkdown(p.MajorRealm, p.MinorRealm),
+			textfmt.TelegramNameHTML(p.UserID, p.UserName),
+			sectSecretRealmRealmHTML(p.MajorRealm, p.MinorRealm),
 			p.DeltaHours,
 			p.RewardPoints,
 			p.RewardContribution,
@@ -2119,7 +2144,7 @@ func handleSectSecretRealmRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 
 	b.WriteString(sectSecretRealmLiveRefreshNotice(event))
-	telegram.ReplyText(bot, chatID, b.String())
+	telegram.ReplyHTML(bot, chatID, b.String())
 }
 
 func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, args []string) {
@@ -2140,7 +2165,7 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 		}
 		parsed, err := strconv.ParseInt(strings.TrimSpace(args[0]), 10, 64)
 		if err != nil || parsed <= 0 {
-			telegram.ReplyText(bot, chatID, "❌ 用法：`宗门秘境明细` 或 `宗门秘境明细 用户ID`")
+			telegram.ReplyHTML(bot, chatID, "❌ 用法：<code>宗门秘境明细</code> 或 <code>宗门秘境明细 用户ID</code>")
 			return
 		}
 		targetUserID = parsed
@@ -2182,32 +2207,32 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 	if participant.RawCapped {
 		capText = "是"
 	}
-	dropText := sectSecretRealmDropMarkdown(participant.RewardDropItem, participant.RewardDropQuantity)
+	dropText := sectSecretRealmDropHTML(participant.RewardDropItem, participant.RewardDropQuantity)
 	baselineText := "旧记录未保存日基线"
 	if participant.ListeningSnapshot.BaselineDay != "" {
 		baselineText = fmt.Sprintf("%s，%.2f 小时", participant.ListeningSnapshot.BaselineDay, participant.ListeningSnapshot.BaselineSeconds/3600)
 	}
-	telegram.ReplyText(bot, chatID, fmt.Sprintf(
-		"📜 **宗门秘境明细 · %s**\n\n"+
-			"道友：`%s`\n"+
+	telegram.ReplyHTML(bot, chatID, fmt.Sprintf(
+		"📜 <b>宗门秘境明细 · %s</b>\n\n"+
+			"道友：%s\n"+
 			"境界：%s\n"+
-			"档位：`%s`\n"+
-			"状态：`%s`\n\n"+
+			"档位：<code>%s</code>\n"+
+			"状态：<code>%s</code>\n\n"+
 			"有效听书基线：%s\n"+
-			"观测增量：`%.2f` 小时\n"+
-			"墙钟上限：`%.2f` 小时\n"+
-			"是否封顶：`%s`\n"+
-			"采用增量：`%.2f` 小时\n"+
-			"秘境压制后：`%.2f` 小时\n"+
-			"护道加成：`%d%%`\n"+
-			"最终秘境净修为：`%.2f` 小时\n\n"+
-			"积分 +`%d`，贡献 +`%d`，声望 +`%d`，掉落 %s%s",
-		textfmt.EscapeMarkdown(event.Name),
-		textfmt.EscapeMarkdown(participant.UserName),
-		sectSecretRealmRealmMarkdown(participant.MajorRealm, participant.MinorRealm),
-		textfmt.EscapeMarkdown(profile.Name),
-		event.Status,
-		baselineText,
+			"观测增量：<code>%.2f</code> 小时\n"+
+			"墙钟上限：<code>%.2f</code> 小时\n"+
+			"是否封顶：<code>%s</code>\n"+
+			"采用增量：<code>%.2f</code> 小时\n"+
+			"秘境压制后：<code>%.2f</code> 小时\n"+
+			"护道加成：<code>%d%%</code>\n"+
+			"最终秘境净修为：<code>%.2f</code> 小时\n\n"+
+			"积分 +<code>%d</code>，贡献 +<code>%d</code>，声望 +<code>%d</code>，掉落 %s%s",
+		html.EscapeString(event.Name),
+		textfmt.TelegramNameHTML(participant.UserID, storage.GroupNameIn(storage.DB, participant.UserID, participant.UserName)),
+		sectSecretRealmRealmHTML(participant.MajorRealm, participant.MinorRealm),
+		html.EscapeString(profile.Name),
+		html.EscapeString(event.Status),
+		html.EscapeString(baselineText),
 		participant.ObservedRawDeltaSeconds/3600,
 		participant.WallClockCapSeconds/3600,
 		capText,

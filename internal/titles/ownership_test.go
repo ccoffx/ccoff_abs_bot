@@ -121,6 +121,31 @@ func TestAccountRealmTitlesExistWithoutPlayingAndFollowRealm(t *testing.T) {
 	}
 }
 
+func TestRealmTitleEscapesHTMLBodyButNotButton(t *testing.T) {
+	setupTitleTestDB(t)
+	if err := storage.DB.Model(&model.CultivationRealmConfig{}).Where("major_realm = ?", 2).Update("title_name", "斗师<进阶>&_试").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := RefreshDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	text, markup, err := Render(-100, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(text, "三星斗师&lt;进阶&gt;&amp;_试") != 2 || strings.Contains(text, "斗师<进阶>") {
+		t.Fatal("realm title is not HTML-escaped in both profile fields", text)
+	}
+	for _, row := range markup.InlineKeyboard {
+		for _, button := range row {
+			if button.Text == "佩戴 · 三星斗师<进阶>&_试" {
+				return
+			}
+		}
+	}
+	t.Fatal("realm title button does not preserve the original text")
+}
+
 func TestOtherTitleSelectionPreservedThenFallsBackToLatestRealm(t *testing.T) {
 	setupTitleTestDB(t)
 	registerTestGroupTitle(t)
@@ -230,7 +255,7 @@ func TestGameTitleLeaderboardKeepsIncumbentFirstOnTiedCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "现任：现任道友 · 5 次\n1. 现任道友 · 5 次\n2. 挑战者 · 5 次") {
+	if !strings.Contains(out, "现任：<a href=\"tg://user?id=2\">现任道友</a> · 5 次\n1. <a href=\"tg://user?id=2\">现任道友</a> · 5 次\n2. <a href=\"tg://user?id=1\">挑战者</a> · 5 次") {
 		t.Fatal("game title leaderboard disagrees with the tied incumbent", out)
 	}
 }

@@ -11,6 +11,26 @@ import (
 	"ccoff-abs-bot/internal/storage"
 )
 
+func useCustomCultivationRealmTitle(t *testing.T, major int, title string) {
+	t.Helper()
+	rules := buildDefaultCultivationRuleSet("test")
+	realmConfig := rules.Realms[major]
+	realmConfig.TitleName = title
+	rules.Realms[major] = realmConfig
+	if err := ValidateCultivationRuleSet(rules); err != nil {
+		t.Fatal(err)
+	}
+	cultivationRuleCache.mu.Lock()
+	previous := cultivationRuleCache.rules
+	cultivationRuleCache.rules = rules
+	cultivationRuleCache.mu.Unlock()
+	t.Cleanup(func() {
+		cultivationRuleCache.mu.Lock()
+		cultivationRuleCache.rules = previous
+		cultivationRuleCache.mu.Unlock()
+	})
+}
+
 func TestDouQiRealmDefaultsAndFallbackDisplay(t *testing.T) {
 	rules := buildDefaultCultivationRuleSet("test")
 	if err := ValidateCultivationRuleSet(rules); err != nil {

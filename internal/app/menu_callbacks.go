@@ -77,6 +77,9 @@ func handleMenuCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool {
 	if cb == nil || cb.From == nil {
 		return false
 	}
+	if handleNicknameCallback(bot, cb) {
+		return true
+	}
 	if strings.HasPrefix(cb.Data, shopCallbackPrefix) {
 		handleShopCallback(bot, cb)
 		return true
@@ -232,6 +235,7 @@ func renderFeatureMenu(key string, userID int64) (string, tgbotapi.InlineKeyboar
 	case "profile":
 		return "📋 **【我的档案】**", menuMarkup(
 			menuCmdRow("👤 我的信息", "profile"),
+			tgbotapi.NewInlineKeyboardRow(nicknameButton("🏷 群内昵称", "home")),
 			menuCmdRow("🏅 我的称号", "titles"),
 			menuCmdRow("📊 听书报告", "report"),
 			menuCmdRow("📒 我的流水", "flow"),

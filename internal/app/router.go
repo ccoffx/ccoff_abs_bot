@@ -163,13 +163,17 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 				pastedCashoutSession = session
 			}
 		}
-		if text == "取消" || (pastedCashoutSession == nil && !pricePromptReply && strings.Contains(text, "返回")) {
+		if text == "取消" || (pastedCashoutSession == nil && !pricePromptReply && strings.Contains(text, "返回") && (session == nil || session.GetStep() != nicknameInput || text == "返回主菜单")) {
 			step := ""
 			if session != nil {
 				step = session.GetStep()
 			}
 			if text == "取消" {
 				switch step {
+				case nicknameInput, nicknameConfirm:
+					telegram.ClearSession(userID)
+					telegram.SendUserMainMenu(bot, chatID, "已取消，昵称和积分未变。")
+					return
 				case "WAITING_BOOK_CONFIRM":
 					if rejectStaleBookRequestReply(bot, msg, session) {
 						return
@@ -206,7 +210,11 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		quoteCodeCashout(bot, msg, pastedCashoutSession, text)
 		return
 	}
-	if msg.Chat.IsPrivate() && text != bookRequestPriceCommand && !pricePromptReply {
+	session := telegram.GetSession(userID)
+	if handleNicknameMessage(bot, msg, session) {
+		return
+	}
+	if msg.Chat.IsPrivate() && text != bookRequestPriceCommand && text != nicknameCommand && !pricePromptReply {
 		if textfmt.IsReservedBotInput(text) {
 			market.LeaveSpiritFireListing(userID)
 			game.LeaveSpiritFireLoadout(userID)
@@ -217,7 +225,6 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		}
 	}
 
-	session := telegram.GetSession(userID)
 	if handleBookRequestPriceAdminMessage(bot, msg, text, session) {
 		return
 	}
@@ -346,18 +353,13 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			}
 		}
 
-		progressText := fmt.Sprintf("`[%s]` **%d/300**", bar, currentPool)
+		progressText := fmt.Sprintf("<code>[%s]</code> <b>%d/300</b>", bar, currentPool)
 		if !poolAvailable {
-			progressText = "`读取失败`"
+			progressText = "<code>读取失败</code>"
 		}
-		reply := fmt.Sprintf("🌊 **【天道大奖池·实时勘测】** 🌊\n\n当前天地灵气汇聚进度：\n%s\n\n💡 *当进度达到 300 时，天道将自动降下 30 份全服大红包！*\n👉 赶紧去听书精进，或者呼唤老怪出关吧！", progressText)
-
-		if msg.Chat.IsPrivate() {
-			if _, err := telegram.SendAutoDelete(bot, tgbotapi.NewMessage(chatID, reply)); err != nil {
-				log.Printf("发送天道奖池私聊状态失败: chat=%d err=%s", chatID, textfmt.FormatTelegramSendError(err))
-			}
-		} else {
-			telegram.SendGroupAutoDeleteMessage(bot, chatID, reply)
+		reply := fmt.Sprintf("🌊 <b>【天道大奖池·实时勘测】</b> 🌊\n\n当前天地灵气汇聚进度：\n%s\n\n💡 <i>当进度达到 300 时，天道将自动降下 30 份全服大红包！</i>\n👉 赶紧去听书精进，或者呼唤老怪出关吧！", progressText)
+		if _, err := telegram.SendAutoDelete(bot, telegram.NewHTMLMessage(chatID, reply)); err != nil {
+			log.Printf("发送天道奖池状态失败: chat=%d err=%s", chatID, textfmt.FormatTelegramSendError(err))
 		}
 		return
 	}
@@ -575,7 +577,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 
 				// 渲染全新的多维档案面板
 				info := fmt.Sprintf("👤 **我的账户档案**\n\n"+
-					"🏷️ **当前名称**: `%s`\n"+
+					"🏷️ **群内昵称**: %s\n"+
 					"🆔 **TG 绑定ID**: `%d`\n"+
 					"🌍 **当前积分**: `%d`\n"+
 					"⏳ **账号状态（本地）**: %s\n"+
@@ -592,7 +594,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 					"🍵 回气丹: `%s` 次\n"+
 					"💊 青灵养气丹: `%s` 次\n"+
 					"🍎 万载灵髓: `%s` 次 *(每月限额)*",
-					textfmt.EscapeMarkdown(u.DisplayLabel()), userID, u.Points, statusText,
+					textfmt.Copyable(u.GroupDisplayLabel()), userID, u.Points, statusText,
 					realmStr, cul.TotalAudioTime+cul.PillAudioTime, cul.TotalAudioTime, cul.PillAudioTime, todayEffectiveHoursText, ownerBonusText, cul.TribulationFails,
 					game.ManualPillUsageCountText(countHuiQi, 3, errHuiQi == nil),
 					game.ManualPillUsageCountText(countQingLingYangQi, 2, errQingLingYangQi == nil),
@@ -600,6 +602,9 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 
 				if listeningFreshness.Notice != "" {
 					info += "\n\n" + listeningFreshness.Notice
+				}
+				if u.AbsUserID != "" {
+					info += "\n🎧 **ABS 登录名**: " + textfmt.Copyable(u.Username)
 				}
 				telegram.ReplyText(bot, chatID, info)
 			} else if errors.Is(userErr, gorm.ErrRecordNotFound) {

@@ -317,7 +317,7 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 	if config.AppConfig.NoticeGroupID != 0 && !telegram.IsMessageFromNoticeGroup(msg) && !telegram.IsUserInGroupFresh(bot, msg.From.ID, config.AppConfig.NoticeGroupID) {
 		if msg.Chat.IsPrivate() {
-			telegram.ReplyText(bot, msg.Chat.ID, "⚠️ **访问受限：您尚未加入官方群组！**\n👉 请先加群后再参与抢红包。")
+			telegram.ReplyText(bot, msg.Chat.ID, "⚠️ <b>访问受限：您尚未加入官方群组！</b>\n👉 请先加群后再参与抢红包。")
 		}
 		return
 	}
@@ -330,15 +330,19 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if userName == "" {
 		userName = msg.From.FirstName
 	}
-	safeName := textfmt.EscapeMarkdown(userName)
+	snapshotName := textfmt.EscapeMarkdown(userName)
+	safeName := textfmt.TelegramNameHTML(userID, textfmt.GetTelegramDisplayName(msg.From))
 
 	var u model.User
 	if walletUser, _, err := storage.EnsureUserWallet(msg.From); err != nil {
 		log.Printf("❌ 创建幽灵钱包失败: user=%d err=%s", userID, textfmt.FormatPlainError(err))
-		telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("❌ @%s 钱包初始化失败，请稍后重试。", safeName))
+		telegram.ReplyHTML(bot, chatID, fmt.Sprintf("❌ %s 钱包初始化失败，请稍后重试。", safeName))
 		return
 	} else {
 		u = walletUser
+	}
+	if u.Nickname != "" {
+		safeName = textfmt.TelegramNameHTML(userID, u.Nickname)
 	}
 
 	prefix := "HB-"
@@ -352,7 +356,7 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	var packet model.RedPacket
 
 	// 🛡️ 采用乐观锁 CAS + 唯一索引双保险，杜绝重复领取。
-	result, err := executeRedPacketGrabWithRetry(userID, safeName, prefix)
+	result, err := executeRedPacketGrabWithRetry(userID, snapshotName, prefix)
 	if err == nil {
 		packet = result.Packet
 		grabPoints = result.Points
@@ -370,30 +374,30 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		}
 		if redPacketStateErr != nil {
 			log.Printf("⚠️ 红包领取状态读取失败: user=%d prefix=%s err=%s", userID, textfmt.FormatPlainValue(prefix), textfmt.FormatPlainError(redPacketStateErr))
-			telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("⚠️ @%s 红包状态暂时读取失败，请稍后再试。", safeName))
+			telegram.ReplyHTML(bot, chatID, fmt.Sprintf("⚠️ %s 红包状态暂时读取失败，请稍后再试。", safeName))
 		} else if errors.Is(err, storage.ErrAlreadyGrabbed) || (errors.Is(err, gorm.ErrRecordNotFound) && alreadyGrabbedAll) {
 			if prefix == "FS-" {
-				telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("✋ @%s 您已经在这场机缘中沾过仙气了，不可多贪！", safeName))
+				telegram.ReplyHTML(bot, chatID, fmt.Sprintf("✋ %s 您已经在这场机缘中沾过仙气了，不可多贪！", safeName))
 			} else {
-				telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("✋ @%s 你已经抢过这个红包啦！", safeName))
+				telegram.ReplyHTML(bot, chatID, fmt.Sprintf("✋ %s 你已经抢过这个红包啦！", safeName))
 			}
 		} else if errors.Is(err, gorm.ErrRecordNotFound) && ineligibleWorldBossPacket {
-			telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("⚔️ @%s 这份 Boss 红包仅限本期最终伤害达标（≥3）的有效参与道友领取。", safeName))
+			telegram.ReplyHTML(bot, chatID, fmt.Sprintf("⚔️ %s 这份 Boss 红包仅限本期最终伤害达标（≥3）的有效参与道友领取。", safeName))
 		} else if errors.Is(err, storage.ErrConcurrentRedPacketGrabRetry) {
 			log.Printf("⚠️ 红包领取并发重试耗尽: user=%d prefix=%s err=%s", userID, textfmt.FormatPlainValue(prefix), textfmt.FormatPlainError(err))
 			if prefix == "FS-" {
-				telegram.SendGroupAutoDeleteMessage(bot, chatID, "⏳ 当前仙缘争抢太激烈，请再发送 `沾仙气` 试一次。")
+				telegram.ReplyHTML(bot, chatID, "⏳ 当前仙缘争抢太激烈，请再发送 <code>沾仙气</code> 试一次。")
 			} else {
-				telegram.SendGroupAutoDeleteMessage(bot, chatID, "⏳ 当前红包争抢太激烈，请再抢一次。")
+				telegram.ReplyHTML(bot, chatID, "⏳ 当前红包争抢太激烈，请再抢一次。")
 			}
 		} else {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				log.Printf("⚠️ 红包领取失败: user=%d prefix=%s err=%s", userID, textfmt.FormatPlainValue(prefix), textfmt.FormatPlainError(err))
 			}
 			if prefix == "FS-" {
-				telegram.SendGroupAutoDeleteMessage(bot, chatID, "🫙 哎呀手慢了，当前天地福泽已被瓜分完毕，静待下一位大能飞升吧！")
+				telegram.ReplyHTML(bot, chatID, "🫙 哎呀手慢了，当前天地福泽已被瓜分完毕，静待下一位大能飞升吧！")
 			} else {
-				telegram.SendGroupAutoDeleteMessage(bot, chatID, "🫙 哎呀手慢了，当前没有正在发放的红包，或者已经被抢光啦！")
+				telegram.ReplyHTML(bot, chatID, "🫙 哎呀手慢了，当前没有正在发放的红包，或者已经被抢光啦！")
 			}
 		}
 		return
@@ -402,9 +406,9 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	var balanceText string
 	if err := storage.DB.Where("telegram_id = ?", userID).First(&u).Error; err != nil {
 		log.Printf("⚠️ 红包领取后余额读取失败: user=%d packet=%s err=%s", userID, textfmt.FormatPlainValue(packet.ID), textfmt.FormatPlainError(err))
-		balanceText = "`读取失败`"
+		balanceText = "<code>读取失败</code>"
 	} else {
-		balanceText = fmt.Sprintf("`%d` 积分", u.Points)
+		balanceText = fmt.Sprintf("<code>%d</code> 积分", u.Points)
 	}
 	if packet.LeftCount == 0 {
 		var grabs []model.RedPacketGrab
@@ -415,19 +419,24 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 
 		var title, senderTitle string
 		if prefix == "FS-" {
-			title = "💥 **本次天地福泽已被大家吸收完毕！**"
+			title = "💥 <b>本次天地福泽已被大家吸收完毕！</b>"
 			senderTitle = "天道赐福"
 		} else {
-			title = "💥 **该红包已被抢空！**"
+			title = "💥 <b>该红包已被抢空！</b>"
 			senderTitle = "发起人"
 		}
 
-		summary := fmt.Sprintf("\n\n%s\n\n🧧 %s: %s\n💰 总积分: %d\n📦 总份数: %d\n\n**📊 气运争夺风云榜：**\n", title, senderTitle, textfmt.EscapeMarkdownPreservingEscapes(packet.SenderName), packet.TotalPoints, packet.Count)
+		senderName := textfmt.TelegramNameHTML(packet.SenderID, storage.GroupNameIn(storage.DB, packet.SenderID, textfmt.UnescapeMarkdown(packet.SenderName)))
+		summary := fmt.Sprintf("\n\n%s\n\n🧧 %s: %s\n💰 总积分: %d\n📦 总份数: %d\n\n<b>📊 气运争夺风云榜：</b>\n", title, senderTitle, senderName, packet.TotalPoints, packet.Count)
+		names := storage.LoadGroupNicknames(storage.DB, grabs, func(grab model.RedPacketGrab) int64 { return grab.UserID })
+		grabLabel := func(grab model.RedPacketGrab) string {
+			return textfmt.TelegramNameHTML(grab.UserID, names.Or(grab.UserID, textfmt.UnescapeMarkdown(grab.GrabberName)))
+		}
 		bestPoints, bestUser := 0, ""
 		if grabsErr != nil {
 			summary += "\n⚠️ 气运榜暂时读取失败，请稍后查看。\n"
 		} else if len(grabs) > 0 {
-			bestPoints, bestUser = grabs[0].Points, grabs[0].GrabberName
+			bestPoints, bestUser = grabs[0].Points, grabLabel(grabs[0])
 		}
 		for i, g := range grabs {
 			medal := "▪️"
@@ -438,23 +447,21 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			} else if i == 2 {
 				medal = "🥉"
 			}
-			summary += fmt.Sprintf("%s @%s : `%d` 积分\n", medal, textfmt.EscapeMarkdownPreservingEscapes(g.GrabberName), g.Points)
+			summary += fmt.Sprintf("%s %s : <code>%d</code> 积分\n", medal, grabLabel(g), g.Points)
 		}
 		if bestUser != "" {
-			summary += fmt.Sprintf("\n👑 **手气最佳** 👑\n🏆 恭喜 @%s 狂揽 `%d` 积分！", textfmt.EscapeMarkdownPreservingEscapes(bestUser), bestPoints)
+			summary += fmt.Sprintf("\n👑 <b>手气最佳</b> 👑\n🏆 恭喜 %s 狂揽 <code>%d</code> 积分！", bestUser, bestPoints)
 		}
 
-		for _, part := range splitRedPacketMarkdownLines(fmt.Sprintf("🎉 恭喜 @%s %s了最后一份 **%d** 积分！\n🪙 当前总资产: %s%s", safeName, actionWord, grabPoints, balanceText, summary)) {
-			telegram.SendGroupAutoDeleteMessage(bot, chatID, part)
+		for _, part := range splitRedPacketNoticeLines(fmt.Sprintf("🎉 恭喜 %s %s了最后一份 <b>%d</b> 积分！\n🪙 当前总资产: %s%s", safeName, actionWord, grabPoints, balanceText, summary)) {
+			telegram.ReplyHTML(bot, chatID, part)
 		}
 	} else {
-		telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("🎉 恭喜 @%s %s了 **%d** 积分！\n🪙 当前总资产: %s\n\n📦 剩余份数: `%d` 份", safeName, actionWord, grabPoints, balanceText, packet.LeftCount))
+		telegram.ReplyHTML(bot, chatID, fmt.Sprintf("🎉 恭喜 %s %s了 <b>%d</b> 积分！\n🪙 当前总资产: %s\n\n📦 剩余份数: <code>%d</code> 份", safeName, actionWord, grabPoints, balanceText, packet.LeftCount))
 	}
 }
 
-// Keep Markdown entities on complete lines when a full ranking exceeds
-// Telegram's UTF-16 message limit.
-func splitRedPacketMarkdownLines(message string) []string {
+func splitRedPacketNoticeLines(message string) []string {
 	const limit = 3800
 	parts := make([]string, 0, 2)
 	var current strings.Builder

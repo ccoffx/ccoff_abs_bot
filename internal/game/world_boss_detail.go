@@ -3,6 +3,7 @@ package game
 import (
 	"errors"
 	"fmt"
+	"html"
 	"log"
 
 	"ccoff-abs-bot/internal/model"
@@ -53,6 +54,7 @@ func handleWorldBossDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if name == "" {
 		name = textfmt.GetTelegramDisplayName(msg.From)
 	}
+	name = storage.GroupNameIn(storage.DB, msg.From.ID, name)
 	baseline := "旧记录未保存日基线"
 	if participant.ListeningSnapshot.BaselineDay != "" {
 		baseline = fmt.Sprintf("%s，%.2f 小时", participant.ListeningSnapshot.BaselineDay, participant.ListeningSnapshot.BaselineSeconds/3600)
@@ -67,12 +69,12 @@ func handleWorldBossDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 	rewards := "奖励以最终结算为准。"
 	if event.Status == "settled" {
-		rewards = fmt.Sprintf("结算奖励：积分 +`%d`，贡献 +`%d`，声望 +`%d`", participant.RewardPoints, participant.RewardContribution, participant.RewardPrestige)
+		rewards = fmt.Sprintf("结算奖励：积分 +<code>%d</code>，贡献 +<code>%d</code>，声望 +<code>%d</code>", participant.RewardPoints, participant.RewardContribution, participant.RewardPrestige)
 	}
-	telegram.ReplyTextToMessage(bot, msg, fmt.Sprintf(
-		"📜 **世界Boss明细 · %s**\n\n道友：`%s`\n入场时间：`%s`（北京时间）\n入场当日有效听书基线：%s\n\n%s有效听书：`%.2f` 分钟\n%s伤害：`%.2f`\n基础伤害：`%.2f`\n伤害倍率：`%s`\n\n%s%s",
-		textfmt.EscapeMarkdown(event.Name), textfmt.EscapeMarkdown(name),
-		participant.CreatedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05"), baseline,
+	telegram.ReplyHTMLToMessage(bot, msg, fmt.Sprintf(
+		"📜 <b>世界Boss明细 · %s</b>\n\n道友：%s\n入场时间：<code>%s</code>（北京时间）\n入场当日有效听书基线：%s\n\n%s有效听书：<code>%.2f</code> 分钟\n%s伤害：<code>%.2f</code>\n基础伤害：<code>%.2f</code>\n伤害倍率：<code>%s</code>\n\n%s%s",
+		html.EscapeString(event.Name), textfmt.TelegramNameHTML(msg.From.ID, name),
+		participant.CreatedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05"), html.EscapeString(baseline),
 		progressLabel, participant.DeltaHours*60, progressLabel, preciseWorldBossDamage(participant),
 		participant.BaseDamage, multiplier, rewards, activityListeningSnapshotNotice(participant.ListeningSnapshot)+worldBossLiveRefreshNotice(event)))
 }

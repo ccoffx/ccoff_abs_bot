@@ -3,6 +3,7 @@ package titles
 import (
 	"errors"
 	"fmt"
+	"html"
 	"strings"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -10,6 +11,7 @@ import (
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/rankings"
+	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/textfmt"
 )
 
@@ -22,7 +24,7 @@ func rankTitlePeriodText(key, period string) string {
 	}
 	switch key {
 	case rankings.ListeningTitle:
-		return "统计月份：" + period + "（北京时间）\n"
+		return "统计月份：" + html.EscapeString(period) + "（北京时间）\n"
 	default:
 		return ""
 	}
@@ -37,7 +39,8 @@ func renderRankTitlesInTx(tx *gorm.DB, b *strings.Builder, rows *[][]tgbotapi.In
 			return err
 		}
 		if holder.UserID > 0 {
-			fmt.Fprintf(b, "现任：%s\n", textfmt.LotteryDisplayText((model.User{TelegramID: holder.UserID, Username: holder.UserName}).DisplayLabel(), 24, "道友"))
+			name := storage.GroupNameIn(tx, holder.UserID, "")
+			fmt.Fprintf(b, "现任：%s\n", textfmt.TelegramNameHTML(holder.UserID, name))
 			switch d.Key {
 			case rankings.ListeningTitle:
 				fmt.Fprintf(b, "当前纪录：%.2f 小时（不含丹药、闭关和异火加成）\n", holder.Score)

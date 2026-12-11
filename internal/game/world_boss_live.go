@@ -33,7 +33,7 @@ func worldBossLiveRefreshNotice(event model.WorldBossEvent) string {
 		if event.LiveRefreshIncomplete {
 			label = "最近刷新尝试"
 		}
-		notice += fmt.Sprintf("\n%s：`%s`（北京时间）", label, event.LiveRefreshedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05"))
+		notice += fmt.Sprintf("\n%s：%s（北京时间）", label, textfmt.Copyable(event.LiveRefreshedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05")))
 	}
 	if event.LiveRefreshIncomplete {
 		notice += "\n⚠️ 部分道友同步失败，保留其上次战况，其余战况已更新，后台将重试。"

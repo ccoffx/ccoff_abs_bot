@@ -3,16 +3,65 @@ package game
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf16"
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
+
+func TestSectMemberAndContributionPagesFitWithLongNicknames(t *testing.T) {
+	setupListeningAbuseScheduleDB(t)
+	nickname, err := storage.NormalizeNickname(strings.Repeat("&"+strings.Repeat("\u0301", 21)+"🪐", 8))
+	contributionMust(t, err)
+	members := make([]model.SectMember, sectMemberListPageSize)
+	users := make([]model.User, len(members))
+	rankRows := make([]sectContributionRankRow, 20)
+	for index := range members {
+		userID := int64(index + 1)
+		users[index] = model.User{TelegramID: userID, Username: fmt.Sprintf("login_%d", userID), Nickname: nickname}
+		members[index] = model.SectMember{UserID: userID, UserName: "旧昵称", Contribution: 35000 - index}
+		if index < len(rankRows) {
+			rankRows[index] = sectContributionRankRow{UserID: userID, UserName: "旧昵称", TotalContribution: 45000 - index, WeeklyContribution: 25000 - index}
+		}
+	}
+	contributionMust(t, storage.DB.Create(&users).Error)
+	sect := model.Sect{Name: "测试<&>宗门"}
+	tags := regexp.MustCompile(`<[^>]+>`)
+	for _, test := range []struct {
+		title string
+		text  string
+		count int
+		value int
+	}{
+		{"宗门成员", formatSectMemberListPageWithMax(sect, members, len(members), 1, "45"), len(members), 35000},
+		{"总贡献排行", formatSectContributionRank(sect, rankRows, false), len(rankRows), 45000},
+		{"本周贡献排行", formatSectContributionRank(sect, rankRows, true), len(rankRows), 25000},
+	} {
+		t.Run(test.title, func(t *testing.T) {
+			visible := html.UnescapeString(tags.ReplaceAllString(test.text, ""))
+			if length := len(utf16.Encode([]rune(visible))); length > 4096 {
+				t.Fatalf("message exceeds Telegram limit: %d UTF-16 units", length)
+			}
+			if !strings.Contains(visible, sect.Name+" "+test.title) || !strings.Contains(visible, "…") || strings.Contains(visible, "旧昵称") {
+				t.Fatal("page header or shortened current nicknames are incorrect")
+			}
+			for rank := 1; rank <= test.count; rank++ {
+				row := fmt.Sprintf("\n%d. <a href=\"tg://user?id=%d\">", rank, rank)
+				if !strings.Contains(test.text, row) || !strings.Contains(test.text, fmt.Sprintf("<code>%d</code>", test.value-rank+1)) {
+					t.Fatalf("missing rank, identity link or contribution for rank %d", rank)
+				}
+			}
+		})
+	}
+}
 
 func TestSectMembersSendAndPageKeyboard(t *testing.T) {
 	for _, count := range []int{1, 30, 31} {

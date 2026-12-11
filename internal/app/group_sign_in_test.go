@@ -78,7 +78,7 @@ func TestGroupSignInCommandsShareDailyDeduplication(t *testing.T) {
 	if !strings.Contains(joined, "签到成功") || !strings.Contains(joined, "已经打过卡") {
 		t.Fatalf("group did not receive sign-in and duplicate replies: %q", joined)
 	}
-	if !strings.Contains(joined, "👤 道友："+textfmt.MarkdownCode("Group`Name")) || strings.Contains(joined, "\x02") || strings.Contains(joined, "\x03") {
+	if !strings.Contains(joined, "👤 道友："+textfmt.TelegramNameHTML(1, "Group`Name")) || strings.Contains(joined, "\x02") || strings.Contains(joined, "\x03") {
 		t.Fatalf("display name broke Telegram reply formatting: %q", joined)
 	}
 	msg.From.ID = 2

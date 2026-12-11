@@ -3,6 +3,7 @@ package telegram
 import (
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"strings"
 	"sync"
@@ -171,7 +172,7 @@ func SyncRedPacketNotices(bot *tgbotapi.BotAPI, chatID int64) {
 		if reservation.RowsAffected != 1 {
 			continue
 		}
-		command, title := "抢", fmt.Sprintf("🧧 %s 发放了一个积分红包！", textfmt.FormatPlainValue(packet.SenderName))
+		command, title := "抢", fmt.Sprintf("🧧 %s 发放了一个积分红包！", textfmt.TelegramNameHTML(packet.SenderID, storage.GroupNameIn(storage.DB, packet.SenderID, textfmt.UnescapeMarkdown(packet.SenderName))))
 		if strings.HasPrefix(packet.ID, "FS-") {
 			command, title = "沾仙气", "🌈 天道奖池已蓄满，天降甘霖·仙气化雨！"
 		}
@@ -179,8 +180,8 @@ func SyncRedPacketNotices(bot *tgbotapi.BotAPI, chatID int64) {
 		if packet.ClaimScope == storage.RedPacketClaimScopeWorldBossParticipant {
 			scope = "\n仅限本期参加 Boss 的道友领取。"
 		}
-		text := fmt.Sprintf("%s\n\n💰 总额：%d 积分\n📦 总份数：%d 份\n📦 发布时剩余：%d 份%s\n\n请在群内发送「%s」领取。\n红包自发放起 24 小时有效，超时剩余积分回归天道奖池。\n红包编号：%s", title, packet.TotalPoints, packet.Count, packet.LeftCount, scope, command, packet.ID)
-		sent, err := SendNoAutoDelete(bot, tgbotapi.NewMessage(targetChatID, text))
+		text := fmt.Sprintf("%s\n\n💰 总额：%d 积分\n📦 总份数：%d 份\n📦 发布时剩余：%d 份%s\n\n请在群内发送「%s」领取。\n红包自发放起 24 小时有效，超时剩余积分回归天道奖池。\n红包编号：%s", title, packet.TotalPoints, packet.Count, packet.LeftCount, scope, command, html.EscapeString(packet.ID))
+		sent, err := SendNoAutoDelete(bot, NewHTMLMessage(targetChatID, text))
 		if err == nil && sent.MessageID <= 0 {
 			err = fmt.Errorf("Telegram returned no message ID")
 		}

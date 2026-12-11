@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
@@ -40,6 +43,20 @@ func worldBossLiveFixture(t *testing.T, users int) model.WorldBossEvent {
 		}
 	}
 	return event
+}
+
+func TestWorldBossLiveBoardFitsWithOversizedStoredNicknames(t *testing.T) {
+	event := worldBossLiveFixture(t, 10)
+	longName := strings.Repeat("a"+strings.Repeat("\u0301", 30), 16)
+	contributionMust(t, storage.DB.Model(&model.User{}).Where("telegram_id BETWEEN ? AND ?", 1, 10).Update("nickname", longName).Error)
+	board := renderWorldBossLiveBoard(event)
+	visible := html.UnescapeString(regexp.MustCompile(`<[^>]+>`).ReplaceAllString(board, ""))
+	if length := len(utf16.Encode([]rune(visible))); length > 4096 {
+		t.Fatalf("rendered leaderboard has %d UTF-16 units", length)
+	}
+	if strings.Count(board, `href="tg://user?id=`) != 10 || strings.Count(board, "…</a>") != 10 {
+		t.Fatalf("expected 10 linked names, all shortened: %s", board)
+	}
 }
 
 func TestWorldBossQueriesOnlyReadSavedDataWithoutWaitingForRefreshLock(t *testing.T) {
@@ -99,7 +116,7 @@ func TestWorldBossQueriesOnlyReadSavedDataWithoutWaitingForRefreshLock(t *testin
 				t.Fatalf("query caused ABS=%d writes=%d", requests.Load(), writes.Load())
 			}
 			reply := replies()
-			if strings.Count(reply, "伤害：`12.00`") != 4 || strings.Contains(reply, "查询太频繁") {
+			if strings.Count(reply, "伤害：<code>12.00</code>") != 4 || strings.Contains(reply, "查询太频繁") {
 				t.Fatalf("saved board was not returned on every query: %s", reply)
 			}
 			if state != "settled" && !strings.Contains(reply, "已保存") {

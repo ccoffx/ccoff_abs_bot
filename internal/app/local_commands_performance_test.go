@@ -27,7 +27,7 @@ func TestFreshAccountAndListeningQueriesDoNotWaitForABS(t *testing.T) {
 	if err := storage.DB.AutoMigrate(&model.SignInStreak{}, &model.SignInLog{}, &model.SignInRewardClaim{}, &model.Sect{}, &model.SectMember{}, &model.SectContributionLog{}, &model.DailyListeningStat{}, &model.ListeningReportSnapshot{}, &model.RankTitleHolder{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.DB.Model(&model.User{}).Where("telegram_id = 1").Updates(map[string]any{"abs_user_id": "abs1", "status": "active"}).Error; err != nil {
+	if err := storage.DB.Model(&model.User{}).Where("telegram_id = 1").Updates(map[string]any{"abs_user_id": "abs1", "status": "active", "username": "foo_bar"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := storage.DB.Create(&model.Cultivation{UserID: 1, ListeningInitialized: true, MajorRealm: 2, MinorRealm: 9, TotalAudioTime: 100}).Error; err != nil {
@@ -78,6 +78,9 @@ func TestFreshAccountAndListeningQueriesDoNotWaitForABS(t *testing.T) {
 			mu.Unlock()
 			if strings.Contains(reply, "待结算") {
 				t.Fatalf("%s failed to use a settled fresh amount: %s", command, reply)
+			}
+			if command == "我的信息" && !strings.Contains(reply, "**ABS 登录名**: `foo_bar`") {
+				t.Fatalf("profile did not preserve ABS login: %s", reply)
 			}
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"math/big"
 	"strconv"
@@ -1254,9 +1255,17 @@ func lotteryClaimDeadline(activity model.LotteryActivity, now time.Time) time.Ti
 	return now.Add(lotteryClaimDuration(activity))
 }
 
-func lotteryResultText(activity model.LotteryActivity, participantCount int, winnerCount int, winners []lotteryDrawWinnerInfo) string {
+func lotteryResultText(db *gorm.DB, activity model.LotteryActivity, participantCount int, winnerCount int, winners []lotteryDrawWinnerInfo) string {
+	return renderLotteryResult(db, activity, participantCount, winnerCount, winners, false)
+}
+
+func renderLotteryResult(db *gorm.DB, activity model.LotteryActivity, participantCount int, winnerCount int, winners []lotteryDrawWinnerInfo, linked bool) string {
+	escape := func(text string) string { return text }
+	if linked {
+		escape = html.EscapeString
+	}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("🎲 积分抽奖《%s》已开奖\n\n", textfmt.LotteryDisplayText(activity.Title, 80, "-")))
+	b.WriteString(fmt.Sprintf("🎲 积分抽奖《%s》已开奖\n\n", escape(textfmt.LotteryDisplayText(activity.Title, 80, "-"))))
 	b.WriteString(fmt.Sprintf("参与人数：%d\n", participantCount))
 	b.WriteString(fmt.Sprintf("中奖名额：%d\n", winnerCount))
 	if activity.TotalEntryCost > 0 {
@@ -1272,19 +1281,24 @@ func lotteryResultText(activity model.LotteryActivity, participantCount int, win
 	}
 	b.WriteString("\n中奖者：\n")
 	lines := make([]string, 0, len(winners))
+	names := storage.LoadGroupNicknames(db, winners, func(winner lotteryDrawWinnerInfo) int64 { return winner.UserID })
 	for i, winner := range winners {
-		lines = append(lines, fmt.Sprintf("%d. %s - %s\n", i+1, textfmt.LotteryDisplayText(winner.UserName, 80, "-"), lotteryPrizeDisplayText(winner.PrizeType, winner.Amount, winner.DisplayName)))
+		name := names.Or(winner.UserID, textfmt.LotteryDisplayText(winner.UserName, 80, "-"))
+		if linked {
+			name = textfmt.TelegramNameHTML(winner.UserID, name)
+		}
+		lines = append(lines, fmt.Sprintf("%d. %s - %s\n", i+1, name, escape(lotteryPrizeDisplayText(winner.PrizeType, winner.Amount, winner.DisplayName))))
 	}
 	footer := "\n领奖方式：点击「领取奖励」按钮进入 Bot，点击 Start / 开始后查看并领取本人奖项。\n开奖后 24 小时内领取，逾期未领取自动失效。"
 	return lotterySummaryText(b.String(), lines, footer)
 }
 func notifyLotteryDrawn(bot *tgbotapi.BotAPI, activity model.LotteryActivity, participantCount int, winnerCount int, winners []lotteryDrawWinnerInfo) {
-	text := lotteryResultText(activity, participantCount, winnerCount, winners)
 	targetChatID := activity.AnnounceChatID
 	if targetChatID == 0 {
 		targetChatID = config.AppConfig.NoticeGroupID
 	}
 	if targetChatID != 0 && !activity.AnnounceIsChannel {
+		text := renderLotteryResult(storage.DB, activity, participantCount, winnerCount, winners, true)
 		activityID := activity.ID
 		if !telegram.EnqueueTelegramAsync(telegram.TelegramAsyncJob{
 			Kind:        "lottery_result_announce",
@@ -1301,12 +1315,14 @@ func notifyLotteryDrawn(bot *tgbotapi.BotAPI, activity model.LotteryActivity, pa
 			}
 		}
 	}
-	telegram.NotifySuperAdminsPlain(bot, text)
+	telegram.NotifySuperAdminsPlain(bot, lotteryResultText(storage.DB, activity, participantCount, winnerCount, winners))
 	notifyLotteryWinnersPrivately(bot, activity, winners)
 }
 
 func sendLotteryResultAnnouncementSync(bot *tgbotapi.BotAPI, activityID uint, targetChatID int64, text string) error {
-	sentMsg, err := sendLotteryButtonText(bot, targetChatID, text, "领取奖励", "lottery_claim")
+	message := telegram.NewHTMLMessage(targetChatID, text)
+	message.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(lotteryLinkRow(bot, "领取奖励", "lottery_claim"))
+	sentMsg, err := telegram.SendNoAutoDelete(bot, message)
 	if err != nil {
 		log.Printf("⚠️ 抽奖开奖群内公告发送失败: activity=%d chat=%d err=%s", activityID, targetChatID, textfmt.FormatTelegramSendError(err))
 		return err

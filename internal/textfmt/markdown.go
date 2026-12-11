@@ -1,8 +1,16 @@
 package textfmt
 
 import (
+	"fmt"
 	"strings"
 )
+
+func TelegramIdentityLink(userID int64) string {
+	if userID <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" [身份](tg://user?id=%d)", userID)
+}
 
 func EscapeMarkdown(text string) string {
 	text = strings.ReplaceAll(text, "_", "\\_")
@@ -10,6 +18,10 @@ func EscapeMarkdown(text string) string {
 	text = strings.ReplaceAll(text, "[", "\\[")
 	text = strings.ReplaceAll(text, "`", "\\`")
 	return text
+}
+
+func UnescapeMarkdown(text string) string {
+	return strings.NewReplacer(`\_`, `_`, `\*`, `*`, `\[`, `[`, "\\`", "`").Replace(text)
 }
 
 func EscapeMarkdownPreservingEscapes(text string) string {

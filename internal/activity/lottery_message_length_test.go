@@ -14,7 +14,7 @@ func TestLargeLotteryResultFitsTelegramAndRetainsClaimInstructions(t *testing.T)
 	for i := range winners {
 		winners[i] = lotteryDrawWinnerInfo{UserID: int64(i + 1), UserName: strings.Repeat("😀", 40), PrizeType: lotteryPrizeManual, DisplayName: strings.Repeat("礼", 80)}
 	}
-	text := lotteryResultText(model.LotteryActivity{Title: "大型抽奖"}, 100, 100, winners)
+	text := lotteryResultText(nil, model.LotteryActivity{Title: "大型抽奖"}, 100, 100, winners)
 	if n := len(utf16.Encode([]rune(text))); n > 4096 {
 		t.Fatalf("result too long for Telegram: %d UTF-16 units", n)
 	}

@@ -2,6 +2,7 @@ package game
 
 import (
 	"fmt"
+	"html"
 	"log"
 	"sort"
 	"strconv"
@@ -98,15 +99,15 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 
 	switch timeframe {
 	case "daily":
-		title = "🏆 **昨日净修为榜**"
+		title = "🏆 <b>昨日净修为榜</b>"
 		validDates[localNow.AddDate(0, 0, -1).Format("2006-01-02")] = true
 	case "weekly":
-		title = "🏆 **上周净修为榜**"
+		title = "🏆 <b>上周净修为榜</b>"
 		for i := 1; i <= 7; i++ {
 			validDates[localNow.AddDate(0, 0, -i).Format("2006-01-02")] = true
 		}
 	case "monthly":
-		title = "🏆 **上月净修为榜**"
+		title = "🏆 <b>上月净修为榜</b>"
 		validDates[bookStart[:7]] = true
 	}
 	monthPrefix := bookStart[:7]
@@ -114,7 +115,7 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 	userTimeMap := make(map[string]float64)
 	userLabels := make(map[string]string, len(users))
 	for _, user := range users {
-		userLabels[strconv.FormatInt(user.TelegramID, 10)] = user.DisplayLabel()
+		userLabels[strconv.FormatInt(user.TelegramID, 10)] = textfmt.TelegramNameHTML(user.TelegramID, user.GroupDisplayLabel())
 	}
 	cultivationReadFailures := 0
 
@@ -165,27 +166,27 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 	// 1. 排序并截断用户榜
 	userTop := sortMap(userTimeMap, 10)
 	if len(userTop) > 0 {
-		finalMsg += "✨ **净修为排行榜**\n"
+		finalMsg += "✨ <b>净修为排行榜</b>\n"
 		medals := []string{"🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"}
 		for i, kv := range userTop {
-			finalMsg += fmt.Sprintf("%s **%s** - `%.2f` 小时\n", medals[i], textfmt.EscapeMarkdown(userLabels[kv.Key]), kv.Value)
+			finalMsg += fmt.Sprintf("%s %s - <code>%.2f</code> 小时\n", medals[i], userLabels[kv.Key], kv.Value)
 		}
 	} else {
-		finalMsg += "✨ **净修为排行榜**\n🫙 本周期内暂无净修为记录...\n"
+		finalMsg += "✨ <b>净修为排行榜</b>\n🫙 本周期内暂无净修为记录...\n"
 	}
 
 	finalMsg += "\n"
 
 	if bookErr != nil || missingBookDays > 0 {
-		finalMsg += "📚 **万界风云书单**\n⏳ 书籍统计同步未完成，本期暂不展示。\n"
+		finalMsg += "📚 <b>万界风云书单</b>\n⏳ 书籍统计同步未完成，本期暂不展示。\n"
 	} else if len(bookTop) > 0 {
-		finalMsg += "📚 **万界风云书单 (热门追更)**\n"
+		finalMsg += "📚 <b>万界风云书单 (热门追更)</b>\n"
 		bookMedals := []string{"🔥", "🌟", "✨", "📖", "📖"}
 		for i, book := range bookTop {
-			finalMsg += fmt.Sprintf("%s 《%s》 - 收听 `%d` 次 | 累计 `%.1f` 小时\n", bookMedals[i], textfmt.EscapeMarkdown(book.Title), book.ListenCount, book.TotalTime/3600.0)
+			finalMsg += fmt.Sprintf("%s 《%s》 - 收听 <code>%d</code> 次 | 累计 <code>%.1f</code> 小时\n", bookMedals[i], html.EscapeString(book.Title), book.ListenCount, book.TotalTime/3600.0)
 		}
 	} else {
-		finalMsg += "📚 **万界风云书单**\n🫙 暂无热门书籍上榜...\n"
+		finalMsg += "📚 <b>万界风云书单</b>\n🫙 暂无热门书籍上榜...\n"
 	}
 
 	if invalidBookSessions > 0 {
@@ -331,8 +332,7 @@ func sendAndManageLeaderboardPinSync(bot *tgbotapi.BotAPI, chatID int64, text st
 		}
 	}
 
-	msg := tgbotapi.NewMessage(chatID, text)
-	msg.ParseMode = "Markdown"
+	msg := telegram.NewHTMLMessage(chatID, text)
 	sentMsg, err := telegram.SendNoAutoDelete(bot, msg)
 	if err != nil {
 		log.Printf("❌ 【天机阁异常】新一期 [%s] 榜单发送失败: %s", textfmt.FormatPlainValue(timeframe), textfmt.FormatTelegramSendError(err))

@@ -1,6 +1,7 @@
 package activity
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -8,9 +9,50 @@ import (
 
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
+	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/telegram"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
+
+func TestChannelLotteryDrawWithWinnerAndSingleConnection(t *testing.T) {
+	db := setupLotteryDB(t)
+	bot, _ := newClaimBot(t)
+	if err := db.AutoMigrate(&model.AnnouncementDelivery{}); err != nil {
+		t.Fatal(err)
+	}
+	lottery := newTestLottery("单连接频道抽奖")
+	lottery.AnnounceIsChannel = true
+	lottery.AnnounceChatID = -100200
+	if err := db.Create(&lottery).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.LotteryPrize{ActivityID: lottery.ID, PrizeType: lotteryPrizePoints, Amount: 11, Quantity: 1, DisplayName: "11 积分"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	winner := &tgbotapi.User{ID: 2, FirstName: "报名时的名字"}
+	if _, _, err := joinLotteryActivity(lottery.ID, winner, lottery.AnnounceChatID); err != nil {
+		t.Fatal(err)
+	}
+	const nickname = "开奖时的昵称"
+	if err := db.Model(&model.User{}).Where("telegram_id = ?", winner.ID).Update("nickname", nickname).Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	storage.DB = db.WithContext(ctx)
+	err := drawLotteryActivity(bot, lottery.ID, "scheduled", 0)
+	storage.DB = db
+	if err != nil {
+		t.Fatalf("channel draw did not complete on one connection: %v", err)
+	}
+	var delivery model.AnnouncementDelivery
+	if err := db.First(&delivery, "key = ?", fmt.Sprintf("lottery:%d:result", lottery.ID)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(delivery.Text, nickname) || strings.Contains(delivery.Text, winner.FirstName) {
+		t.Fatalf("result does not use the winner's current nickname: %s", delivery.Text)
+	}
+}
 
 func TestLotteryPrivateConfirmationDoesNotSpendUntilConfirmed(t *testing.T) {
 	db := setupLotteryDB(t)

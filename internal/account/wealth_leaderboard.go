@@ -43,8 +43,7 @@ func HandleWealthLeaderboardCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message)
 	}
 
 	markup := wealthLeaderboardPageMarkup(page, wealthLeaderboardTotalPages(totalUsers))
-	out := tgbotapi.NewMessage(msg.Chat.ID, formatWealthLeaderboardPage(users, totalUsers, page))
-	out.ParseMode = "Markdown"
+	out := telegram.NewHTMLMessage(msg.Chat.ID, formatWealthLeaderboardPage(users, totalUsers, page))
 	out.ReplyMarkup = markup
 	if _, err := telegram.SendAutoDelete(bot, out); err != nil {
 		log.Printf("⚠️ 财富榜发送失败: chat=%d page=%d err=%s", msg.Chat.ID, page, textfmt.FormatTelegramSendError(err))
@@ -80,7 +79,7 @@ func HandleWealthLeaderboardCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.Callback
 
 	markup := wealthLeaderboardPageMarkup(actualPage, wealthLeaderboardTotalPages(totalUsers))
 	edit := tgbotapi.NewEditMessageText(cb.Message.Chat.ID, cb.Message.MessageID, formatWealthLeaderboardPage(users, totalUsers, actualPage))
-	edit.ParseMode = "Markdown"
+	edit.ParseMode = tgbotapi.ModeHTML
 	edit.ReplyMarkup = &markup
 	if _, err := bot.Send(telegram.PrepareCopyable(edit)); err != nil {
 		if telegram.IsTelegramMessageNotModifiedError(err) {
@@ -163,8 +162,9 @@ func formatWealthLeaderboardPage(users []model.User, totalUsers int, page int) s
 	}
 	startRank := (page-1)*wealthLeaderboardPageSize + 1
 
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("🏆 **全服积分财富榜 Top %d**\n页码：`%d/%d`\n\n", wealthLeaderboardLimit, page, totalPages))
+	header := fmt.Sprintf("🏆 <b>全服积分财富榜 Top %d</b>\n页码：<code>%d/%d</code>\n\n", wealthLeaderboardLimit, page, totalPages)
+	footer := "\n💡 <i>提示：每天点击【📆 每日签到】或参与群内抢红包可快速积攒财富！</i>"
+	rows := make([]textfmt.TelegramNameRow, len(users))
 	for i, u := range users {
 		rank := startRank + i
 		medal := "▪️"
@@ -175,13 +175,14 @@ func formatWealthLeaderboardPage(users []model.User, totalUsers int, page int) s
 		} else if rank == 3 {
 			medal = "🥉"
 		}
-		b.WriteString(fmt.Sprintf("%s 第%d名 **%s** : `%d` 积分\n", medal, rank, textfmt.EscapeMarkdown(u.DisplayLabel()), u.Points))
+		prefix := fmt.Sprintf("%s 第%d名 ", medal, rank)
+		suffix := fmt.Sprintf(" : <code>%d</code> 积分\n", u.Points)
+		rows[i] = textfmt.TelegramNameRow{Prefix: prefix, UserID: u.TelegramID, Name: u.GroupDisplayLabel(), Suffix: suffix}
 	}
 	if len(users) == 0 {
-		b.WriteString("暂无道友上榜。\n")
+		header += "暂无道友上榜。\n"
 	}
-	b.WriteString("\n💡 *提示：每天点击【📆 每日签到】或参与群内抢红包可快速积攒财富！*")
-	return strings.TrimRight(b.String(), "\n")
+	return textfmt.FormatTelegramNamePageHTML(header, footer, rows)
 }
 
 func wealthLeaderboardPageMarkup(page int, totalPages int) tgbotapi.InlineKeyboardMarkup {

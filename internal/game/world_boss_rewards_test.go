@@ -99,7 +99,7 @@ func TestWorldBossKilledWithoutEffectiveParticipantsNotice(t *testing.T) {
 	bot, replies := secretRealmQueryBot(t)
 	sendWorldBossSettlement(bot, event, true, totalDamage)
 	reply := replies()
-	for _, want := range []string{"击杀成功", "本期无人达到有效奖励门槛", "不发放个人积分、宗门贡献和声望", "不生成 Boss 红包", "天道奖池 `+10`"} {
+	for _, want := range []string{"击杀成功", "本期无人达到有效奖励门槛", "不发放个人积分、宗门贡献和声望", "不生成 Boss 红包", "天道奖池 <code>+10</code>"} {
 		if !strings.Contains(reply, want) {
 			t.Fatalf("missing %q in notice: %s", want, reply)
 		}

@@ -218,12 +218,15 @@ func HandleUserSignIn(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	var result signInResult
 
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
-		_, displayName, walletErr := storage.EnsureUserWalletInTx(tx, msg.From)
+		user, displayName, walletErr := storage.EnsureUserWalletInTx(tx, msg.From)
 		if walletErr != nil {
 			return walletErr
 		}
 
 		result.UserName = displayName
+		if user.Nickname != "" {
+			result.UserName = user.Nickname
+		}
 		if strings.TrimSpace(result.UserName) == "" {
 			result.UserName = fmt.Sprintf("%d", userID)
 		}
@@ -498,7 +501,7 @@ func HandleUserSignIn(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 
 	streakText := fmt.Sprintf(
-		"\n🔥 连续签到：`%d` 天\n🔄 当前周期：第 `%d` 轮，第 `%d/30` 天\n",
+		"\n🔥 连续签到：<code>%d</code> 天\n🔄 当前周期：第 <code>%d</code> 轮，第 <code>%d/30</code> 天\n",
 		result.CurrentStreakDays,
 		result.CycleSeq,
 		result.DayInCycle,
@@ -509,18 +512,18 @@ func HandleUserSignIn(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 
 	if result.StreakBonus > 0 && result.StreakRewardGranted {
-		streakText += fmt.Sprintf("🎊 连签奖励：`%d` 积分\n", result.StreakBonus)
+		streakText += fmt.Sprintf("🎊 连签奖励：<code>%d</code> 积分\n", result.StreakBonus)
 	}
 
-	reply := fmt.Sprintf("🎉 **签到成功！**\n\n"+
+	reply := fmt.Sprintf("🎉 <b>签到成功！</b>\n\n"+
 		"👤 道友：%s\n"+
 		"📿 境界：%s\n"+
-		"⏱ 闭关：`%.1f` 小时\n"+
-		"🎁 获得灵石：`%d` 积分%s"+
-		"🪪 当前余额：`%d` 积分\n\n"+
-		"*(💡 连续签到奖励：3天+1，7天+2，14天随机3~5，21天随机5~7，30天随机8~15；30天一轮，断签重置)*\n"+
-		"*(💡 发送 `斗气榜` 查看全服排名)*",
-		textfmt.Copyable(safeName),
+		"⏱ 闭关：<code>%.1f</code> 小时\n"+
+		"🎁 获得灵石：<code>%d</code> 积分%s"+
+		"🪪 当前余额：<code>%d</code> 积分\n\n"+
+		"<i>(💡 连续签到奖励：3天+1，7天+2，14天随机3~5，21天随机5~7，30天随机8~15；30天一轮，断签重置)</i>\n"+
+		"💡 发送 <code>斗气榜</code> 查看全服排名",
+		textfmt.TelegramNameHTML(userID, safeName),
 		textfmt.Copyable(realmStr),
 		cul.TotalAudioTime+cul.PillAudioTime,
 		result.BaseBonus,
@@ -531,5 +534,5 @@ func HandleUserSignIn(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if listeningFreshness.Notice != "" {
 		reply += "\n\n" + listeningFreshness.Notice
 	}
-	telegram.ReplyText(bot, chatID, reply)
+	telegram.ReplyHTML(bot, chatID, reply)
 }

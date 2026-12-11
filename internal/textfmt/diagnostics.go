@@ -155,6 +155,8 @@ func FormatSystemConfigErrorForMarkdown(text string) string {
 
 func pointTransactionTypeText(txType string) string {
 	switch txType {
+	case "nickname_change":
+		return "修改群内昵称"
 	case "sign_in":
 		return "每日签到"
 	case "sign_streak_bonus":

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,8 +37,20 @@ func secretRealmLiveFixture(t *testing.T, users int) model.SectSecretRealmEvent 
 
 func secretRealmQueryBot(t *testing.T) (*tgbotapi.BotAPI, func() string) {
 	t.Helper()
+	bot, requests := secretRealmQueryRequests(t)
+	return bot, func() string {
+		var texts []string
+		for _, request := range requests() {
+			texts = append(texts, request.Get("text"))
+		}
+		return strings.Join(texts, "\n")
+	}
+}
+
+func secretRealmQueryRequests(t *testing.T) (*tgbotapi.BotAPI, func() []url.Values) {
+	t.Helper()
 	var mu sync.Mutex
-	var texts []string
+	var requests []url.Values
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/getMe") {
 			fmt.Fprint(w, `{"ok":true,"result":{"id":99,"is_bot":true,"first_name":"test"}}`)
@@ -45,14 +58,80 @@ func secretRealmQueryBot(t *testing.T) (*tgbotapi.BotAPI, func() string) {
 		}
 		_ = r.ParseForm()
 		mu.Lock()
-		texts = append(texts, r.Form.Get("text"))
+		requests = append(requests, r.Form)
 		mu.Unlock()
 		fmt.Fprint(w, `{"ok":true,"result":{"message_id":123,"chat":{"id":1,"type":"private"}}}`)
 	}))
 	t.Cleanup(server.Close)
 	bot, err := tgbotapi.NewBotAPIWithClient("test", server.URL+"/bot%s/%s", server.Client())
 	contributionMust(t, err)
-	return bot, func() string { mu.Lock(); defer mu.Unlock(); return strings.Join(texts, "\n") }
+	return bot, func() []url.Values { mu.Lock(); defer mu.Unlock(); return append([]url.Values(nil), requests...) }
+}
+
+func TestSecretRealmSettlementEscapesCustomRealmTitles(t *testing.T) {
+	event := secretRealmSettlementFixture(t, 1)
+	useCustomCultivationRealmTitle(t, 2, "斗师<进阶>&_试")
+	contributionMust(t, storage.DB.Model(&event).Updates(model.SectSecretRealmEvent{
+		GuardianUserID: 1, GuardianMajorRealm: 2, GuardianMinorRealm: 1, GuardianBonusPercent: 10,
+	}).Error)
+	contributionMust(t, storage.DB.Model(&model.SectSecretRealmParticipant{}).Where("realm_id = ?", event.RealmID).
+		Updates(model.SectSecretRealmParticipant{MajorRealm: 2, MinorRealm: 1}).Error)
+	bot, requests := secretRealmQueryRequests(t)
+	if chatID := sendSectSecretRealmSettlement(bot, event, 1); chatID != 1 {
+		t.Fatalf("settlement sent to chat %d, want 1", chatID)
+	}
+	for _, request := range requests() {
+		if text := request.Get("text"); strings.Contains(text, "宗门秘境结算") {
+			if request.Get("parse_mode") != "HTML" || strings.Count(text, "斗师&lt;进阶&gt;&amp;_试") != 2 {
+				t.Fatalf("settlement did not HTML-escape both realm titles: %s", text)
+			}
+			return
+		}
+	}
+	t.Fatal("settlement announcement not found")
+}
+
+func TestSectRankAndSecretRealmStatusRenderBacktickNickname(t *testing.T) {
+	event := secretRealmLiveFixture(t, 1)
+	contributionMust(t, storage.DB.AutoMigrate(&model.RankTitleHolder{}))
+	nickname, err := storage.NormalizeNickname("小_明`")
+	contributionMust(t, err)
+	contributionMust(t, storage.DB.Model(&model.User{}).Where("telegram_id = ?", 1).Update("nickname", nickname).Error)
+	contributionMust(t, storage.DB.Model(&event).Updates(model.SectSecretRealmEvent{
+		GuardianUserID: 1, GuardianMajorRealm: 2, GuardianMinorRealm: 1, GuardianBonusPercent: 10,
+	}).Error)
+	bot, requests := secretRealmQueryRequests(t)
+	msg := &tgbotapi.Message{From: &tgbotapi.User{ID: 1}, Chat: &tgbotapi.Chat{ID: 1, Type: "private"}}
+	handleSectRank(bot, msg)
+	handleSectSecretRealmStatus(bot, msg)
+	got := requests()
+	if len(got) != 2 {
+		t.Fatalf("expected one ranking and one status reply, got %v", got)
+	}
+	for index, label := range []string{"宗主：", "护道者："} {
+		if got[index].Get("parse_mode") != tgbotapi.ModeMarkdown || !strings.Contains(got[index].Get("text"), label+"`小_明`\\`") {
+			t.Fatalf("nickname must close the code span before the literal backtick: %v", got[index])
+		}
+	}
+}
+
+func TestSecretRealmInvalidDetailUserIDSendsHTMLUsage(t *testing.T) {
+	setupListeningAbuseScheduleDB(t)
+	contributionMust(t, storage.DB.Create(&model.SectMember{UserID: 1, SectID: 1, Role: SectRoleOwner}).Error)
+	bot, requests := secretRealmQueryRequests(t)
+	msg := &tgbotapi.Message{From: &tgbotapi.User{ID: 1}, Chat: &tgbotapi.Chat{ID: 1, Type: "private"}}
+	for _, invalid := range []string{"not-a-number", "0"} {
+		handleSectSecretRealmDetail(bot, msg, []string{invalid})
+	}
+	got := requests()
+	if len(got) != 2 {
+		t.Fatalf("expected two usage replies, got %v", got)
+	}
+	for _, request := range got {
+		if request.Get("parse_mode") != tgbotapi.ModeHTML || !strings.Contains(request.Get("text"), "<code>宗门秘境明细 用户ID</code>") {
+			t.Fatalf("usage reply did not send its code spans as HTML: %v", request)
+		}
+	}
 }
 
 func startSecretRealmLiveScheduler(t *testing.T) func() {
@@ -127,7 +206,7 @@ func TestSecretRealmQueriesOnlyReadSavedData(t *testing.T) {
 			if age == "never refreshed" {
 				want = "首次刷新尚未完成"
 			}
-			if strings.Count(replies(), want) != 6 || !strings.Contains(replies(), "最终秘境净修为：`0.75`") {
+			if strings.Count(replies(), want) != 6 || !strings.Contains(replies(), "最终秘境净修为：<code>0.75</code>") {
 				t.Fatalf("queries did not show the same saved data and freshness: %s", replies())
 			}
 		})

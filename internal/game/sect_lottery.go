@@ -928,8 +928,9 @@ func handleSectLotteryDetailCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 	}
 	if len(winners) > 0 {
 		b.WriteString("\n中奖记录：\n")
+		names := storage.LoadGroupNicknames(storage.DB, winners, func(winner model.SectLotteryWinner) int64 { return winner.UserID })
 		for _, w := range winners {
-			b.WriteString(fmt.Sprintf("- %s(%d) 状态:%s\n", textfmt.LotteryDisplayText(w.UserName, 40, "-"), w.UserID, sectLotteryWinnerStatusText(w.Status)))
+			b.WriteString(fmt.Sprintf("- %s(%d) 状态:%s\n", names.Or(w.UserID, textfmt.LotteryDisplayText(w.UserName, 40, "-")), w.UserID, sectLotteryWinnerStatusText(w.Status)))
 		}
 	}
 	telegram.SendLongPlainText(bot, msg.Chat.ID, strings.TrimSpace(b.String()))

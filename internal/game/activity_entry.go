@@ -376,7 +376,7 @@ func failActivityEntry(r model.ActivityEntryRequest, cause error) {
 	if !time.Now().Before(r.DeadlineAt) {
 		reason = "未能在入场期限内完成，请等待下一场或重新报名"
 	}
-	message := "❌ 道友：`" + textfmt.EscapeMarkdown(r.UserName) + "`\n入场未成功：" + textfmt.EscapeMarkdown(reason) + "。本次尚未参加活动。"
+	message := "❌ 道友：" + textfmt.Copyable(storage.GroupNameIn(storage.DB, r.UserID, r.UserName)) + "\n入场未成功：" + textfmt.EscapeMarkdown(reason) + "。本次尚未参加活动。"
 	if err := storage.DB.Model(&model.ActivityEntryRequest{}).Where("id = ? AND generation = ? AND status = ?", r.ID, r.Generation, "pending").
 		Updates(map[string]any{"status": "failed", "last_error": textfmt.TruncateRunes(textfmt.FormatPlainError(cause), 240), "result_text": message, "completed_at": time.Now(), "next_attempt_at": nil}).Error; err != nil {
 		log.Printf("活动入场失败状态保存失败: request=%d err=%s", r.ID, textfmt.FormatPlainError(err))
@@ -393,7 +393,7 @@ func activityEntryStatus(kind, eventID string, userID int64) (string, bool, erro
 		return "", false, err
 	}
 	if r.Status == "pending" {
-		return "⏳ 道友：`" + textfmt.EscapeMarkdown(r.UserName) + "`\n入场正在处理中，尚未正式入场；完成后会通知成功或失败。", true, nil
+		return "⏳ 道友：" + textfmt.Copyable(storage.GroupNameIn(storage.DB, r.UserID, r.UserName)) + "\n入场正在处理中，尚未正式入场；完成后会通知成功或失败。", true, nil
 	}
 	return r.ResultText, true, nil
 }

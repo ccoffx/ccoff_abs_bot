@@ -97,10 +97,8 @@ func SendGroupAutoDeleteMessage(bot *tgbotapi.BotAPI, chatID int64, text string)
 	}
 }
 
-func SendGroupAutoDeleteMessageAsync(bot *tgbotapi.BotAPI, chatID int64, text string, kind string, dedupeKey string) {
-	msg := tgbotapi.NewMessage(chatID, text)
-	msg.ParseMode = "Markdown"
-	if !EnqueueAutoDelete(bot, msg, kind, TelegramAsyncPriorityNormal, dedupeKey) {
+func SendHTMLAutoDeleteMessageAsync(bot *tgbotapi.BotAPI, chatID int64, text string, kind string, dedupeKey string) {
+	if !EnqueueAutoDelete(bot, NewHTMLMessage(chatID, text), kind, TelegramAsyncPriorityNormal, dedupeKey) {
 		log.Printf("⚠️ Telegram 群通知异步入队失败: chat=%d kind=%s", chatID, textfmt.FormatPlainValue(kind))
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"math"
 	"math/big"
@@ -357,11 +358,7 @@ func HandleBreakthroughRequest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 	userID := msg.From.ID
 	chatID := msg.Chat.ID
-	userName := msg.From.UserName
-	if userName == "" {
-		userName = msg.From.FirstName
-	}
-	safeName := textfmt.EscapeMarkdown(userName)
+	safeName := textfmt.TelegramNameHTML(userID, storage.GroupName(msg.From))
 
 	cul := GetOrCreateCultivation(userID)
 	if cul == nil {
@@ -373,25 +370,25 @@ func HandleBreakthroughRequest(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if time.Now().Before(cul.ConsolidateUntil) {
 		loc := time.FixedZone("CST", 8*3600)
 		unlockTime := cul.ConsolidateUntil.In(loc).Format("2006-01-02 15:04")
-		telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("⚠️ @%s 您刚刚突破境界，气血翻涌、根基不稳！\n\n请静心打坐巩固修为，**%s** 之后方可再次引动雷劫！", safeName, unlockTime))
+		telegram.ReplyHTML(bot, chatID, fmt.Sprintf("⚠️ %s 您刚刚突破境界，气血翻涌、根基不稳！\n\n请静心打坐巩固修为，<b>%s</b> 之后方可再次引动雷劫！", safeName, unlockTime))
 		return
 	}
 
 	if !IsCultivationAtPeak(cul) {
-		telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("❌ @%s 您的修为尚未达到当前境界的【最高小境界】瓶颈，盲目渡劫必会爆体身亡！请继续闭关听书打磨气血。", safeName))
+		telegram.ReplyHTML(bot, chatID, fmt.Sprintf("❌ %s 您的修为尚未达到当前境界的【最高小境界】瓶颈，盲目渡劫必会爆体身亡！请继续闭关听书打磨气血。", safeName))
 		return
 	}
 
 	req, exists := getBreakthroughSettingFromRules(cul.MajorRealm)
 	if !exists || isMaxCultivationRealm(cul.MajorRealm) {
-		telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("⚡️ @%s 您已达到本界天道天花板，无法继续在人界突破！", safeName))
+		telegram.ReplyHTML(bot, chatID, fmt.Sprintf("⚡️ %s 您已达到本界天道天花板，无法继续在人界突破！", safeName))
 		return
 	}
 
 	// 🚨 判定标准升级：苦修 + 药力 双轨总修为
 	totalH := cul.TotalAudioTime + cul.PillAudioTime
 	if !cultivationHoursMeetThreshold(totalH, req.MinHours) {
-		telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("❌ @%s 突破需要总修为满 `%.1f` 小时！您当前总计仅有 `%.1f` 小时，强行渡劫必遭反噬！", safeName, req.MinHours, totalH))
+		telegram.ReplyHTML(bot, chatID, fmt.Sprintf("❌ %s 突破需要总修为满 <code>%.1f</code> 小时！您当前总计仅有 <code>%.1f</code> 小时，强行渡劫必遭反噬！", safeName, req.MinHours, totalH))
 		return
 	}
 
@@ -924,11 +921,7 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 		return
 	}
 	userID, chatID := msg.From.ID, msg.Chat.ID
-	userName := msg.From.UserName
-	if userName == "" {
-		userName = msg.From.FirstName
-	}
-	safeName := textfmt.EscapeMarkdown(userName)
+	safeName := textfmt.TelegramNameHTML(userID, storage.GroupName(msg.From))
 	result, err := resolveBreakthrough(userID, mode, ritualID, confirmation, time.Now(), chatID)
 	if errors.Is(err, ErrBreakthroughRitualClosed) || errors.Is(err, ErrBreakthroughRitualNotDue) {
 		return
@@ -997,7 +990,7 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 		progressText := ""
 		if refundPoints > 0 && !result.PoolBurst {
 			progressText = fmt.Sprintf(
-				"\n\n*(📈 此时天道灵气池已汇聚 `%d/300` 积分，蓄满将降下全服大红包！)*",
+				"\n\n<i>(📈 此时天道灵气池已汇聚 <code>%d/300</code> 积分，蓄满将降下全服大红包！)</i>",
 				result.PoolCurrent,
 			)
 		}
@@ -1014,15 +1007,15 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 		}
 
 		announce := fmt.Sprintf(
-			"⚡️💥 **【诸天异象·白日飞升】** 💥⚡️\n\n"+
-				"恭喜道友 @%s %s，成功历经九重天劫！\n"+
-				"✨ 恭迎阁下晋升至全新的 **【%s】** 境界！\n\n"+
-				"🎲 天机判定：成功率 `%.0f%%`，本次掷点 `%d/100`，保底：`%t`\n"+
-				"🧾 突破记录：`#%d`\n"+
-				"💰 **天道恩赐**：晋升成功，返还本人 `%d` 积分！%s",
+			"⚡️💥 <b>【诸天异象·白日飞升】</b> 💥⚡️\n\n"+
+				"恭喜道友 %s %s，成功历经九重天劫！\n"+
+				"✨ 恭迎阁下晋升至全新的 <b>【%s】</b> 境界！\n\n"+
+				"🎲 天机判定：成功率 <code>%.0f%%</code>，本次掷点 <code>%d/100</code>，保底：<code>%t</code>\n"+
+				"🧾 突破记录：<code>#%d</code>\n"+
+				"💰 <b>天道恩赐</b>：晋升成功，返还本人 <code>%d</code> 积分！%s",
 			safeName,
-			breakItemDesc,
-			newRealmName,
+			html.EscapeString(breakItemDesc),
+			html.EscapeString(newRealmName),
 			successRate*100,
 			roll,
 			isGuaranteed,
@@ -1035,7 +1028,7 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 			announce += fmt.Sprintf("\n🤝 护道 %d 人：基础 %.0f%% → 最终 %.0f%%；护道者各到账10积分（净赚5分）。", result.GuardCount, result.BaseSuccessRate*100, result.SuccessRate*100)
 		}
 		func() {
-			msg := tgbotapi.NewMessage(chatID, announce)
+			msg := telegram.NewHTMLMessage(chatID, announce)
 			if chatID < 0 {
 				if !telegram.EnqueueAutoDelete(bot, msg, "cultivation_breakthrough_success", telegram.TelegramAsyncPriorityNormal, fmt.Sprintf("cultivation_success:%d", attemptID)) {
 					log.Printf("发送斗气突破成功公告入队失败: chat=%d user=%d attempt=%d", chatID, userID, attemptID)
@@ -1051,21 +1044,21 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 			telegram.NotifyFusionPoolBurst(bot, chatID, "因道友突破引动天地异象")
 		}
 		if config.AppConfig.NoticeGroupID != 0 && chatID != config.AppConfig.NoticeGroupID {
-			telegram.SendGroupAutoDeleteMessageAsync(bot, config.AppConfig.NoticeGroupID, announce, "cultivation_breakthrough_notice", fmt.Sprintf("cultivation_notice:%d", attemptID))
+			telegram.SendHTMLAutoDeleteMessageAsync(bot, config.AppConfig.NoticeGroupID, announce, "cultivation_breakthrough_notice", fmt.Sprintf("cultivation_notice:%d", attemptID))
 		}
 
 		return
 	}
 
 	failText := fmt.Sprintf(
-		"⚡️💔 **【渡劫失败·道行受损】** 💔⚡️\n\n"+
-			"道友 @%s 在突破时遭遇九幽魔雷轰击，**【%s】在狂暴的天雷中化为飞灰！**\n"+
-			"🎲 天机判定：成功率 `%.0f%%`，本次掷点 `%d/100`，保底：`%t`\n"+
-			"🧾 突破记录：`#%d`\n"+
-			"并且身受重伤，实际扣除 `%d` 积分调养费。\n\n"+
-			"💡 天道感应：当前境界已连续失败 `%d/%d` 次，满%d次下次必定破阶成功！",
+		"⚡️💔 <b>【渡劫失败·道行受损】</b> 💔⚡️\n\n"+
+			"道友 %s 在突破时遭遇九幽魔雷轰击，<b>【%s】在狂暴的天雷中化为飞灰！</b>\n"+
+			"🎲 天机判定：成功率 <code>%.0f%%</code>，本次掷点 <code>%d/100</code>，保底：<code>%t</code>\n"+
+			"🧾 突破记录：<code>#%d</code>\n"+
+			"并且身受重伤，实际扣除 <code>%d</code> 积分调养费。\n\n"+
+			"💡 天道感应：当前境界已连续失败 <code>%d/%d</code> 次，满%d次下次必定破阶成功！",
 		safeName,
-		pillName,
+		html.EscapeString(pillName),
 		successRate*100,
 		roll,
 		isGuaranteed,
@@ -1080,10 +1073,10 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 		failText += fmt.Sprintf("\n🤝 护道 %d 人：基础 %.0f%% → 最终 %.0f%%；仅护道者损失投入的5积分，未参与者不受影响。", result.GuardCount, result.BaseSuccessRate*100, result.SuccessRate*100)
 	}
 	if config.AppConfig != nil && config.AppConfig.NoticeGroupID != 0 && chatID != config.AppConfig.NoticeGroupID {
-		telegram.SendGroupAutoDeleteMessageAsync(bot, config.AppConfig.NoticeGroupID, failText, "cultivation_breakthrough_fail_notice", fmt.Sprintf("cultivation_fail_notice:%d", attemptID))
+		telegram.SendHTMLAutoDeleteMessageAsync(bot, config.AppConfig.NoticeGroupID, failText, "cultivation_breakthrough_fail_notice", fmt.Sprintf("cultivation_fail_notice:%d", attemptID))
 	}
 	func() {
-		msg := tgbotapi.NewMessage(chatID, failText)
+		msg := telegram.NewHTMLMessage(chatID, failText)
 		if chatID < 0 {
 			if !telegram.EnqueueAutoDelete(bot, msg, "cultivation_breakthrough_fail", telegram.TelegramAsyncPriorityNormal, fmt.Sprintf("cultivation_fail:%d", attemptID)) {
 				log.Printf("发送斗气突破失败公告入队失败: chat=%d user=%d attempt=%d", chatID, userID, attemptID)
@@ -1102,6 +1095,7 @@ func HandleCultivationRank(bot *tgbotapi.BotAPI, chatID int64) {
 		UserID              int64
 		Username            string
 		DisplayName         string
+		Nickname            string
 		SectName            string
 		MajorRealm          int
 		MinorRealm          int
@@ -1114,7 +1108,7 @@ func HandleCultivationRank(bot *tgbotapi.BotAPI, chatID int64) {
 	var results []RankResult
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
 		if err := rankings.Cultivation(tx).
-			Select("cultivations.user_id, users.username, users.display_name, sects.name as sect_name, cultivations.major_realm, cultivations.minor_realm, cultivations.total_audio_time, cultivations.pill_audio_time, COALESCE(sects.owner_id = cultivations.user_id, 0) AS is_sect_owner").
+			Select("cultivations.user_id, users.username, users.display_name, users.nickname, sects.name as sect_name, cultivations.major_realm, cultivations.minor_realm, cultivations.total_audio_time, cultivations.pill_audio_time, COALESCE(sects.owner_id = cultivations.user_id, 0) AS is_sect_owner").
 			Joins("left join sect_members on sect_members.user_id = cultivations.user_id and sect_members.deleted_at is null").
 			Joins("left join sects on sects.id = sect_members.sect_id and sects.deleted_at is null").
 			Limit(10).
@@ -1162,7 +1156,7 @@ func HandleCultivationRank(bot *tgbotapi.BotAPI, chatID int64) {
 		return
 	}
 
-	reply := "📜 **【斗气风云榜·万界至尊】** 📜\n\n"
+	reply := "📜 <b>【斗气风云榜·万界至尊】</b> 📜\n\n"
 
 	medals := []string{"🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"}
 
@@ -1170,43 +1164,32 @@ func HandleCultivationRank(bot *tgbotapi.BotAPI, chatID int64) {
 		dummyCul := &model.Cultivation{MajorRealm: r.MajorRealm, MinorRealm: r.MinorRealm}
 		realmName := GetRealmName(dummyCul)
 
-		displayName := cultivationRankDisplayName((model.User{TelegramID: r.UserID, Username: r.Username, DisplayName: r.DisplayName}).DisplayLabel(), r.SectName)
+		name := (model.User{DisplayName: r.DisplayName, Nickname: r.Nickname}).GroupDisplayLabel()
+		displayName := textfmt.TelegramNameHTML(r.UserID, name)
+		if sectName := strings.TrimSpace(r.SectName); sectName != "" {
+			displayName += "【" + html.EscapeString(sectName) + "】"
+		}
 
 		totalShow := r.TotalAudioTime + r.PillAudioTime
 
-		reply += fmt.Sprintf("%s **第%d名**: **%s**\n └ %s | 总修为 `%.1f` 小时\n   *(苦修: `%.1f` 小时 | 药力: `%.1f` 小时)*\n",
-			medals[i], i+1, displayName, realmName, totalShow, r.TotalAudioTime, r.PillAudioTime)
+		reply += fmt.Sprintf("%s <b>第%d名</b>: %s\n └ %s | 总修为 <code>%.1f</code> 小时\n   <i>(苦修: %.1f 小时 | 药力: %.1f 小时)</i>\n",
+			medals[i], i+1, displayName, html.EscapeString(realmName), totalShow, r.TotalAudioTime, r.PillAudioTime)
 		if r.IsSectOwner {
-			reply += fmt.Sprintf("   👑 宗主专享：每日基础净修为 **+%d%%**\n", sectbonus.Percent)
+			reply += fmt.Sprintf("   👑 宗主专享：每日基础净修为 <b>+%d%%</b>\n", sectbonus.Percent)
 		}
 		if r.IsSectOwner || r.SectOwnerBonusHours > 0 {
-			reply += fmt.Sprintf("   累计宗主额外修为：`+%.3f` 小时\n", r.SectOwnerBonusHours)
+			reply += fmt.Sprintf("   累计宗主额外修为：<code>+%.3f</code> 小时\n", r.SectOwnerBonusHours)
 		}
 		reply += "\n"
 	}
 
 	reply += freshnessNotice + "\n\n"
-	reply += fmt.Sprintf("👑 创建宗门成为宗主，可享每日基础净修为 **+%d%%**；身份变更次日生效，转让后保留历史加成。\n\n", sectbonus.Percent)
-	reply += "*(💡 发送 `突破` 引动雷劫，提升境界排位！)*"
-	msg := tgbotapi.NewMessage(chatID, reply)
-	msg.ParseMode = "Markdown"
+	reply += fmt.Sprintf("👑 创建宗门成为宗主，可享每日基础净修为 <b>+%d%%</b>；身份变更次日生效，转让后保留历史加成。\n\n", sectbonus.Percent)
+	reply += "💡 发送 <code>突破</code> 引动雷劫，提升境界排位！"
+	msg := telegram.NewHTMLMessage(chatID, reply)
 	if _, sendErr := telegram.SendAutoDelete(bot, msg); sendErr != nil {
 		log.Printf("发送斗气榜单失败: chat=%d err=%s", chatID, textfmt.FormatTelegramSendError(sendErr))
 	}
-}
-
-func cultivationRankDisplayName(username string, sectName string) string {
-	name := strings.TrimSpace(username)
-	if name == "" {
-		name = "神秘道友"
-	}
-	name = textfmt.EscapeMarkdown(name)
-
-	sectName = strings.TrimSpace(sectName)
-	if sectName == "" {
-		return name
-	}
-	return fmt.Sprintf("%s【%s】", name, textfmt.EscapeMarkdown(sectName))
 }
 
 func cultivationPointDescriptionName(name string) string {

@@ -3,6 +3,7 @@ package game
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"log"
 	"strconv"
 	"strings"
@@ -57,15 +58,11 @@ func DeliverListeningUpgrades(bot *tgbotapi.BotAPI) {
 		if err := storage.DB.Where("telegram_id = ?", event.UserID).First(&user).Error; err != nil {
 			continue
 		}
-		name := textfmt.EscapeMarkdown(user.DisplayLabel())
-		if name == "" {
-			name = "神秘道友"
-		}
 		oldRealm := GetRealmName(&model.Cultivation{MajorRealm: event.FromMajor, MinorRealm: event.FromMinor})
 		newRealm := GetRealmName(&model.Cultivation{MajorRealm: event.ToMajor, MinorRealm: event.ToMinor})
-		announce := fmt.Sprintf("🎉 **【斗气精进·修为突破】** 🎉\n\n恭喜道友 %s 闭关苦修，厚积薄发！\n\n✨ 成功从 **%s** 突破至全新的 **%s** 境界！", name, oldRealm, newRealm)
+		announce := fmt.Sprintf("🎉 <b>【斗气精进·修为突破】</b> 🎉\n\n恭喜道友 %s 闭关苦修，厚积薄发！\n\n✨ 成功从 <b>%s</b> 突破至全新的 <b>%s</b> 境界！", textfmt.TelegramNameHTML(event.UserID, user.GroupDisplayLabel()), html.EscapeString(oldRealm), html.EscapeString(newRealm))
 		if !event.PrivateSent {
-			if _, err := telegram.SendAutoDelete(bot, tgbotapi.NewMessage(event.UserID, announce)); err != nil {
+			if _, err := telegram.SendAutoDelete(bot, telegram.NewHTMLMessage(event.UserID, announce)); err != nil {
 				log.Printf("听书升级私聊通知失败: event=%d err=%s", event.ID, textfmt.FormatTelegramSendError(err))
 			} else {
 				if err := storage.DB.Model(&event).UpdateColumn("private_sent", true).Error; err != nil {
@@ -79,9 +76,9 @@ func DeliverListeningUpgrades(bot *tgbotapi.BotAPI) {
 			if groupID != 0 {
 				text := announce
 				if event.PoolPoints > 0 {
-					text += fmt.Sprintf("\n\n💧 为天道奖池注入 `%d` 积分，当前进度 `%d/300`。", event.PoolPoints, event.PoolCurrent)
+					text += fmt.Sprintf("\n\n💧 为天道奖池注入 <code>%d</code> 积分，当前进度 <code>%d/300</code>。", event.PoolPoints, event.PoolCurrent)
 				}
-				if _, err := telegram.SendAutoDelete(bot, tgbotapi.NewMessage(groupID, text)); err != nil {
+				if _, err := telegram.SendAutoDelete(bot, telegram.NewHTMLMessage(groupID, text)); err != nil {
 					log.Printf("听书升级群通知失败: event=%d err=%s", event.ID, textfmt.FormatTelegramSendError(err))
 					continue
 				}

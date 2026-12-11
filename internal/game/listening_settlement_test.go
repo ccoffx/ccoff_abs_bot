@@ -90,6 +90,7 @@ func TestListeningUpgradeCorrectionRecoveryAndPaymentRetry(t *testing.T) {
 	}
 	// A failed private notification can retry without re-sending the group or paying.
 	var private, group atomic.Int32
+	contributionMust(t, db.Model(&model.User{}).Where("telegram_id = ?", 1).Update("nickname", "小_明 <&> `🪐").Error)
 	failPrivate := atomic.Bool{}
 	failPrivate.Store(true)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +99,10 @@ func TestListeningUpgradeCorrectionRecoveryAndPaymentRetry(t *testing.T) {
 			return
 		}
 		_ = r.ParseForm()
+		message := r.Form.Get("text")
+		if r.Form.Get("parse_mode") != "HTML" || !strings.Contains(message, "<a href=\"tg://user?id=1\">小_明 &lt;&amp;&gt; `🪐</a>") || strings.Contains(message, `\_`) {
+			t.Errorf("invalid upgrade announcement: %s", message)
+		}
 		if r.Form.Get("chat_id") == "1" {
 			private.Add(1)
 			if failPrivate.Load() {

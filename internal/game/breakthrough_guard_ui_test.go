@@ -266,8 +266,8 @@ func TestBreakthroughGuardTelegramRecruitmentAndSettlement(t *testing.T) {
 			if !strings.Contains(text, "已结算") || !strings.Contains(text, "护道人数：5") {
 				t.Fatalf("final group panel not updated: %s", text)
 			}
-			for _, name := range []string{"护道者", "护道者3", "护道者4", "护道者5", "护道者6"} {
-				if !strings.Contains(text, "🤝 "+name) {
+			for index, name := range []string{"护道者", "护道者3", "护道者4", "护道者5", "护道者6"} {
+				if !strings.Contains(text, fmt.Sprintf(`🤝 <a href="tg://user?id=%d">%s</a>`, index+2, name)) {
 					t.Errorf("settled panel lost participant %s: %s", name, text)
 				}
 			}

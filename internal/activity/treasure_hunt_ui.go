@@ -3,6 +3,7 @@ package activity
 import (
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"sort"
 	"strconv"
@@ -86,8 +87,9 @@ func RenderTreasurePanel(round model.TreasureRound, picks []model.TreasurePick) 
 	if len(picks) > 0 {
 		text.WriteString("\n🔎 寻宝记录\n")
 	}
+	names := storage.LoadGroupNicknames(storage.DB, picks, func(pick model.TreasurePick) int64 { return pick.UserID })
 	for _, pick := range picks {
-		name := textfmt.LotteryDisplayText(pick.UserName, 24, "道友")
+		name := textfmt.TelegramNameHTML(pick.UserID, names.Or(pick.UserID, textfmt.LotteryDisplayText(pick.UserName, 24, "道友")))
 		if round.Status == TreasureClosed {
 			fmt.Fprintf(&text, "%d号 · %s：获得%d分（净%+d）\n", pick.BoxIndex+1, name, pick.Reward, pick.Reward-pick.Cost)
 		} else {
@@ -95,14 +97,14 @@ func RenderTreasurePanel(round model.TreasureRound, picks []model.TreasurePick) 
 		}
 	}
 	if round.Status == TreasureClosed && round.FireID != 0 {
-		owner := fmt.Sprint(round.FireOwnerID)
+		owner := textfmt.TelegramNameHTML(round.FireOwnerID, "道友")
 		for _, pick := range picks {
 			if pick.UserID == round.FireOwnerID {
-				owner = textfmt.LotteryDisplayText(pick.UserName, 24, "道友")
+				owner = textfmt.TelegramNameHTML(pick.UserID, names.Or(pick.UserID, textfmt.LotteryDisplayText(pick.UserName, 24, "道友")))
 				break
 			}
 		}
-		fmt.Fprintf(&text, "\n🔥 寻宝奇遇：%s 额外获得异火【%s】！\n", owner, textfmt.FormatPlainValue(round.FireName))
+		fmt.Fprintf(&text, "\n🔥 寻宝奇遇：%s 额外获得异火【%s】！\n", owner, html.EscapeString(textfmt.FormatPlainValue(round.FireName)))
 	}
 	rows := make([][]tgbotapi.InlineKeyboardButton, 0, 3)
 	for row := 0; row < 3; row++ {
@@ -183,6 +185,7 @@ func refreshTreasurePanelSync(bot *tgbotapi.BotAPI, roundID uint) {
 		return
 	}
 	edit := tgbotapi.NewEditMessageText(round.ChatID, round.MessageID, text)
+	edit.ParseMode = tgbotapi.ModeHTML
 	edit.ReplyMarkup = &markup
 	if _, err := bot.Request(edit); err != nil && !telegram.IsTelegramMessageNotModifiedError(err) {
 		log.Printf("⚠️ 刷新藏宝图失败，资产结果以流水为准: round=%d err=%s", roundID, textfmt.FormatTelegramSendError(err))
@@ -243,7 +246,7 @@ func HandleTreasureHuntCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text
 		}
 		text, _, err := RenderTreasurePanel(round, picks)
 		if err == nil {
-			reply := tgbotapi.NewMessage(msg.Chat.ID, text+"\n开箱请点击原藏宝图中的宝箱。")
+			reply := telegram.NewHTMLMessage(msg.Chat.ID, text+"\n开箱请点击原藏宝图中的宝箱。")
 			reply.ReplyToMessageID = round.MessageID
 			reply.AllowSendingWithoutReply = true
 			if _, err := telegram.SendAutoDelete(bot, reply); err != nil {
@@ -259,7 +262,7 @@ func HandleTreasureHuntCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text
 	}
 	text, markup, err := RenderTreasurePanel(round, nil)
 	if err == nil {
-		panel := tgbotapi.NewMessage(round.ChatID, text)
+		panel := telegram.NewHTMLMessage(round.ChatID, text)
 		panel.ReplyMarkup = markup
 		var sent tgbotapi.Message
 		sent, err = telegram.SendAutoDelete(bot, panel)

@@ -33,12 +33,12 @@ func TestWorldBossDetailShowsParticipantOutsideTopTen(t *testing.T) {
 				t.Fatal("detail command was not handled")
 			}
 			reply := replies()
-			for _, want := range []string{"世界Boss明细", "道友：`榜外道友`", "有效听书：`15.00` 分钟", "伤害：`9.00`", "基础伤害：`7.50`", "伤害倍率：`1.20`"} {
+			for _, want := range []string{"世界Boss明细", `道友：<a href="tg://user?id=12">榜外道友</a>`, "有效听书：<code>15.00</code> 分钟", "伤害：<code>9.00</code>", "基础伤害：<code>7.50</code>", "伤害倍率：<code>1.20</code>"} {
 				if !strings.Contains(reply, want) {
 					t.Fatalf("missing %q in personal detail: %s", want, reply)
 				}
 			}
-			if status == "settled" && (!strings.Contains(reply, "最终结算有效听书") || !strings.Contains(reply, "结算奖励：积分 +`5`，贡献 +`2`，声望 +`1`")) {
+			if status == "settled" && (!strings.Contains(reply, "最终结算有效听书") || !strings.Contains(reply, "结算奖励：积分 +<code>5</code>，贡献 +<code>2</code>，声望 +<code>1</code>")) {
 				t.Fatalf("missing final personal result: %s", reply)
 			}
 		})

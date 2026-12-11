@@ -38,5 +38,5 @@ func queueLotteryResult(tx *gorm.DB, a model.LotteryActivity, count, winnerCount
 	if !a.AnnounceIsChannel {
 		return nil
 	}
-	return announcements.Queue(tx, model.AnnouncementDelivery{Key: fmt.Sprintf("lottery:%d:result", a.ID), Kind: "lottery_result", TargetChatID: a.AnnounceChatID, ReminderGroupID: a.AnnounceReminderGroupID, ActorID: a.CreatedByID, Text: lotteryResultText(a, count, winnerCount, winners)})
+	return announcements.Queue(tx, model.AnnouncementDelivery{Key: fmt.Sprintf("lottery:%d:result", a.ID), Kind: "lottery_result", TargetChatID: a.AnnounceChatID, ReminderGroupID: a.AnnounceReminderGroupID, ActorID: a.CreatedByID, Text: lotteryResultText(tx, a, count, winnerCount, winners)})
 }

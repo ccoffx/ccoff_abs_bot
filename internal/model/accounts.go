@@ -10,22 +10,35 @@ import (
 
 type User struct {
 	gorm.Model
-	TelegramID     int64  `gorm:"uniqueIndex;not null"`
-	Username       string `gorm:"uniqueIndex;not null"`
-	DisplayName    string // 显示名缓存（Telegram @用户名>首名>ID，每次钱包事务尽力刷新），供群公告按真人称呼；非唯一
-	AbsUserID      string `gorm:"not null"`
-	SecurityCode   string `gorm:"not null"`
-	Status         string `gorm:"default:'active'"`
-	ExpireAt       *time.Time
-	Points         int `gorm:"default:0"`
-	LastSignAt     *time.Time
-	IsWhitelist    bool   `gorm:"default:false"`
-	Role           string `gorm:"default:'user'"`
-	AccountType    string `gorm:"index;default:'formal'"`
-	TrialStartedAt *time.Time
-	TrialEndsAt    *time.Time
-	IsSuspended    bool `gorm:"default:false"` // 记录该账号是否已被系统封禁
-	AdminSuspended bool `gorm:"default:false"` // 管理员封禁不能被续期、转正或补偿解除
+	TelegramID      int64  `gorm:"uniqueIndex;not null"`
+	Username        string `gorm:"uniqueIndex;not null"`
+	DisplayName     string // 显示名缓存（Telegram @用户名>首名>ID，每次钱包事务尽力刷新），供群公告按真人称呼；非唯一
+	Nickname        string `gorm:"not null;default:''"`
+	NicknameChanged bool   `gorm:"not null;default:false"`
+	NicknameVersion uint   `gorm:"not null;default:0"`
+	AbsUserID       string `gorm:"not null"`
+	SecurityCode    string `gorm:"not null"`
+	Status          string `gorm:"default:'active'"`
+	ExpireAt        *time.Time
+	Points          int `gorm:"default:0"`
+	LastSignAt      *time.Time
+	IsWhitelist     bool   `gorm:"default:false"`
+	Role            string `gorm:"default:'user'"`
+	AccountType     string `gorm:"index;default:'formal'"`
+	TrialStartedAt  *time.Time
+	TrialEndsAt     *time.Time
+	IsSuspended     bool `gorm:"default:false"` // 记录该账号是否已被系统封禁
+	AdminSuspended  bool `gorm:"default:false"` // 管理员封禁不能被续期、转正或补偿解除
+}
+
+func (u User) GroupDisplayLabel() string {
+	if name := strings.TrimSpace(u.Nickname); name != "" {
+		return name
+	}
+	if name := strings.TrimSpace(u.DisplayName); name != "" && !strings.HasPrefix(strings.TrimPrefix(name, "@"), "ghost_tg_") {
+		return name
+	}
+	return "道友"
 }
 
 // DisplayLabel returns a public name without exposing internal wallet placeholders.

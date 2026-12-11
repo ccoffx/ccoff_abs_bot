@@ -14,7 +14,7 @@ func TestRedPacketFullRankingFitsTelegramMessages(t *testing.T) {
 		fmt.Fprintf(&full, "%d. @%s：`%d` 积分\n", i, strings.Repeat("😀", 32), i)
 	}
 	full.WriteString("\n👑 手气最佳\n")
-	parts := splitRedPacketMarkdownLines(full.String())
+	parts := splitRedPacketNoticeLines(full.String())
 	if len(parts) < 2 || strings.Join(parts, "") != full.String() {
 		t.Fatalf("full ranking was lost or not split: %d parts", len(parts))
 	}

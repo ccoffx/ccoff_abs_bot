@@ -336,7 +336,7 @@ func minTime(a, b time.Time) time.Time {
 func activityListeningSnapshotNotice(snapshot model.ActivityListeningSnapshot) string {
 	notice := ""
 	if snapshot.FetchedAt != nil {
-		notice = "\n听书采样时间：`" + snapshot.FetchedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05") + "`（北京时间）"
+		notice = "\n听书采样时间：" + textfmt.Copyable(snapshot.FetchedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05")) + "（北京时间）"
 	}
 	if snapshot.FinalFallbackReason != "" {
 		reason := "最终同步时限已到"
@@ -361,7 +361,7 @@ func activityListeningSnapshotNotice(snapshot model.ActivityListeningSnapshot) s
 		notice += "\n⏳ 最终同步尚未成功，正在等待后台重试。"
 	}
 	if snapshot.FinalAttempts > 0 {
-		notice += fmt.Sprintf("\n最终同步尝试：`%d` 次", snapshot.FinalAttempts)
+		notice += "\n最终同步尝试：" + textfmt.Copyable(fmt.Sprint(snapshot.FinalAttempts)) + " 次"
 	}
 	return notice
 }

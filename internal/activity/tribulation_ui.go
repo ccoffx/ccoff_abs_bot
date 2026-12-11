@@ -89,8 +89,9 @@ func RenderTribulationPanel(round model.TribulationRound, entries []model.Tribul
 			limit = 12
 		}
 		b.WriteString("\n📜 避雷结果\n")
+		names := storage.LoadGroupNicknames(storage.DB, entries[:limit], func(entry model.TribulationEntry) int64 { return entry.UserID })
 		for _, entry := range entries[:limit] {
-			fmt.Fprintf(&b, "%s：净%+d 分", textfmt.LotteryDisplayText(entry.UserName, 20, "道友"), entry.Reward-entry.Cost)
+			fmt.Fprintf(&b, "%s：净%+d 分", textfmt.TelegramNameHTML(entry.UserID, names.Or(entry.UserID, textfmt.LotteryDisplayText(entry.UserName, 20, "道友"))), entry.Reward-entry.Cost)
 			b.WriteByte('\n')
 		}
 		if len(entries) > limit {
@@ -120,8 +121,9 @@ func RenderTribulationPanel(round model.TribulationRound, entries []model.Tribul
 			if start < 0 {
 				start = 0
 			}
+			names := storage.LoadGroupNicknames(storage.DB, entries[start:], func(entry model.TribulationEntry) int64 { return entry.UserID })
 			for _, entry := range entries[start:] {
-				fmt.Fprintf(&b, "%s加入%s\n", textfmt.LotteryDisplayText(entry.UserName, 20, "道友"), tribulationSideName(entry.Side))
+				fmt.Fprintf(&b, "%s加入%s\n", textfmt.TelegramNameHTML(entry.UserID, names.Or(entry.UserID, textfmt.LotteryDisplayText(entry.UserName, 20, "道友"))), tribulationSideName(entry.Side))
 			}
 		}
 	}
@@ -164,6 +166,7 @@ func refreshTribulationPanel(bot *tgbotapi.BotAPI, id uint, now func() time.Time
 	// 取得锁、读完快照后再取时钟，前一个群的慢请求不能令本群显示旧阶段。
 	text, markup := RenderTribulationPanel(round, entries, now())
 	edit := tgbotapi.NewEditMessageText(round.ChatID, round.MessageID, text)
+	edit.ParseMode = tgbotapi.ModeHTML
 	edit.ReplyMarkup = &markup
 	if _, err := bot.Request(edit); err != nil && !strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
 		if (round.Status == TribulationClosed || round.Status == TribulationCancelled) && telegram.IsTelegramMessageUnavailableForEdit(err) {
@@ -215,7 +218,7 @@ func HandleTribulationCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text 
 			return true
 		}
 		statusText, _ := RenderTribulationPanel(snapshot, entries, time.Now())
-		reply := tgbotapi.NewMessage(msg.Chat.ID, statusText+"\n参与请点击原面板；个人积分结果也可在我的流水中确认。")
+		reply := telegram.NewHTMLMessage(msg.Chat.ID, statusText+"\n参与请点击原面板；个人积分结果也可在我的流水中确认。")
 		reply.ReplyToMessageID = round.MessageID
 		reply.AllowSendingWithoutReply = true
 		if _, err := telegram.SendAutoDelete(bot, reply); err != nil {
@@ -229,7 +232,7 @@ func HandleTribulationCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text 
 		return true
 	}
 	textOut, markup := RenderTribulationPanel(round, nil, time.Now())
-	panel := tgbotapi.NewMessage(round.ChatID, textOut)
+	panel := telegram.NewHTMLMessage(round.ChatID, textOut)
 	panel.ReplyMarkup = markup
 	sent, err := telegram.SendAutoDelete(bot, panel)
 	if err == nil {

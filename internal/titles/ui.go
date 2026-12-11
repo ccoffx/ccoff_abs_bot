@@ -3,6 +3,7 @@ package titles
 import (
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"strconv"
 	"strings"
@@ -30,7 +31,7 @@ func Render(chatID, userID int64, ranking bool) (string, tgbotapi.InlineKeyboard
 		if err := tx.First(&group, "chat_id = ?", chatID).Error; err != nil {
 			return err
 		}
-		fmt.Fprintf(&b, "🏅 %s · %s\n\n", map[bool]string{false: "我的称号", true: "称号榜"}[ranking], textfmt.LotteryDisplayText(group.Name, 40, "交流群"))
+		fmt.Fprintf(&b, "🏅 %s · %s\n\n", map[bool]string{false: "我的称号", true: "称号榜"}[ranking], html.EscapeString(textfmt.LotteryDisplayText(group.Name, 40, "交流群")))
 		b.WriteString("境界称号默认佩戴，不限持有人数。榜首称号全服唯一；并列保留原持有者。\n\n")
 		var equipment model.TitleEquipment
 		if !ranking {
@@ -44,7 +45,7 @@ func Render(chatID, userID int64, ranking bool) (string, tgbotapi.InlineKeyboard
 			}
 			if equipment.TitleKey == RealmKey || equipment.TitleKey == "" {
 				if available {
-					fmt.Fprintf(&b, "当前佩戴：📿 %s（境界称号）\n", realmTitle)
+					fmt.Fprintf(&b, "当前佩戴：📿 %s（境界称号）\n", html.EscapeString(realmTitle))
 				} else {
 					b.WriteString("当前佩戴：无\n")
 				}
@@ -54,7 +55,7 @@ func Render(chatID, userID int64, ranking bool) (string, tgbotapi.InlineKeyboard
 				b.WriteString("当前佩戴：无\n")
 			}
 			if equipment.SyncHint != "" {
-				b.WriteString("群内显示：" + textfmt.FormatPlainValue(equipment.SyncHint) + "\n")
+				b.WriteString("群内显示：" + html.EscapeString(textfmt.FormatPlainValue(equipment.SyncHint)) + "\n")
 			} else if equipment.Version > equipment.SyncedVersion {
 				b.WriteString("群内显示：等待后台同步\n")
 			} else if equipment.Version > 0 {
@@ -63,7 +64,7 @@ func Render(chatID, userID int64, ranking bool) (string, tgbotapi.InlineKeyboard
 			b.WriteByte('\n')
 			b.WriteString("📿 境界称号｜账号自带，随境界自动更新\n")
 			if available {
-				fmt.Fprintf(&b, "当前境界：%s\n默认佩戴，恢复后会跟随境界变化。\n\n", realmTitle)
+				fmt.Fprintf(&b, "当前境界：%s\n默认佩戴，恢复后会跟随境界变化。\n\n", html.EscapeString(realmTitle))
 				rows = append(rows, tgbotapi.NewInlineKeyboardRow(tgbotapi.NewInlineKeyboardButtonData("佩戴 · "+realmTitle, fmt.Sprintf("titles:equip:%d:realm", chatID))))
 			} else {
 				b.WriteString("尚未绑定听书账号，暂无境界称号。\n\n")
@@ -85,7 +86,8 @@ func Render(chatID, userID int64, ranking bool) (string, tgbotapi.InlineKeyboard
 			if holder.UserID == 0 {
 				b.WriteString("当前空缺\n")
 			} else {
-				fmt.Fprintf(&b, "现任：%s · %d 次\n", textfmt.LotteryDisplayText(holder.UserName, 24, "道友"), holder.Count)
+				name := storage.GroupNameIn(tx, holder.UserID, textfmt.LotteryDisplayText(holder.UserName, 24, "道友"))
+				fmt.Fprintf(&b, "现任：%s · %d 次\n", textfmt.TelegramNameHTML(holder.UserID, name), holder.Count)
 			}
 			if ranking {
 				var leaders []model.TribulationTitleStat
@@ -96,7 +98,8 @@ func Render(chatID, userID int64, ranking bool) (string, tgbotapi.InlineKeyboard
 					return err
 				}
 				for i, leader := range leaders {
-					fmt.Fprintf(&b, "%d. %s · %d 次\n", i+1, textfmt.LotteryDisplayText(leader.UserName, 24, "道友"), leader.Count)
+					name := storage.GroupNameIn(tx, leader.UserID, textfmt.LotteryDisplayText(leader.UserName, 24, "道友"))
+					fmt.Fprintf(&b, "%d. %s · %d 次\n", i+1, textfmt.TelegramNameHTML(leader.UserID, name), leader.Count)
 				}
 			} else {
 				var stat model.TribulationTitleStat
@@ -170,13 +173,14 @@ func renderDefaultGroup(userID int64, ranking bool) (string, tgbotapi.InlineKeyb
 func sendPanel(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string, markup tgbotapi.InlineKeyboardMarkup) {
 	if messageID > 0 {
 		edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
+		edit.ParseMode = tgbotapi.ModeHTML
 		edit.ReplyMarkup = &markup
 		if _, err := bot.Request(edit); err != nil && !strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
 			log.Printf("⚠️ 刷新称号页面失败: %s", textfmt.FormatTelegramSendError(err))
 		}
 		return
 	}
-	msg := tgbotapi.NewMessage(chatID, text)
+	msg := telegram.NewHTMLMessage(chatID, text)
 	msg.ReplyMarkup = markup
 	if _, err := telegram.SendAutoDelete(bot, msg); err != nil {
 		log.Printf("⚠️ 发送称号页面失败: %s", textfmt.FormatTelegramSendError(err))
@@ -204,9 +208,10 @@ func HandleCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text string) boo
 		}
 		out, _, err := Render(msg.Chat.ID, msg.From.ID, true)
 		if err != nil {
-			out = errorText(err)
+			telegram.SendPlainText(bot, msg.Chat.ID, errorText(err))
+			return true
 		}
-		telegram.SendPlainText(bot, msg.Chat.ID, out)
+		telegram.ReplyHTML(bot, msg.Chat.ID, out)
 		return true
 	}
 	out, markup, err := renderDefaultGroup(msg.From.ID, text == "称号榜")
