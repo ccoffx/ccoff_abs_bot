@@ -214,7 +214,7 @@ func TestRebindMigratesRelatedAssetsAndEncryptedReward(t *testing.T) {
 		t.Fatalf("treasure announcement still links to the old Telegram owner: %+v %v", treasureRound, err)
 	}
 	if err := storage.DB.First(&pendingFireNotice, pendingFireNotice.ID).Error; err != nil ||
-		!strings.Contains(spiritfire.RenderNoticeText(storage.DB, pendingFireNotice.Text), textfmt.Copyable("群内昵称")+"通过") {
+		!strings.Contains(spiritfire.RenderNoticeText(storage.DB, pendingFireNotice.Text), textfmt.TelegramNameMention(202, "群内昵称", textfmt.TelegramNameMaxUTF16)+"通过") {
 		t.Fatalf("pending fire announcement did not follow the rebound player: %+v %v", pendingFireNotice, err)
 	}
 	if err := storage.DB.First(&sentFireNotice, sentFireNotice.ID).Error; err != nil || sentFireNotice.Text != fireNoticeText {

@@ -1,6 +1,7 @@
 package activity
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -33,39 +34,59 @@ func queueLotteryIntro(tx *gorm.DB, a model.LotteryActivity) error {
 	for _, p := range prizes {
 		lines = append(lines, fmt.Sprintf("\n- %s × %d", textfmt.LotteryDisplayText(p.DisplayName, 80, "-"), p.Quantity))
 	}
-	text := lotterySummaryText(b.String(), lines, "\n\n点击「参与抽奖」进入 Bot 查看完整奖品，确认后才扣分报名。")
+	body := lotterySummaryBody(b.String(), lines, "\n\n点击「参与抽奖」进入 Bot 查看完整奖品，确认后才扣分报名。", false)
 
-	return announcements.Queue(tx, model.AnnouncementDelivery{Key: fmt.Sprintf("lottery:%d:intro", a.ID), Kind: "lottery_intro", TargetChatID: a.AnnounceChatID, ReminderGroupID: a.AnnounceReminderGroupID, ActorID: a.CreatedByID, Text: text})
+	return queueLotteryAnnouncement(tx, model.AnnouncementDelivery{
+		Key: fmt.Sprintf("lottery:%d:intro", a.ID), Kind: "lottery_intro", TargetChatID: a.AnnounceChatID,
+		ReminderGroupID: a.AnnounceReminderGroupID, ActorID: a.CreatedByID,
+	}, body)
 }
 func queueLotteryResult(tx *gorm.DB, a model.LotteryActivity, count, winnerCount int, winners []lotteryDrawWinnerInfo) error {
 	if !a.AnnounceIsChannel {
 		return nil
 	}
-	return announcements.Queue(tx, model.AnnouncementDelivery{Key: fmt.Sprintf("lottery:%d:result", a.ID), Kind: "lottery_result", TargetChatID: a.AnnounceChatID, ReminderGroupID: a.AnnounceReminderGroupID, ActorID: a.CreatedByID, Text: lotteryResultText(tx, a, count, winnerCount, winners)})
+	return queueLotteryAnnouncement(tx, model.AnnouncementDelivery{
+		Key: fmt.Sprintf("lottery:%d:result", a.ID), Kind: "lottery_result", TargetChatID: a.AnnounceChatID,
+		ReminderGroupID: a.AnnounceReminderGroupID, ActorID: a.CreatedByID,
+	}, lotteryResultBody(tx, a, count, winnerCount, winners))
+}
+
+// Save the prepared text and entities together for delivery after a restart.
+func queueLotteryAnnouncement(tx *gorm.DB, delivery model.AnnouncementDelivery, body announcements.MessageBody) error {
+	encoded, err := json.Marshal(body.Entities)
+	if err != nil {
+		return fmt.Errorf("encode lottery announcement entities: %w", err)
+	}
+	delivery.Text = body.Text
+	delivery.TextEntitiesJSON = string(encoded)
+	return announcements.Queue(tx, delivery)
 }
 
 // RenderChannelAnnouncementText resolves winner names just before a channel post is sent.
-func RenderChannelAnnouncementText(delivery model.AnnouncementDelivery) (string, error) {
+func RenderChannelAnnouncementText(delivery model.AnnouncementDelivery) (announcements.MessageBody, error) {
+	var body announcements.MessageBody
 	if delivery.Kind != "lottery_result" {
-		return delivery.Text, nil
+		return announcements.StoredMessageBody(delivery, true)
 	}
 	key, ok := strings.CutPrefix(delivery.Key, "lottery:")
 	id, valid := strings.CutSuffix(key, ":result")
 	activityID, err := strconv.ParseUint(id, 10, 64)
 	if !ok || !valid || err != nil || activityID == 0 {
-		return "", fmt.Errorf("invalid lottery result announcement key")
+		return body, fmt.Errorf("invalid lottery result announcement key")
 	}
 	db := storage.DB
 	var a model.LotteryActivity
 	if err := db.First(&a, activityID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return delivery.Text, nil
+			// Older snapshots can contain explicit copyable spans or literal
+			// nicknames. Neither requires implicit backtick parsing.
+			return announcements.StoredMessageBody(delivery, false)
 		}
-		return "", err
+		return body, err
 	}
 	count, err := countLotteryParticipants(a.ID)
 	if err != nil {
-		return "", err
+		return body, err
 	}
 	return renderRecordedLotteryResult(a, int(count), a.WinnersCount, false)
 }

@@ -278,7 +278,7 @@ func TestActivityEntryResultSurvivesDeletedGroupCommand(t *testing.T) {
 		}
 		_ = r.ParseForm()
 		if r.Form.Get("reply_to_message_id") != "42" || r.Form.Get("allow_sending_without_reply") != "true" ||
-			!strings.Contains(r.Form.Get("text"), "道友：`入场道友`\nBoss：测试 Boss") {
+			!strings.Contains(r.Form.Get("text"), fmt.Sprintf("道友：[入场道友](tg://user?id=%d)\nBoss：测试 Boss", userID)) {
 			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: message to be replied not found"}`)
 			return
 		}

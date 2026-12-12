@@ -32,7 +32,7 @@ func FormatTelegramNamePageHTML(header, footer string, rows []TelegramNameRow) s
 	text.WriteString(header)
 	for _, row := range rows {
 		text.WriteString(row.Prefix)
-		text.WriteString(telegramNameHTMLWithLimit(row.UserID, row.Name, nameLimit))
+		text.WriteString(TelegramNameHTMLWithLimit(row.UserID, row.Name, nameLimit))
 		text.WriteString(row.Suffix)
 	}
 	text.WriteString(footer)
@@ -40,15 +40,10 @@ func FormatTelegramNamePageHTML(header, footer string, rows []TelegramNameRow) s
 }
 
 func TelegramNameHTML(userID int64, name string) string {
-	return telegramNameHTMLWithLimit(userID, name, TelegramNameMaxUTF16)
+	return TelegramNameHTMLWithLimit(userID, name, TelegramNameMaxUTF16)
 }
 
-// TelegramNameCopyable protects the name from legacy command formatting in plain messages.
-func TelegramNameCopyable(name string, maxUTF16 int) string {
-	return Copyable(TelegramNameText(name, maxUTF16))
-}
-
-func telegramNameHTMLWithLimit(userID int64, name string, maxUTF16 int) string {
+func TelegramNameHTMLWithLimit(userID int64, name string, maxUTF16 int) string {
 	escaped := html.EscapeString(TelegramNameText(name, maxUTF16))
 	if userID <= 0 || escaped == "" {
 		return escaped

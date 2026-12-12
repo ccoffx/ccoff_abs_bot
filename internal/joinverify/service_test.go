@@ -366,7 +366,7 @@ func TestAdminInterventionLeaveAndExemptions(t *testing.T) {
 			notice = request.params["text"]
 		}
 	}
-	if !strings.Contains(notice, "入群道友（TG ID：1）") || strings.Contains(notice, "abs_login") {
+	if !strings.Contains(notice, `<a href="tg://user?id=1">入群道友</a>（TG ID：1）`) || strings.Contains(notice, "abs_login") {
 		t.Fatalf("admin notification did not use the public name: %q", notice)
 	}
 	before := f.calls["restrictChatMember"]

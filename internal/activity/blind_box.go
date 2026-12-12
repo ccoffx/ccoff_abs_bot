@@ -25,7 +25,7 @@ func ExecuteBlindBoxOpen(tgUser *tgbotapi.User) (string, string, error) {
 	}
 
 	userID := tgUser.ID
-	safeName := textfmt.Copyable(storage.GroupName(tgUser))
+	safeName := textfmt.TelegramNameMention(userID, storage.GroupName(tgUser), textfmt.TelegramNameMaxUTF16)
 	resultPrefix := fmt.Sprintf("📦 权益盲盒开启中...\n💰 已扣除 `%d` 积分。\n\n", BlindBoxCost)
 
 	var txReplyMsg, txBroadcastMsg string
@@ -112,7 +112,7 @@ func ExecuteBlindBoxOpen(tgUser *tgbotapi.User) (string, string, error) {
 		if err != nil {
 			return err
 		}
-		return tx.Create(&model.BlindBoxReceipt{ID: blindBoxRefID, UserID: userID, ReplyEncrypted: encrypted, Broadcast: txBroadcastMsg}).Error
+		return tx.Create(&model.BlindBoxReceipt{ID: blindBoxRefID, UserID: userID, ReplyEncrypted: encrypted, Broadcast: textfmt.PlainTelegramNameMentions(txBroadcastMsg)}).Error
 
 	})
 

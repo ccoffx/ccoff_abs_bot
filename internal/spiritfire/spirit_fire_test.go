@@ -464,7 +464,7 @@ func TestActivityFireAnnouncements(t *testing.T) {
 			for i, notice := range notices {
 				text := RenderNoticeText(db, notice.Text)
 				if notice.UserID != tc.wantChats[i] || !strings.Contains(text, tc.source) ||
-					!strings.Contains(text, fire.Name) || !strings.Contains(text, textfmt.Copyable("异火道友")+"通过") {
+					!strings.Contains(text, fire.Name) || !strings.Contains(text, textfmt.TelegramNameMention(1, "异火道友", textfmt.TelegramNameMaxUTF16)+"通过") {
 					t.Fatalf("unexpected group notice: %+v", notice)
 				}
 			}

@@ -3,7 +3,6 @@ package app
 import (
 	"errors"
 	"fmt"
-	"html"
 	"log"
 	"strconv"
 	"strings"
@@ -41,8 +40,7 @@ func nicknameError(bot *tgbotapi.BotAPI, userID int64, err error) {
 }
 
 func sendNicknamePanel(bot *tgbotapi.BotAPI, userID int64, text string, rows ...[]tgbotapi.InlineKeyboardButton) bool {
-	message := tgbotapi.NewMessage(userID, html.EscapeString(text))
-	message.ParseMode = tgbotapi.ModeHTML
+	message := telegram.NewHTMLMessage(userID, text)
 	message.DisableWebPagePreview = true
 	message.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
 	if _, err := telegram.SendAutoDelete(bot, message); err != nil {
@@ -88,7 +86,7 @@ func openNickname(bot *tgbotapi.BotAPI, telegramUser *tgbotapi.User, action stri
 		if user.Nickname != "" {
 			rows = append(rows, tgbotapi.NewInlineKeyboardRow(nicknameButton("恢复默认（免费）", "reset")))
 		}
-		sendNicknamePanel(bot, userID, fmt.Sprintf("群内昵称：%s\n%s\n\n仅用于 Bot 的群聊玩法展示，不影响 ABS 登录或 Telegram 名字。", user.GroupDisplayLabel(), price), rows...)
+		sendNicknamePanel(bot, userID, fmt.Sprintf("群内昵称：%s\n%s\n\n仅用于 Bot 的群聊玩法展示，不影响 ABS 登录或 Telegram 名字。", textfmt.TelegramNameHTML(userID, user.GroupDisplayLabel()), price), rows...)
 	}
 }
 
@@ -106,14 +104,14 @@ func previewNickname(bot *tgbotapi.BotAPI, user model.User, name string) {
 	session.SetTemp("nickname_version", strconv.FormatUint(uint64(user.NicknameVersion), 10))
 	session.SetTemp("nickname_price", strconv.Itoa(price))
 	session.SetStep(nicknameConfirm)
-	display := name
-	if display == "" {
+	display := textfmt.TelegramNameHTML(user.TelegramID, name)
+	if name == "" {
 		resetUser := user
 		resetUser.Nickname = ""
-		display = resetUser.GroupDisplayLabel() + "（默认）"
+		display = textfmt.TelegramNameHTML(user.TelegramID, resetUser.GroupDisplayLabel()) + "（默认）"
 	}
 	controls := tgbotapi.NewInlineKeyboardRow(nicknameButton("确认", "ok:"+nonce), nicknameButton("取消", "cancel:"+nonce))
-	if !sendNicknamePanel(bot, user.TelegramID, fmt.Sprintf("当前昵称：%s\n修改后：%s\n本次费用：%d 积分（余额：%d）", user.GroupDisplayLabel(), display, price, user.Points), controls) {
+	if !sendNicknamePanel(bot, user.TelegramID, fmt.Sprintf("当前昵称：%s\n修改后：%s\n本次费用：%d 积分（余额：%d）", textfmt.TelegramNameHTML(user.TelegramID, user.GroupDisplayLabel()), display, price, user.Points), controls) {
 		telegram.ClearSession(user.TelegramID)
 	}
 }

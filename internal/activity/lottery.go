@@ -817,7 +817,7 @@ func announceLotteryCreated(bot *tgbotapi.BotAPI, adminChatID int64, activityID 
 	for _, prize := range prizes {
 		lines = append(lines, fmt.Sprintf("- %s x %d\n", textfmt.LotteryDisplayText(prize.DisplayName, 80, "-"), prize.Quantity))
 	}
-	text := lotterySummaryText(b.String(), lines, "\n点击「参与抽奖」进入 Bot 查看完整奖品，确认后才扣分报名。")
+	body := lotterySummaryBody(b.String(), lines, "\n点击「参与抽奖」进入 Bot 查看完整奖品，确认后才扣分报名。", false)
 
 	if telegram.EnqueueTelegramAsync(telegram.TelegramAsyncJob{
 		Kind:        "lottery_intro_announce",
@@ -825,20 +825,22 @@ func announceLotteryCreated(bot *tgbotapi.BotAPI, adminChatID int64, activityID 
 		Priority:    telegram.TelegramAsyncPriorityNormal,
 		MaxAttempts: 1,
 		Send: func() error {
-			return sendLotteryIntroAnnouncementSync(bot, adminChatID, activityID, snapshot.AnnounceChatID, text)
+			return sendLotteryIntroAnnouncementSync(bot, adminChatID, activityID, snapshot.AnnounceChatID, body)
 		},
 	}) {
 		return
 	}
 
 	log.Printf("⚠️ 抽奖创建群内公告异步入队失败，改为同步发送: activity=%d chat=%d", activityID, snapshot.AnnounceChatID)
-	if err := sendLotteryIntroAnnouncementSync(bot, adminChatID, activityID, snapshot.AnnounceChatID, text); err != nil {
+	if err := sendLotteryIntroAnnouncementSync(bot, adminChatID, activityID, snapshot.AnnounceChatID, body); err != nil {
 		log.Printf("⚠️ 抽奖创建群内公告同步发送失败: activity=%d chat=%d err=%s", activityID, snapshot.AnnounceChatID, textfmt.FormatTelegramSendError(err))
 	}
 }
 
-func sendLotteryIntroAnnouncementSync(bot *tgbotapi.BotAPI, adminChatID int64, activityID uint, targetChatID int64, text string) error {
-	sentMsg, err := sendLotteryButtonText(bot, targetChatID, text, "参与抽奖", fmt.Sprintf("lottery_%d", activityID))
+func sendLotteryIntroAnnouncementSync(bot *tgbotapi.BotAPI, adminChatID int64, activityID uint, targetChatID int64, body announcements.MessageBody) error {
+	message := tgbotapi.NewMessage(targetChatID, body.Text)
+	message.Entities = body.Entities
+	sentMsg, err := sendLotteryButtonMessage(bot, message, "参与抽奖", fmt.Sprintf("lottery_%d", activityID))
 	if err != nil {
 		log.Printf("⚠️ 抽奖创建群内公告发送失败: activity=%d chat=%d err=%s", activityID, targetChatID, textfmt.FormatTelegramSendError(err))
 		if adminChatID != 0 {
@@ -1258,12 +1260,12 @@ func lotteryClaimDeadline(activity model.LotteryActivity, now time.Time) time.Ti
 	return now.Add(lotteryClaimDuration(activity))
 }
 
-func lotteryResultText(db *gorm.DB, activity model.LotteryActivity, participantCount int, winnerCount int, winners []lotteryDrawWinnerInfo) string {
+func lotteryResultBody(db *gorm.DB, activity model.LotteryActivity, participantCount int, winnerCount int, winners []lotteryDrawWinnerInfo) announcements.MessageBody {
 	names := storage.LoadGroupNames(db, winners, func(winner lotteryDrawWinnerInfo) int64 { return winner.UserID })
 	return renderLotteryResult(activity, participantCount, winnerCount, winners, names, false)
 }
 
-func renderLotteryResult(activity model.LotteryActivity, participantCount int, winnerCount int, winners []lotteryDrawWinnerInfo, names storage.GroupNames, linked bool) string {
+func renderLotteryResult(activity model.LotteryActivity, participantCount int, winnerCount int, winners []lotteryDrawWinnerInfo, names storage.GroupNames, linked bool) announcements.MessageBody {
 	escape := func(text string) string { return text }
 	if linked {
 		escape = html.EscapeString
@@ -1281,7 +1283,7 @@ func renderLotteryResult(activity model.LotteryActivity, participantCount int, w
 	}
 	if len(winners) == 0 {
 		b.WriteString("\n本期无人中奖。")
-		return b.String()
+		return lotterySummaryBody(b.String(), nil, "", linked)
 	}
 	b.WriteString("\n中奖者：\n")
 	lines := make([]string, 0, len(winners))
@@ -1290,16 +1292,16 @@ func renderLotteryResult(activity model.LotteryActivity, participantCount int, w
 		if linked {
 			name = textfmt.TelegramNameHTML(winner.UserID, name)
 		} else {
-			name = textfmt.Copyable(textfmt.TelegramNameText(name, textfmt.TelegramNameMaxUTF16))
+			name = textfmt.TelegramNameMention(winner.UserID, name, textfmt.TelegramNameMaxUTF16)
 		}
 		lines = append(lines, fmt.Sprintf("%d. %s - %s\n", i+1, name, escape(lotteryPrizeDisplayText(winner.PrizeType, winner.Amount, winner.DisplayName))))
 	}
 	footer := "\n领奖方式：点击「领取奖励」按钮进入 Bot，点击 Start / 开始后查看并领取本人奖项。\n开奖后 24 小时内领取，逾期未领取自动失效。"
-	return lotterySummaryText(b.String(), lines, footer)
+	return lotterySummaryBody(b.String(), lines, footer, linked)
 }
 
-func renderRecordedLotteryResult(activity model.LotteryActivity, participantCount, winnerCount int, linked bool) (string, error) {
-	var text string
+func renderRecordedLotteryResult(activity model.LotteryActivity, participantCount, winnerCount int, linked bool) (announcements.MessageBody, error) {
+	var body announcements.MessageBody
 	err := storage.RetrySQLiteBusy(lotteryReadAttempts, func() error {
 		return storage.DB.Transaction(func(tx *gorm.DB) error {
 			var winners []lotteryDrawWinnerInfo
@@ -1314,11 +1316,11 @@ func renderRecordedLotteryResult(activity model.LotteryActivity, participantCoun
 			if err != nil {
 				return err
 			}
-			text = renderLotteryResult(activity, participantCount, winnerCount, winners, names, linked)
+			body = renderLotteryResult(activity, participantCount, winnerCount, winners, names, linked)
 			return nil
 		})
 	})
-	return text, err
+	return body, err
 }
 
 func lotteryGroupResultJob(bot *tgbotapi.BotAPI, activity model.LotteryActivity, targetChatID int64, participantCount, winnerCount int) telegram.TelegramAsyncJob {
@@ -1328,11 +1330,11 @@ func lotteryGroupResultJob(bot *tgbotapi.BotAPI, activity model.LotteryActivity,
 		Priority:    telegram.TelegramAsyncPriorityNormal,
 		MaxAttempts: 1,
 		Send: func() error {
-			text, err := renderRecordedLotteryResult(activity, participantCount, winnerCount, true)
+			body, err := renderRecordedLotteryResult(activity, participantCount, winnerCount, true)
 			if err != nil {
 				return err
 			}
-			return sendLotteryResultAnnouncementSync(bot, activity.ID, targetChatID, text)
+			return sendLotteryResultAnnouncementSync(bot, activity.ID, targetChatID, body.Text)
 		},
 	}
 }
@@ -1351,7 +1353,10 @@ func notifyLotteryDrawn(bot *tgbotapi.BotAPI, activity model.LotteryActivity, pa
 			}
 		}
 	}
-	telegram.NotifySuperAdminsPlain(bot, lotteryResultText(storage.DB, activity, participantCount, winnerCount, winners))
+	body := lotteryResultBody(storage.DB, activity, participantCount, winnerCount, winners)
+	message := tgbotapi.NewMessage(0, body.Text)
+	message.Entities = body.Entities
+	telegram.NotifySuperAdminsMessage(bot, message)
 	notifyLotteryWinnersPrivately(bot, activity, winners)
 }
 
@@ -1402,7 +1407,7 @@ func notifyLotteryWinnersPrivately(bot *tgbotapi.BotAPI, activity model.LotteryA
 		if _, err := sendLotteryButtonText(bot, recipient.UserID, text, "领取奖励", "lottery_claim"); err != nil {
 			log.Printf("⚠️ 抽奖中奖私聊提醒失败: activity=%d user=%d err=%s", activity.ID, recipient.UserID, textfmt.FormatTelegramSendError(err))
 			name := storage.GroupNameIn(storage.DB, recipient.UserID, recipient.UserName)
-			telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ 抽奖 #%d 的中奖提醒未能送达 %s，请人工通知。\nTG ID：%d", activity.ID, name, recipient.UserID))
+			telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ 抽奖 #%d 的中奖提醒未能送达 %s，请人工通知。\nTG ID：%d", activity.ID, textfmt.TelegramNameMention(recipient.UserID, name, textfmt.TelegramNameMaxUTF16), recipient.UserID))
 		}
 	}
 }
@@ -1980,7 +1985,7 @@ func handleLotteryDetailCommand(bot *tgbotapi.BotAPI, chatID int64, text string)
 					delivery = " 领取结果已送达"
 				}
 			}
-			b.WriteString(fmt.Sprintf("- #%d %s（TG ID：%d） %s %d 状态:%s%s\n", w.ID, textfmt.Copyable(textfmt.TelegramNameText(names.Or(w.UserID, w.UserName), 80)), w.UserID, lotteryPrizeText(w.PrizeType, w.Amount), w.Amount, lotteryStatusText(w.Status), delivery))
+			b.WriteString(fmt.Sprintf("- #%d %s（TG ID：%d） %s %d 状态:%s%s\n", w.ID, textfmt.TelegramNameMention(w.UserID, names.Or(w.UserID, w.UserName), 80), w.UserID, lotteryPrizeText(w.PrizeType, w.Amount), w.Amount, lotteryStatusText(w.Status), delivery))
 		}
 	}
 	telegram.SendLongPlainText(bot, chatID, b.String())

@@ -222,6 +222,19 @@ func SplitMessageText(text string) []string {
 				newline = offset + 1
 			}
 		}
+		if cut < len(text) {
+			for offset := 0; offset < cut; {
+				mention, ok := textfmt.NextTelegramMention(text[offset:])
+				if !ok || offset+mention.Start >= cut {
+					break
+				}
+				if start := offset + mention.Start; start > 0 && offset+mention.End > cut {
+					cut = start
+					break
+				}
+				offset += mention.End
+			}
+		}
 		part := text[:cut]
 		var out strings.Builder
 		if copyable {

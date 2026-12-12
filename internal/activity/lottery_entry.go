@@ -103,7 +103,10 @@ func lotteryLinkRow(bot *tgbotapi.BotAPI, label, payload string) []tgbotapi.Inli
 }
 
 func sendLotteryButtonText(bot *tgbotapi.BotAPI, chatID int64, text, label, payload string) (tgbotapi.Message, error) {
-	m := tgbotapi.NewMessage(chatID, text)
+	return sendLotteryButtonMessage(bot, tgbotapi.NewMessage(chatID, text), label, payload)
+}
+
+func sendLotteryButtonMessage(bot *tgbotapi.BotAPI, m tgbotapi.MessageConfig, label, payload string) (tgbotapi.Message, error) {
 	m.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(lotteryLinkRow(bot, label, payload))
 	return telegram.SendNoAutoDelete(bot, m)
 }

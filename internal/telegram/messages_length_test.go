@@ -7,6 +7,20 @@ import (
 	"unicode/utf16"
 )
 
+func TestSplitMessageTextKeepsTelegramNameMentionIntact(t *testing.T) {
+	const name = "星河👩🏽‍💻"
+	prefix := strings.Repeat("文", 3796)
+	parts := SplitMessageText(prefix + textfmt.TelegramNameMention(42, name, textfmt.TelegramNameMaxUTF16))
+	if len(parts) != 2 || parts[0] != prefix {
+		t.Fatalf("unexpected split into %d parts", len(parts))
+	}
+	text, entities := formatCopyable(parts[1], "")
+	if text != name || len(entities) != 1 || entities[0].Type != "text_mention" ||
+		entities[0].User == nil || entities[0].User.ID != 42 || entityValue(text, entities[0]) != name {
+		t.Fatalf("mention split across messages: %q %+v", text, entities)
+	}
+}
+
 func TestSplitMessageTextPreservesUnicodeWithinTelegramLimit(t *testing.T) {
 	for _, text := range []string{"普通短消息", strings.Repeat("汉", 9000), strings.Repeat("😀汉字", 4000)} {
 		parts := SplitMessageText(text)

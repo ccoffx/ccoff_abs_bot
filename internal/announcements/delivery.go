@@ -126,7 +126,25 @@ func definite(err error) bool {
 	}
 	return false
 }
-func Dispatch(bot *tgbotapi.BotAPI, renderText func(model.AnnouncementDelivery) (string, error)) {
+
+type MessageBody struct {
+	Text     string
+	Entities []tgbotapi.MessageEntity
+}
+
+// StoredMessageBody decodes the saved message, while old rows still use their
+// caller's formatting rules.
+func StoredMessageBody(d model.AnnouncementDelivery, legacyCode bool) (MessageBody, error) {
+	body := MessageBody{Text: d.Text}
+	if d.TextEntitiesJSON == "" {
+		body.Text, body.Entities = telegram.RenderPlainText(d.Text, legacyCode)
+	} else if err := json.Unmarshal([]byte(d.TextEntitiesJSON), &body.Entities); err != nil {
+		return body, fmt.Errorf("decode announcement entities: %w", err)
+	}
+	return body, nil
+}
+
+func Dispatch(bot *tgbotapi.BotAPI, renderText func(model.AnnouncementDelivery) (MessageBody, error)) {
 	dispatchMu.Lock()
 	defer dispatchMu.Unlock()
 	var rows []model.AnnouncementDelivery
@@ -147,7 +165,7 @@ func Dispatch(bot *tgbotapi.BotAPI, renderText func(model.AnnouncementDelivery) 
 		remind(bot, &d)
 	}
 }
-func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText func(model.AnnouncementDelivery) (string, error)) {
+func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText func(model.AnnouncementDelivery) (MessageBody, error)) {
 	if d.Kind == "lottery_intro" {
 		parts := strings.Split(d.Key, ":")
 		if len(parts) != 3 {
@@ -185,14 +203,16 @@ func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText fun
 	}
 	d.State = "sending"
 	d.Attempts++
-	text := d.Text
+	var body MessageBody
+	var renderErr error
 	if renderText != nil {
-		var err error
-		text, err = renderText(*d)
-		if err != nil {
-			fail(bot, d, err, true)
-			return
-		}
+		body, renderErr = renderText(*d)
+	} else {
+		body, renderErr = StoredMessageBody(*d, true)
+	}
+	if renderErr != nil {
+		fail(bot, d, renderErr, true)
+		return
 	}
 	if d.Kind == "registration_closed" {
 		d.MarkupJSON = `{"inline_keyboard":[]}`
@@ -243,18 +263,20 @@ func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText fun
 	var msg tgbotapi.Message
 	var err error
 	if d.ParentKey != "" {
-		edit := tgbotapi.NewEditMessageText(d.TargetChatID, d.MessageID, text)
+		edit := tgbotapi.NewEditMessageText(d.TargetChatID, d.MessageID, body.Text)
+		edit.Entities = body.Entities
 		edit.ReplyMarkup = &markup
-		msg, err = bot.Send(telegram.PrepareCopyable(edit))
+		msg, err = bot.Send(edit)
 		if err != nil && strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
 			err = nil
 		}
 	} else {
-		send := tgbotapi.NewMessage(d.TargetChatID, text)
+		send := tgbotapi.NewMessage(d.TargetChatID, body.Text)
+		send.Entities = body.Entities
 		if d.MarkupJSON != "" {
 			send.ReplyMarkup = markup
 		}
-		msg, err = telegram.SendNoAutoDelete(bot, send)
+		msg, err = bot.Send(send)
 	}
 	if err != nil {
 		fail(bot, d, err, d.ParentKey != "" || definite(err))

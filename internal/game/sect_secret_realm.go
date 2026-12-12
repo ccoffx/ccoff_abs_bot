@@ -439,7 +439,7 @@ func sectSecretRealmGuardianSummaryMarkdown(event model.SectSecretRealmEvent) st
 	}
 	return fmt.Sprintf(
 		"护道者：%s（%s，加持 +`%d%%`）\n",
-		textfmt.Copyable(storage.GroupNameIn(storage.DB, event.GuardianUserID, event.GuardianName)),
+		textfmt.TelegramNameMention(event.GuardianUserID, storage.GroupNameIn(storage.DB, event.GuardianUserID, event.GuardianName), textfmt.TelegramNameMaxUTF16),
 		sectSecretRealmRealmMarkdown(event.GuardianMajorRealm, event.GuardianMinorRealm),
 		event.GuardianBonusPercent,
 	)

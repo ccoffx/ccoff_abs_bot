@@ -1406,8 +1406,8 @@ func handleAppointSectRole(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, rawTarge
 	}
 
 	telegram.ReplyText(bot, chatID, fmt.Sprintf(
-		"已将 %s%s 任命为 `%s`。",
-		textfmt.Copyable(storage.GroupNameIn(storage.DB, targetID, targetName)), textfmt.TelegramIdentityLink(targetID),
+		"已将 %s 任命为 `%s`。",
+		textfmt.TelegramNameMention(targetID, storage.GroupNameIn(storage.DB, targetID, targetName), textfmt.TelegramNameMaxUTF16),
 		getSectRoleText(targetRole),
 	))
 }
@@ -1544,7 +1544,7 @@ func handleKickSectMember(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, rawTarget
 		return
 	}
 
-	telegram.ReplyText(bot, chatID, fmt.Sprintf("已将 %s%s 踢出宗门。", textfmt.Copyable(storage.GroupNameIn(storage.DB, targetID, targetName)), textfmt.TelegramIdentityLink(targetID)))
+	telegram.ReplyText(bot, chatID, fmt.Sprintf("已将 %s 踢出宗门。", textfmt.TelegramNameMention(targetID, storage.GroupNameIn(storage.DB, targetID, targetName), textfmt.TelegramNameMaxUTF16)))
 }
 
 func handleTransferSectOwner(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, rawTargetID string) {
@@ -1643,9 +1643,9 @@ func handleTransferSectOwner(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, rawTar
 	}
 
 	telegram.ReplyText(bot, chatID, fmt.Sprintf(
-		"宗门 **%s** 已转让给 %s%s。\n👑 宗主修炼加成将于次日切换，已获得的修为保留。",
+		"宗门 **%s** 已转让给 %s。\n👑 宗主修炼加成将于次日切换，已获得的修为保留。",
 		textfmt.EscapeMarkdown(sectName),
-		textfmt.Copyable(storage.GroupNameIn(storage.DB, targetID, targetName)), textfmt.TelegramIdentityLink(targetID),
+		textfmt.TelegramNameMention(targetID, storage.GroupNameIn(storage.DB, targetID, targetName), textfmt.TelegramNameMaxUTF16),
 	))
 }
 

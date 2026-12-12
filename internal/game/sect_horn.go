@@ -765,7 +765,7 @@ func formatSectHornPreview(preview sectHornPreview) string {
 
 func formatSectHornDeliveryMessage(broadcast model.SectHornBroadcast) string {
 	name := storage.GroupNameIn(storage.DB, broadcast.SenderID, broadcast.SenderName)
-	name = textfmt.Copyable(textfmt.TelegramNameText(name, textfmt.TelegramNameMaxUTF16))
+	name = textfmt.TelegramNameMention(broadcast.SenderID, name, textfmt.TelegramNameMaxUTF16)
 	if broadcast.Scope == sectHornScopeWorld {
 		return fmt.Sprintf(
 			"🌍 世界喇叭｜%s\n来自：%s（%s）\n\n%s",

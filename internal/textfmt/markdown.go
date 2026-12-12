@@ -1,16 +1,6 @@
 package textfmt
 
-import (
-	"fmt"
-	"strings"
-)
-
-func TelegramIdentityLink(userID int64) string {
-	if userID <= 0 {
-		return ""
-	}
-	return fmt.Sprintf(" [身份](tg://user?id=%d)", userID)
-}
+import "strings"
 
 func EscapeMarkdown(text string) string {
 	text = strings.ReplaceAll(text, "_", "\\_")

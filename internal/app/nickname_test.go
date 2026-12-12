@@ -13,6 +13,7 @@ import (
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/telegram"
+	"ccoff-abs-bot/internal/textfmt"
 )
 
 func TestNicknamePrivatePreviewCancelAndReplay(t *testing.T) {
@@ -79,7 +80,7 @@ func TestNicknamePrivatePreviewCancelAndReplay(t *testing.T) {
 	}
 	clearReplies()
 	click("reset", chat)
-	if got := strings.Join(replies(), "\n"); !strings.Contains(got, "修改后：道友（默认）") || strings.Contains(got, user.Username) {
+	if got := strings.Join(replies(), "\n"); !strings.Contains(got, "修改后："+textfmt.TelegramNameHTML(user.TelegramID, "道友")+"（默认）") || strings.Contains(got, user.Username) {
 		t.Fatalf("reset preview did not use the default group label: %s", got)
 	}
 	reset := telegram.GetSession(user.TelegramID).GetTemp("nickname_nonce")

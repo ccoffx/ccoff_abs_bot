@@ -6,12 +6,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"ccoff-abs-bot/internal/announcements"
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/telegram"
+	"ccoff-abs-bot/internal/textfmt"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
@@ -53,6 +55,9 @@ func TestChannelLotteryDrawWithWinnerAndSingleConnection(t *testing.T) {
 	if !strings.Contains(delivery.Text, nickname) || strings.Contains(delivery.Text, winner.FirstName) {
 		t.Fatalf("result does not use the winner's current nickname: %s", delivery.Text)
 	}
+	if strings.ContainsAny(delivery.Text, "\x04\x05") {
+		t.Fatal("durable fallback stored a process-local mention")
+	}
 	capture.setFailure(lottery.AnnounceChatID)
 	announcements.Dispatch(bot, RenderChannelAnnouncementText)
 	if err := db.First(&delivery, delivery.ID).Error; err != nil || delivery.State != "failed" {
@@ -82,6 +87,64 @@ func TestChannelLotteryDrawWithWinnerAndSingleConnection(t *testing.T) {
 		}
 	}
 	t.Fatal("channel result was not sent")
+}
+
+func TestChannelLotteryFallbackPreservesNicknameAndSavedMention(t *testing.T) {
+	db := setupLotteryDB(t)
+	bot, capture := newClaimBot(t)
+	if err := db.AutoMigrate(&model.AnnouncementDelivery{}); err != nil {
+		t.Fatal(err)
+	}
+	const nickname = "发送`星河`👩🏽‍💻"
+	const userID, channelID = 303, -100200
+	lottery := model.LotteryActivity{Title: "频道抽奖", AnnounceIsChannel: true, AnnounceChatID: channelID}
+	lottery.ID = 901 // The activity is missing when the dispatcher sends its snapshot.
+	winners := []lotteryDrawWinnerInfo{{UserID: userID, UserName: nickname, PrizeType: lotteryPrizePoints, Amount: 11}}
+	if err := queueLotteryResult(db, lottery, 1, 1, winners); err != nil {
+		t.Fatal(err)
+	}
+	for _, legacy := range []struct {
+		key, name string
+	}{
+		{"lottery:902:result", nickname},
+		{"lottery:903:result", textfmt.Copyable(nickname)},
+	} {
+		if err := announcements.Queue(db, model.AnnouncementDelivery{
+			Key: legacy.key, Kind: "lottery_result", TargetChatID: channelID,
+			Text: "旧结果\n1. " + legacy.name + " - 11 积分",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	announcements.Dispatch(bot, RenderChannelAnnouncementText)
+	var results []claimMessage
+	for _, msg := range capture.snapshot() {
+		if msg.ChatID == channelID {
+			results = append(results, msg)
+		}
+	}
+	if len(results) != 3 {
+		t.Fatalf("expected all snapshots to be delivered, got %d", len(results))
+	}
+	for _, msg := range results {
+		if !strings.Contains(msg.Text, "1. "+nickname+" - 11 积分") || strings.ContainsAny(msg.Text, "\x02\x03\x04\x05") {
+			t.Fatalf("snapshot did not preserve the nickname: %q", msg.Text)
+		}
+	}
+	message := results[0]
+	if len(message.Entities) != 1 || message.Entities[0].Type != "text_mention" ||
+		message.Entities[0].User == nil || message.Entities[0].User.ID != userID {
+		t.Fatalf("saved winner link was lost: %+v", message.Entities)
+	}
+	entity := message.Entities[0]
+	prefix, _, _ := strings.Cut(message.Text, nickname)
+	if entity.Offset != len(utf16.Encode([]rune(prefix))) || entity.Length != len(utf16.Encode([]rune(nickname))) {
+		t.Fatalf("saved link has the wrong UTF-16 span: %+v", entity)
+	}
+	if len(results[1].Entities) != 0 || len(results[2].Entities) != 1 || results[2].Entities[0].Type != "code" {
+		t.Fatal("old snapshots did not keep their original formatting")
+	}
 }
 
 func TestLotteryPrivateConfirmationDoesNotSpendUntilConfirmed(t *testing.T) {

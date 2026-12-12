@@ -115,7 +115,7 @@ func TestSecretWizardQuotesActualCodeAndRechecksCurrentPrice(t *testing.T) {
 	}
 	assertSeller := func(surface string) {
 		t.Helper()
-		if !strings.Contains(last(), "卖家：`new_seller_name`") || strings.Contains(last(), "old_seller_name") {
+		if !strings.Contains(last(), "卖家：[new_seller_name](tg://user?id=1)") || strings.Contains(last(), "old_seller_name") {
 			t.Fatalf("%s displayed the wrong seller: %q", surface, last())
 		}
 	}
@@ -124,6 +124,14 @@ func TestSecretWizardQuotesActualCodeAndRechecksCurrentPrice(t *testing.T) {
 	assertSeller("listing")
 	handleMarketplaceDetail(bot, msg.Chat.ID, fmt.Sprintf("交易行详情 %d", listing.ID))
 	assertSeller("detail")
+	if err := storage.DB.Model(&model.User{}).Where("telegram_id = ?", 1).Update("nickname", "]").Error; err != nil {
+		t.Fatal(err)
+	}
+	showMarketplaceListings(bot, msg.Chat.ID, "交易行")
+	if text := last(); !strings.Contains(text, `卖家：<a href="tg://user?id=1">]</a>`) ||
+		!strings.Contains(text, fmt.Sprintf("<code>购买商品 %d</code>", listing.ID)) {
+		t.Fatalf("bracket nickname or purchase command lost formatting: %q", text)
+	}
 	if _, exists := telegram.UserSessions.Load(int64(1)); exists {
 		t.Fatal("completed listing retained pending codes")
 	}

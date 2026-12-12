@@ -776,7 +776,7 @@ func deliverSectLotteryWinner(bot *tgbotapi.BotAPI, winner model.SectLotteryWinn
 	})
 	if err != nil {
 		log.Printf("sect lottery delivery status write failed: lottery=%d winner=%d user=%d err=%s", winner.LotteryID, winner.ID, winner.UserID, textfmt.FormatPlainError(err))
-		name := textfmt.TelegramNameCopyable(storage.GroupNameIn(storage.DB, winner.UserID, winner.UserName), textfmt.TelegramNameMaxUTF16)
+		name := textfmt.TelegramNameMention(winner.UserID, storage.GroupNameIn(storage.DB, winner.UserID, winner.UserName), textfmt.TelegramNameMaxUTF16)
 		telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ 宗门抽奖 #%d 的卡密已私聊发送给 %s，但送达状态写入失败。请先核对再重发。\nTG ID：%d", winner.LotteryID, name, winner.UserID))
 		return false
 	}
@@ -931,7 +931,7 @@ func handleSectLotteryDetailCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 		b.WriteString("\n中奖记录：\n")
 		names := storage.LoadGroupNames(storage.DB, winners, func(winner model.SectLotteryWinner) int64 { return winner.UserID })
 		for _, w := range winners {
-			name := textfmt.TelegramNameCopyable(names.Or(w.UserID, w.UserName), 40)
+			name := textfmt.TelegramNameMention(w.UserID, names.Or(w.UserID, w.UserName), 40)
 			b.WriteString(fmt.Sprintf("- %s（TG ID：%d） 状态:%s\n", name, w.UserID, sectLotteryWinnerStatusText(w.Status)))
 		}
 	}
@@ -1163,7 +1163,7 @@ func sectLotteryCreatorSummaryText(lot model.SectLottery, winners []model.SectLo
 	b.WriteString("\n\n中奖名单：\n")
 	names := storage.LoadGroupNames(storage.DB, winners, func(winner model.SectLotteryWinner) int64 { return winner.UserID })
 	for i, winner := range winners {
-		name := textfmt.TelegramNameCopyable(names.Or(winner.UserID, winner.UserName), 40)
+		name := textfmt.TelegramNameMention(winner.UserID, names.Or(winner.UserID, winner.UserName), 40)
 		b.WriteString(fmt.Sprintf("%d. %s（TG ID：%d） - %s\n", i+1, name, winner.UserID, sectLotteryWinnerStatusText(winner.Status)))
 	}
 	b.WriteString("\n卡密已仅私聊发送给中奖者，摘要不展示卡密明文。")

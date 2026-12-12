@@ -191,7 +191,7 @@ func TestSeekingAnnouncesEachFireOnce(t *testing.T) {
 	}
 	for i, name := range []string{"九龙雷罡火", "玄黄炎"} {
 		if text := RenderNoticeText(db, notices[i].Text); !strings.Contains(text, name) || !strings.Contains(text, "异火寻缘") ||
-			!strings.Contains(text, textfmt.Copyable("道友")+"通过") || strings.Contains(text, "道友 1") {
+			!strings.Contains(text, textfmt.TelegramNameMention(1, "道友", textfmt.TelegramNameMaxUTF16)+"通过") || strings.Contains(text, "道友 1") {
 			t.Fatalf("unexpected seeking announcement: %q", text)
 		}
 	}

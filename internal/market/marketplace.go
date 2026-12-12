@@ -1413,7 +1413,7 @@ func showMarketplaceListings(bot *tgbotapi.BotAPI, chatID int64, text string) {
 	b.WriteString(title + "\n\n")
 	names := storage.LoadGroupNames(storage.DB, listings, func(listing model.MarketplaceListing) int64 { return listing.SellerID })
 	for _, listing := range listings {
-		sellerName := textfmt.TelegramNameText(names.Or(listing.SellerID, listing.SellerName), marketplaceDisplayNameMaxLen)
+		sellerName := textfmt.TelegramNameMention(listing.SellerID, names.Or(listing.SellerID, listing.SellerName), marketplaceDisplayNameMaxLen)
 		stock, stockErr := countMarketplaceListingStock(listing.ID)
 		if stockErr != nil {
 			log.Printf("⚠️ 查询交易行库存失败: listing=%d err=%s", listing.ID, textfmt.FormatPlainError(stockErr))
@@ -1423,7 +1423,7 @@ func showMarketplaceListings(bot *tgbotapi.BotAPI, chatID int64, text string) {
 				marketplaceMarkdownItemName(listing.Name),
 				marketplaceTypeText(listing.ListingType),
 				listing.Price,
-				textfmt.Copyable(sellerName),
+				sellerName,
 				marketplaceListingPillEffectLine(listing.ListingType, listing.Name),
 				marketplaceSecretVerificationLine(listing.ListingType, listing.SecretSource),
 				textfmt.EscapeMarkdown(marketplaceListingRemainingText(listing, time.Now())),
@@ -1440,7 +1440,7 @@ func showMarketplaceListings(bot *tgbotapi.BotAPI, chatID int64, text string) {
 			marketplaceTypeText(listing.ListingType),
 			listing.Price,
 			stock,
-			textfmt.Copyable(sellerName),
+			sellerName,
 			marketplaceListingPillEffectLine(listing.ListingType, listing.Name),
 			marketplaceSecretVerificationLine(listing.ListingType, listing.SecretSource),
 			textfmt.EscapeMarkdown(marketplaceListingRemainingText(listing, time.Now())),
@@ -1465,7 +1465,7 @@ func notifyMarketplaceListingCreated(bot *tgbotapi.BotAPI, listingID uint, stock
 		log.Printf("⚠️ 交易行上架群提醒读取商品失败: listing=%d err=%s", listingID, textfmt.FormatPlainError(err))
 		return
 	}
-	text := formatMarketplaceListingGroupNotice(listingID, listing.ListingType, listing.Name, listing.Price, stock, displayMarketplaceSeller(listing), listing.SecretSource)
+	text := formatMarketplaceListingGroupNotice(listing, stock)
 	msg := tgbotapi.NewMessage(config.AppConfig.NoticeGroupID, text)
 	msg.ParseMode = "Markdown"
 	if _, err := telegram.SendAutoDelete(bot, msg); err != nil {
@@ -1473,15 +1473,8 @@ func notifyMarketplaceListingCreated(bot *tgbotapi.BotAPI, listingID uint, stock
 	}
 }
 
-func formatMarketplaceListingGroupNotice(listingID uint, listingType string, name string, price int, stock int, sellerName string, secretSource string) string {
-	if price < 0 {
-		price = 0
-	}
-	if stock < 0 {
-		stock = 0
-	}
-
-	seller := textfmt.TelegramNameText(sellerName, marketplaceDisplayNameMaxLen)
+func formatMarketplaceListingGroupNotice(listing model.MarketplaceListing, stock int) string {
+	seller := textfmt.TelegramNameMention(listing.SellerID, displayMarketplaceSeller(listing), marketplaceDisplayNameMaxLen)
 	return fmt.Sprintf(
 		"🛒 **【交易行新货上架】**\n\n"+
 			"商品：%s\n"+
@@ -1494,15 +1487,15 @@ func formatMarketplaceListingGroupNotice(listingID uint, listingType string, nam
 			"卖家：%s\n\n"+
 			"查看：`交易行详情 %d`\n"+
 			"购买：私聊 Bot 发送 `购买商品 %d`",
-		marketplaceMarkdownItemName(name),
-		marketplaceListingPillEffectLine(listingType, name),
-		marketplaceSecretVerificationLine(listingType, secretSource),
-		textfmt.EscapeMarkdown(marketplaceTypeText(listingType)),
-		price,
-		stock,
-		textfmt.Copyable(seller),
-		listingID,
-		listingID,
+		marketplaceMarkdownItemName(listing.Name),
+		marketplaceListingPillEffectLine(listing.ListingType, listing.Name),
+		marketplaceSecretVerificationLine(listing.ListingType, listing.SecretSource),
+		textfmt.EscapeMarkdown(marketplaceTypeText(listing.ListingType)),
+		max(listing.Price, 0),
+		max(stock, 0),
+		seller,
+		listing.ID,
+		listing.ID,
 	)
 }
 
@@ -1660,7 +1653,7 @@ func handleMarketplaceDetail(bot *tgbotapi.BotAPI, chatID int64, text string) {
 		stockText,
 		listing.SoldCount,
 		textfmt.EscapeMarkdown(marketplaceListingRemainingText(listing, now)),
-		textfmt.Copyable(displayMarketplaceSeller(listing)),
+		textfmt.TelegramNameMention(listing.SellerID, displayMarketplaceSeller(listing), marketplaceDisplayNameMaxLen),
 		marketplaceDetailActionTextWithStockStatus(listing, stock, stockErr == nil),
 	))
 }
@@ -1814,7 +1807,7 @@ func marketplaceSecretPurchaseSuccessText(result marketplacePurchaseResult) stri
 }
 
 func marketplaceSellerDealNoticeText(result marketplacePurchaseResult) string {
-	buyerName := textfmt.Copyable(textfmt.TelegramNameText(result.BuyerName, marketplaceDisplayNameMaxLen))
+	buyerName := textfmt.TelegramNameMention(result.BuyerID, result.BuyerName, marketplaceDisplayNameMaxLen)
 	buyerLine := fmt.Sprintf("买家：%s（Telegram ID：%d）\n", buyerName, result.BuyerID)
 	secretLine := result.SellerSecretPreviewText()
 	if secretLine != "" {
@@ -2589,7 +2582,7 @@ func handleMarketplaceForceCloseConfirm(bot *tgbotapi.BotAPI, msg *tgbotapi.Mess
 		"✅ 已强制下架交易行商品 #%d\n\n商品：%s\n卖家：%s\n卖家 TG ID：%d\n退回未售背包数量：%d",
 		result.Listing.ID,
 		marketplaceVisibleItemName(result.Listing.Name),
-		displayMarketplaceSeller(result.Listing),
+		textfmt.TelegramNameMention(result.Listing.SellerID, displayMarketplaceSeller(result.Listing), marketplaceDisplayNameMaxLen),
 		result.Listing.SellerID,
 		result.RefundQuantity,
 	))
@@ -2616,7 +2609,7 @@ func marketplaceForceCloseListingSummary(listing model.MarketplaceListing, stock
 		marketplaceTypeText(listing.ListingType),
 		listing.Price,
 		stock,
-		displayMarketplaceSeller(listing),
+		textfmt.TelegramNameMention(listing.SellerID, displayMarketplaceSeller(listing), marketplaceDisplayNameMaxLen),
 		listing.SellerID,
 	)
 }
@@ -2714,8 +2707,8 @@ func formatMarketplacePurchaseLine(purchase model.MarketplacePurchase, buyerName
 		purchase.ListingID,
 		marketplaceDisplayText(purchase.ItemName, marketplaceDisplayNameMaxLen, "-"),
 		purchase.Quantity,
-		textfmt.Copyable(textfmt.TelegramNameText(buyerName, marketplaceDisplayNameMaxLen)),
-		textfmt.Copyable(textfmt.TelegramNameText(sellerName, marketplaceDisplayNameMaxLen)),
+		textfmt.TelegramNameMention(purchase.BuyerID, buyerName, marketplaceDisplayNameMaxLen),
+		textfmt.TelegramNameMention(purchase.SellerID, sellerName, marketplaceDisplayNameMaxLen),
 		gross,
 		feeAmount,
 		sellerAmount,
@@ -3342,7 +3335,7 @@ func marketplaceStockText(stock int64, available bool) string {
 }
 
 func displayMarketplaceSeller(listing model.MarketplaceListing) string {
-	return textfmt.TelegramNameText(storage.GroupNameIn(storage.DB, listing.SellerID, listing.SellerName), marketplaceDisplayNameMaxLen)
+	return storage.GroupNameIn(storage.DB, listing.SellerID, listing.SellerName)
 }
 
 func marketplaceStatusText(status string) string {

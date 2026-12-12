@@ -140,7 +140,7 @@ func submitAdminStatusChange(bot *tgbotapi.BotAPI, targetID int64, reportFailure
 		}
 		if claim != nil {
 			name := storage.GroupNameIn(storage.DB, targetID, "")
-			telegram.ReplyText(bot, claim.ActorID, fmt.Sprintf("✅ %s 的账号权限已同步更新。\nTG ID：`%d`", textfmt.Copyable(name), targetID))
+			telegram.ReplyText(bot, claim.ActorID, fmt.Sprintf("✅ %s 的账号权限已同步更新。\nTG ID：`%d`", textfmt.TelegramNameMention(targetID, name, textfmt.TelegramNameMaxUTF16), targetID))
 		}
 	})
 }

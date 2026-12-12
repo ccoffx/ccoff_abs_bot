@@ -405,7 +405,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return
 		}
 		if strings.HasPrefix(text, "/") {
-			safeName := textfmt.Copyable(storage.GroupName(msg.From))
+			safeName := textfmt.TelegramNameMention(userID, storage.GroupName(msg.From), textfmt.TelegramNameMaxUTF16)
 			telegram.SendGroupAutoDeleteMessage(bot, chatID, fmt.Sprintf("⚠️ %s 为了保持群内整洁，请**私聊我**执行各项操作指令哦！", safeName))
 			telegram.RegisterIncomingGroupCommandForAutoDelete(msg)
 		}
@@ -595,7 +595,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 					"🍵 回气丹: `%s` 次\n"+
 					"💊 青灵养气丹: `%s` 次\n"+
 					"🍎 万载灵髓: `%s` 次 *(每月限额)*",
-					textfmt.Copyable(u.GroupDisplayLabel()), userID, u.Points, statusText,
+					textfmt.TelegramNameMention(userID, u.GroupDisplayLabel(), textfmt.TelegramNameMaxUTF16), userID, u.Points, statusText,
 					realmStr, cul.TotalAudioTime+cul.PillAudioTime, cul.TotalAudioTime, cul.PillAudioTime, todayEffectiveHoursText, ownerBonusText, cul.TribulationFails,
 					game.ManualPillUsageCountText(countHuiQi, 3, errHuiQi == nil),
 					game.ManualPillUsageCountText(countQingLingYangQi, 2, errQingLingYangQi == nil),
@@ -2420,13 +2420,14 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		reason := storage.AutomaticAdminReason
 
 		tgtID := session.GetTemp("promote_tgt_uid")
+		targetUserID, _ := strconv.ParseInt(tgtID, 10, 64)
 		targetName := session.GetTemp("promote_tgt_name")
 		session.SetTemp("promote_reason", reason)
 		session.SetStep("WAITING_CONFIRM_PROMOTE")
 
 		telegram.ReplyText(bot, chatID, fmt.Sprintf(
 			"⚠️ **授权管理员二次确认**\n\n目标用户：%s\nTG ID：`%s`\n原因：`%s`\n\n确认授权请回复：`确认授权管理员`\n取消请回复：`取消`",
-			textfmt.Copyable(targetName),
+			textfmt.TelegramNameMention(targetUserID, targetName, textfmt.TelegramNameMaxUTF16),
 			tgtID,
 			textfmt.EscapeMarkdown(reason),
 		))
@@ -2493,7 +2494,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return
 		}
 
-		telegram.ReplyText(bot, chatID, fmt.Sprintf("👑 晋升成功！%s 已成为【管理员】。\nTG ID：`%d`", textfmt.Copyable(storage.GroupNameIn(storage.DB, tgtID, "")), tgtID))
+		telegram.ReplyText(bot, chatID, fmt.Sprintf("👑 晋升成功！%s 已成为【管理员】。\nTG ID：`%d`", textfmt.TelegramNameMention(tgtID, storage.GroupNameIn(storage.DB, tgtID, ""), textfmt.TelegramNameMaxUTF16), tgtID))
 		telegram.ClearSession(userID)
 
 	case "WAITING_WHITELIST_ID":
@@ -2549,12 +2550,13 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		reason := storage.AutomaticAdminReason
 
 		tgtID := session.GetTemp("whitelist_tgt_uid")
+		targetUserID, _ := strconv.ParseInt(tgtID, 10, 64)
 		targetName := session.GetTemp("whitelist_tgt_name")
 		session.SetTemp("whitelist_reason", reason)
 		session.SetStep("WAITING_CONFIRM_WHITELIST")
 		telegram.ReplyText(bot, chatID, fmt.Sprintf(
 			"⚠️ **白名单二次确认**\n\n目标用户：%s\nTG ID：`%s`\n原因：`%s`\n\n加入白名单后，该用户将跳过账号生命周期封禁和自动清理。\n确认设置请回复：`确认设置白名单`\n取消请回复：`取消`",
-			textfmt.Copyable(targetName),
+			textfmt.TelegramNameMention(targetUserID, targetName, textfmt.TelegramNameMaxUTF16),
 			tgtID,
 			textfmt.EscapeMarkdown(reason),
 		))
@@ -2616,7 +2618,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return
 		}
 
-		telegram.ReplyText(bot, chatID, fmt.Sprintf("🏳️ %s 已进入圣光白名单。\nTG ID：`%d`", textfmt.Copyable(storage.GroupNameIn(storage.DB, tgtID, "")), tgtID))
+		telegram.ReplyText(bot, chatID, fmt.Sprintf("🏳️ %s 已进入圣光白名单。\nTG ID：`%d`", textfmt.TelegramNameMention(tgtID, storage.GroupNameIn(storage.DB, tgtID, ""), textfmt.TelegramNameMaxUTF16), tgtID))
 		telegram.ClearSession(userID)
 
 	case "WAITING_SET_SERVER_LINES":
@@ -2815,7 +2817,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 
 		telegram.ReplyText(bot, chatID, fmt.Sprintf(
 			"⚠️ **调账二次确认**\n\n目标用户：%s\nTG ID：`%d`\n变动积分：`%+d`\n原因：`%s`\n\n确认执行请回复：`确认调账`\n取消请回复：`取消`",
-			textfmt.Copyable(storage.GroupNameIn(storage.DB, tID, "")),
+			textfmt.TelegramNameMention(tID, storage.GroupNameIn(storage.DB, tID, ""), textfmt.TelegramNameMaxUTF16),
 			tID,
 			val,
 			textfmt.EscapeMarkdown(reason),
@@ -2916,7 +2918,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			telegram.ClearSession(userID)
 			return
 		}
-		telegram.ReplyText(bot, chatID, fmt.Sprintf("🛠️ **调账成功！**\n%s 的积分从 `%d` 变更为 `%d`。\n实际变动：`%+d`。\nTG ID：`%d`", textfmt.Copyable(storage.GroupNameIn(storage.DB, tID, "")), beforePoints, afterPoints, actualDelta, tID))
+		telegram.ReplyText(bot, chatID, fmt.Sprintf("🛠️ **调账成功！**\n%s 的积分从 `%d` 变更为 `%d`。\n实际变动：`%+d`。\nTG ID：`%d`", textfmt.TelegramNameMention(tID, storage.GroupNameIn(storage.DB, tID, ""), textfmt.TelegramNameMaxUTF16), beforePoints, afterPoints, actualDelta, tID))
 		telegram.ReplyText(bot, tID, fmt.Sprintf("🔔 **系统账务通知**\n管理员调整了您的积分。\n\n积分变动：`%+d`\n变动后余额：`%d`\n原因：`%s`", actualDelta, afterPoints, textfmt.EscapeMarkdown(reason)))
 		telegram.ClearSession(userID)
 
@@ -3943,12 +3945,13 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		reason := storage.AutomaticAdminReason
 
 		tgtID := session.GetTemp("simulate_expire_tgt_uid")
+		targetUserID, _ := strconv.ParseInt(tgtID, 10, 64)
 		targetName := session.GetTemp("simulate_expire_tgt_name")
 		session.SetTemp("simulate_expire_reason", reason)
 		session.SetStep("WAITING_CONFIRM_SIMULATE_EXPIRE")
 		telegram.ReplyText(bot, chatID, fmt.Sprintf(
 			"⚠️ **模拟过期二次确认**\n\n目标用户：%s\nTG ID：`%s`\n原因：`%s`\n\n此操作会把用户到期时间改为昨天，并解除本地封禁状态，后续生命周期巡检会按过期账号处理。\n确认执行请回复：`确认模拟过期`\n取消请回复：`取消`",
-			textfmt.Copyable(targetName),
+			textfmt.TelegramNameMention(targetUserID, targetName, textfmt.TelegramNameMaxUTF16),
 			tgtID,
 			textfmt.EscapeMarkdown(reason),
 		))
@@ -4011,7 +4014,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return
 		}
 
-		telegram.ReplyText(bot, chatID, fmt.Sprintf("⏱️ %s 的账号已被设置为过期。\nTG ID：`%d`", textfmt.Copyable(storage.GroupNameIn(storage.DB, tgtID, "")), tgtID))
+		telegram.ReplyText(bot, chatID, fmt.Sprintf("⏱️ %s 的账号已被设置为过期。\nTG ID：`%d`", textfmt.TelegramNameMention(tgtID, storage.GroupNameIn(storage.DB, tgtID, ""), textfmt.TelegramNameMaxUTF16), tgtID))
 		telegram.ClearSession(userID)
 
 	case "WAITING_CLEAN_WIDOWS_REASON":
@@ -4184,7 +4187,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			"──────────────\n"+
 			"📿 **斗气境界**: %s\n"+
 			"⏱ **闭关时长**: %s 小时 (失败: %s)",
-			textfmt.Copyable(targetUser.GroupDisplayLabel()), targetUser.TelegramID, absLogin, textfmt.EscapeMarkdown(targetUser.AbsUserID),
+			textfmt.TelegramNameMention(targetUser.TelegramID, targetUser.GroupDisplayLabel(), textfmt.TelegramNameMaxUTF16), targetUser.TelegramID, absLogin, textfmt.EscapeMarkdown(targetUser.AbsUserID),
 			targetUser.Points, roleDisplay, expText, status,
 			targetRealm, targetCultivationHoursText, targetTribulationFailsText)
 
@@ -4263,6 +4266,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		reason := storage.AutomaticAdminReason
 
 		tgtID := session.GetTemp("suspend_tgt_uid")
+		targetUserID, _ := strconv.ParseInt(tgtID, 10, 64)
 		targetName := session.GetTemp("suspend_tgt_name")
 		actionText := session.GetTemp("suspend_action_text")
 		confirmText := session.GetTemp("suspend_confirm_text")
@@ -4272,7 +4276,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 
 		telegram.ReplyText(bot, chatID, fmt.Sprintf(
 			"⚠️ **封禁/解封二次确认**\n\n目标用户：%s\nTG ID：`%s`\n操作：`%s`\n原因：`%s`\n\n确认执行请回复：`%s`\n取消请回复：`取消`",
-			textfmt.Copyable(targetName),
+			textfmt.TelegramNameMention(targetUserID, targetName, textfmt.TelegramNameMaxUTF16),
 			tgtID,
 			textfmt.EscapeMarkdown(actionText),
 			textfmt.EscapeMarkdown(reason),
@@ -4367,7 +4371,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		}
 
 		submitAdminStatusChange(bot, tgtID, true)
-		telegram.ReplyText(bot, chatID, fmt.Sprintf("⏳ %s 的%s请求已保存，后台同步完成后会通知您。\nTG ID：`%d`", textfmt.Copyable(storage.GroupNameIn(storage.DB, tgtID, "")), actionText, tgtID))
+		telegram.ReplyText(bot, chatID, fmt.Sprintf("⏳ %s 的%s请求已保存，后台同步完成后会通知您。\nTG ID：`%d`", textfmt.TelegramNameMention(tgtID, storage.GroupNameIn(storage.DB, tgtID, ""), textfmt.TelegramNameMaxUTF16), actionText, tgtID))
 
 		telegram.ClearSession(userID)
 
@@ -4426,6 +4430,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		reason := storage.AutomaticAdminReason
 
 		tgtID := session.GetTemp("delete_tgt_uid")
+		targetUserID, _ := strconv.ParseInt(tgtID, 10, 64)
 		targetName := session.GetTemp("delete_tgt_name")
 
 		session.SetTemp("delete_reason", reason)
@@ -4433,7 +4438,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 
 		telegram.ReplyText(bot, chatID, fmt.Sprintf(
 			"🚨 **物理删号二次确认**\n\n目标用户：%s\nTG ID：`%s`\n原因：`%s`\n\n此操作将删除 ABS 账号和本地资产，不可逆。\n确认执行请回复：`确认删除`\n取消请回复：`取消`",
-			textfmt.Copyable(targetName),
+			textfmt.TelegramNameMention(targetUserID, targetName, textfmt.TelegramNameMaxUTF16),
 			tgtID,
 			textfmt.EscapeMarkdown(reason),
 		))
@@ -4500,7 +4505,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			return
 		}
 
-		telegram.ReplyText(bot, chatID, fmt.Sprintf("🗑️ **处决完成**。%s 的 ABS 账号及本地资产已被删除。\nTG ID：`%d`", textfmt.Copyable(tUser.GroupDisplayLabel()), tgtID))
+		telegram.ReplyText(bot, chatID, fmt.Sprintf("🗑️ **处决完成**。%s 的 ABS 账号及本地资产已被删除。\nTG ID：`%d`", textfmt.TelegramNameMention(tgtID, tUser.GroupDisplayLabel(), textfmt.TelegramNameMaxUTF16), tgtID))
 
 		telegram.ClearSession(userID)
 
@@ -4566,7 +4571,7 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 			var user model.User
 			userErr := storage.DB.Where("telegram_id = ?", usedByID).First(&user).Error
 			if userErr == nil {
-				useInfo = fmt.Sprintf("\n👤 **使用者名称**: %s\n🆔 **使用者 TG ID**: `%d`", textfmt.Copyable(user.GroupDisplayLabel()), usedByID)
+				useInfo = fmt.Sprintf("\n👤 **使用者名称**: %s\n🆔 **使用者 TG ID**: `%d`", textfmt.TelegramNameMention(usedByID, user.GroupDisplayLabel(), textfmt.TelegramNameMaxUTF16), usedByID)
 			} else if errors.Is(userErr, gorm.ErrRecordNotFound) {
 				useInfo = fmt.Sprintf("\n👤 **使用者 TG ID**: `%d` (该用户可能已注销或退群)", usedByID)
 			} else {

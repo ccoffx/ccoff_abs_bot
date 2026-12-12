@@ -83,7 +83,7 @@ func patrolStalePendingBookRequests(bot *tgbotapi.BotAPI, now time.Time) {
 	names := storage.LoadGroupNames(storage.DB, due, func(req model.BookRequest) int64 { return req.UserID })
 	for _, req := range due {
 		createdText := req.CreatedAt.Format("2006-01-02 15:04")
-		builder += fmt.Sprintf("• #%d  %s（提交于 %s）\n", req.ID, textfmt.TelegramNameCopyable(names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16), createdText)
+		builder += fmt.Sprintf("• #%d  %s（提交于 %s）\n", req.ID, textfmt.TelegramNameMention(req.UserID, names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16), createdText)
 	}
 	builder += "\n请及时接单处理，避免用户久等。"
 

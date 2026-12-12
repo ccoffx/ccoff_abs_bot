@@ -1,6 +1,7 @@
 package game
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -195,6 +196,12 @@ func TestSpiritFireNoticeUsesOwnerChangedBeforeClaim(t *testing.T) {
 	var captured atomic.Value
 	bot, sends, notice := setupSpiritFireNoticeDelivery(t, func(w http.ResponseWriter, r *http.Request) {
 		captured.Store(r.FormValue("text"))
+		var entities []tgbotapi.MessageEntity
+		if err := json.Unmarshal([]byte(r.FormValue("entities")), &entities); err != nil {
+			t.Errorf("decode notice entities: %v", err)
+		} else if len(entities) != 1 || entities[0].Type != "text_mention" || entities[0].User == nil || entities[0].User.ID != 202 {
+			t.Errorf("notice did not link to the rebound owner: %+v", entities)
+		}
 		fmt.Fprint(w, `{"ok":true,"result":{"message_id":42,"chat":{"id":-100,"type":"supergroup"}}}`)
 	})
 	db := storage.DB

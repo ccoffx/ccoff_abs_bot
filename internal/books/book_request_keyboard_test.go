@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"ccoff-abs-bot/internal/model"
+	"ccoff-abs-bot/internal/textfmt"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -104,14 +105,29 @@ func TestBookRequestMessagesPreserveBackticks(t *testing.T) {
 			return
 		}
 		text := r.FormValue("text")
-		if !strings.Contains(text, "用户："+nickname+"\n") || strings.ContainsAny(text, "\x02\x03") {
+		label := nickname
+		detail := strings.Contains(text, "求书工单 #")
+		if detail {
+			label = textfmt.TelegramNameHTML(1, nickname)
+			if r.FormValue("parse_mode") != tgbotapi.ModeHTML {
+				t.Errorf("detail did not use HTML: %q", text)
+			}
+		} else if !strings.Contains(r.FormValue("entities"), `"type":"text_mention"`) {
+			t.Errorf("list did not include a nickname mention: %q", text)
+		}
+		if !strings.Contains(text, "用户："+label+"\n") || strings.ContainsAny(text, "\x02\x03\x04\x05") {
 			t.Errorf("Telegram received a corrupted nickname: %q", text)
 		}
-		if strings.Contains(text, "求书工单 #") &&
-			(!strings.Contains(text, "接单人："+nickname+"\n") || !strings.Contains(text, "处理人："+nickname+"\n")) {
-			t.Errorf("Telegram received a corrupted assignee or admin nickname: %q", text)
+		if detail {
+			adminLabel := label
+			if strings.HasSuffix(r.URL.Path, "/editMessageText") {
+				adminLabel = nickname // Legacy record has a display name but no ID.
+			}
+			if !strings.Contains(text, "接单人："+label+"\n") || !strings.Contains(text, "处理人："+adminLabel+"\n") {
+				t.Errorf("Telegram received a corrupted assignee or admin nickname: %q", text)
+			}
 		}
-		if strings.Contains(text, "求书工单 #") &&
+		if detail &&
 			(!strings.Contains(text, "用户备注：\n"+userNote+"\n") || !strings.Contains(text, "管理员备注：\n"+adminNote+"\n")) {
 			t.Errorf("Telegram received a corrupted note: %q", text)
 		}

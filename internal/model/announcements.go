@@ -13,6 +13,7 @@ type AnnouncementDelivery struct {
 	ReminderGroupID   int64
 	ActorID           int64
 	Text              string
+	TextEntitiesJSON  string
 	MarkupJSON        string
 	State             string `gorm:"index"`
 	MessageID         int

@@ -195,7 +195,7 @@ func renderActivityEntryResult(r model.ActivityEntryRequest) string {
 		return r.ResultText
 	}
 	name := storage.GroupNameIn(storage.DB, r.UserID, r.UserName)
-	return prefix + label + textfmt.Copyable(name) + "\n" + details
+	return prefix + label + textfmt.TelegramNameMention(r.UserID, name, textfmt.TelegramNameMaxUTF16) + "\n" + details
 }
 
 func submitActivityEntry(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, request model.ActivityEntryRequest) {
@@ -414,7 +414,7 @@ func activityEntryStatus(kind, eventID string, userID int64, viewer *tgbotapi.Us
 			telegramName = textfmt.GetTelegramDisplayName(viewer)
 		}
 		name := storage.GroupNameFromTelegram(storage.DB, r.UserID, telegramName, r.UserName)
-		return "⏳ 道友：" + textfmt.Copyable(name) + "\n入场正在处理中，尚未正式入场；完成后会通知成功或失败。", true, nil
+		return "⏳ 道友：" + textfmt.TelegramNameMention(r.UserID, name, textfmt.TelegramNameMaxUTF16) + "\n入场正在处理中，尚未正式入场；完成后会通知成功或失败。", true, nil
 	}
 	return renderActivityEntryResult(r), true, nil
 }

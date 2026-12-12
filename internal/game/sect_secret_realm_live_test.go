@@ -112,8 +112,8 @@ func TestSectRankAndSecretRealmStatusRenderBacktickNickname(t *testing.T) {
 	if got[0].Get("parse_mode") != tgbotapi.ModeHTML || !strings.Contains(got[0].Get("text"), "宗主："+textfmt.TelegramNameHTML(1, nickname)) {
 		t.Fatalf("ranking must show the linked nickname: %v", got[0])
 	}
-	if got[1].Get("parse_mode") != tgbotapi.ModeMarkdown || !strings.Contains(got[1].Get("text"), "护道者：`小_明`\\`") {
-		t.Fatalf("nickname must close the code span before the literal backtick: %v", got[1])
+	if got[1].Get("parse_mode") != tgbotapi.ModeMarkdown || !strings.Contains(got[1].Get("text"), "护道者：[小_明`](tg://user?id=1)") {
+		t.Fatalf("status must show the linked nickname with the literal backtick: %v", got[1])
 	}
 	contributionMust(t, storage.DB.Model(&model.User{}).Where("telegram_id = ?", 1).Updates(map[string]any{"nickname": "", "display_name": "@current_owner"}).Error)
 	handleSectRank(bot, msg)

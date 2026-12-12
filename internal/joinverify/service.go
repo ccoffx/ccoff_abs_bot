@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"strconv"
 	"strings"
@@ -82,7 +83,7 @@ func (s *Service) audit(r *model.JoinVerification, action, detail string) {
 
 func (s *Service) adminUserLabel(userID int64, fallback string) string {
 	name := storage.GroupNameIn(s.db, userID, fallback)
-	return fmt.Sprintf("%s（TG ID：%d）", name, userID)
+	return fmt.Sprintf("%s（TG ID：%d）", textfmt.TelegramNameHTML(userID, name), userID)
 }
 
 func (s *Service) failure(r *model.JoinVerification, err error) {
@@ -107,7 +108,8 @@ func (s *Service) failure(r *model.JoinVerification, err error) {
 		label := s.adminUserLabel(r.UserID, "")
 		for _, id := range s.admins {
 			q := params(id, 0)
-			q["text"] = fmt.Sprintf("⚠️ %s 的入群验证操作失败，状态 %s。系统将重试；请检查群与频道管理权限。", label, r.State)
+			q["text"] = fmt.Sprintf("⚠️ %s 的入群验证操作失败，状态 %s。系统将重试；请检查群与频道管理权限。", label, html.EscapeString(r.State))
+			q["parse_mode"] = "HTML"
 			if e := s.call("sendMessage", q, nil); e != nil {
 				log.Printf("join verification admin notification failed: %s", textfmt.FormatTelegramSendError(e))
 			}
@@ -656,10 +658,10 @@ func (s *Service) notifyAdminsOfPermissionChange(userID int64, fallback, change 
 	if len(s.admins) == 0 {
 		return
 	}
-	text := fmt.Sprintf("ℹ️ %s 的群权限%s，本轮入群验证已停止自动恢复及移出，请人工处理。", s.adminUserLabel(userID, fallback), change)
+	text := fmt.Sprintf("ℹ️ %s 的群权限%s，本轮入群验证已停止自动恢复及移出，请人工处理。", s.adminUserLabel(userID, fallback), html.EscapeString(change))
 	for _, id := range s.admins {
 		q := params(id, 0)
-		q["text"] = text
+		q["text"], q["parse_mode"] = text, "HTML"
 		_ = s.call("sendMessage", q, nil)
 	}
 }

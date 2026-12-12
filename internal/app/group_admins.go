@@ -262,7 +262,7 @@ func sendGroupAdminPanel(bot *tgbotapi.BotAPI, chatID int64, messageID int, text
 	if messageID > 0 {
 		edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
 		edit.ReplyMarkup = &markup
-		if _, err := bot.Request(edit); err == nil || telegram.IsTelegramMessageNotModifiedError(err) {
+		if _, err := bot.Request(telegram.PrepareCopyable(edit)); err == nil || telegram.IsTelegramMessageNotModifiedError(err) {
 			return nil
 		} else if !telegram.IsTelegramMessageUnavailableForEdit(err) {
 			return err
@@ -286,7 +286,7 @@ func showGroupAdminDraft(bot *tgbotapi.BotAPI, actorID int64, messageID int, dra
 	}
 	var b strings.Builder
 	name := storage.GroupNameIn(storage.DB, draft.UserID, draft.UserName)
-	fmt.Fprintf(&b, "🛡 群管理员管理\n群：%s（%d）\n用户：%s（TGID %d）\n\n", textfmt.LotteryDisplayText(draft.GroupName, 40, "交流群"), draft.GroupID, textfmt.TelegramNameText(name, 40), draft.UserID)
+	fmt.Fprintf(&b, "🛡 群管理员管理\n群：%s（%d）\n用户：%s（TGID %d）\n\n", textfmt.LotteryDisplayText(draft.GroupName, 40, "交流群"), draft.GroupID, textfmt.TelegramNameMention(draft.UserID, name, 40), draft.UserID)
 	b.WriteString("✅ 基础管理（必选，保留管理员身份）\n")
 	var rows [][]tgbotapi.InlineKeyboardButton
 	for index, permission := range groupAdminPermissions {
@@ -510,7 +510,7 @@ func applyGroupAdminDraft(bot *tgbotapi.BotAPI, actorID int64, draft *groupAdmin
 	if success {
 		action = "GROUP_ADMIN_PROMOTE_OK"
 		name := storage.GroupNameIn(storage.DB, draft.UserID, draft.UserName)
-		result = fmt.Sprintf("✅ 已按所选权限更新 %s 的群管理员权限。机器人后台权限保持原状。\nTG ID：%d", name, draft.UserID)
+		result = fmt.Sprintf("✅ 已按所选权限更新 %s 的群管理员权限。机器人后台权限保持原状。\nTG ID：%d", textfmt.TelegramNameMention(draft.UserID, name, 40), draft.UserID)
 	} else if requestErr != nil {
 		var apiErr *tgbotapi.Error
 		var apiValue tgbotapi.Error

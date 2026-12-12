@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"fmt"
 	"html"
 	"strings"
 	"unicode/utf16"
@@ -11,9 +12,18 @@ import (
 
 func utf16Length(s string) int { return len(utf16.Encode([]rune(s))) }
 
-// formatCopyable consumes explicit presentation markers, or existing code
-// notation in plain messages. It never interprets user values inside markers.
 func formatCopyable(text, mode string) (string, []tgbotapi.MessageEntity) {
+	return formatPresentation(text, mode, mode == "")
+}
+
+// RenderPlainText produces the text and entities sent to Telegram. Callers
+// reading old snapshots can disable recognition of implicit backtick commands.
+func RenderPlainText(text string, legacyCode bool) (string, []tgbotapi.MessageEntity) {
+	return formatPresentation(text, "", legacyCode)
+}
+
+// formatPresentation consumes explicit markers without interpreting their contents.
+func formatPresentation(text, mode string, legacyCode bool) (string, []tgbotapi.MessageEntity) {
 	var out strings.Builder
 	var entities []tgbotapi.MessageEntity
 	offset := 0
@@ -22,8 +32,12 @@ func formatCopyable(text, mode string) (string, []tgbotapi.MessageEntity) {
 		start := strings.IndexByte(text, '\x02')
 		delimiter := "\x03"
 		opening := 1
+		mention, hasMention := textfmt.NextTelegramMention(text)
+		if hasMention && (start < 0 || mention.Start < start) {
+			start = mention.Start
+		}
 		// Existing plain-text prompts already use Markdown code notation in places.
-		if mode == "" {
+		if legacyCode {
 			if i := strings.IndexByte(text, '`'); i >= 0 && (start < 0 || i < start) {
 				lineStart := strings.LastIndexByte(text[:i], '\n') + 1
 				prefix := text[lineStart:i]
@@ -53,7 +67,7 @@ func formatCopyable(text, mode string) (string, []tgbotapi.MessageEntity) {
 				rest := text[i+opening:]
 				end := strings.Index(rest, delimiter)
 				marker := strings.IndexByte(rest, '\x02')
-				if end < 0 || (marker >= 0 && marker < end) {
+				if end < 0 || (marker >= 0 && marker < end) || (hasMention && mention.Start < i+opening+end) {
 					write(text[:i+opening])
 					text = text[i+opening:]
 					continue
@@ -65,6 +79,17 @@ func formatCopyable(text, mode string) (string, []tgbotapi.MessageEntity) {
 			break
 		}
 		write(text[:start])
+		if hasMention && start == mention.Start {
+			if mode == "" && mention.UserID > 0 {
+				entities = append(entities, tgbotapi.MessageEntity{
+					Type: "text_mention", Offset: offset, Length: utf16Length(mention.Name),
+					User: &tgbotapi.User{ID: mention.UserID},
+				})
+			}
+			write(formatMention(mention.UserID, mention.Name, mode))
+			text = text[mention.End:]
+			continue
+		}
 		text = text[start+opening:]
 		end := strings.Index(text, delimiter)
 		if end < 0 {
@@ -107,18 +132,58 @@ func formatCopyable(text, mode string) (string, []tgbotapi.MessageEntity) {
 	return out.String(), entities
 }
 
+func formatMention(userID int64, name, mode string) string {
+	switch mode {
+	case "HTML":
+		return textfmt.TelegramNameHTML(userID, name)
+	case "MarkdownV2":
+		escaped := tgbotapi.EscapeText(tgbotapi.ModeMarkdownV2, name)
+		if userID > 0 {
+			return fmt.Sprintf("[%s](tg://user?id=%d)", escaped, userID)
+		}
+		return escaped
+	case "Markdown":
+		if userID > 0 {
+			return fmt.Sprintf("[%s](tg://user?id=%d)", name, userID)
+		}
+		return textfmt.EscapeMarkdown(name)
+	default:
+		return name
+	}
+}
+
+func preparePresentation(text, mode string) (string, string, []tgbotapi.MessageEntity) {
+	if mode == tgbotapi.ModeMarkdown {
+		for remaining := text; ; {
+			mention, ok := textfmt.NextTelegramMention(remaining)
+			if !ok {
+				break
+			}
+			// Legacy Markdown treats every closing bracket as the end of a link.
+			if mention.UserID > 0 && strings.Contains(mention.Name, "]") {
+				text, mode = legacyMarkdownHTML(text), tgbotapi.ModeHTML
+				break
+			}
+			remaining = remaining[mention.End:]
+		}
+	}
+	text, entities := formatCopyable(text, mode)
+	return text, mode, entities
+}
+
 // PrepareCopyable is shared by direct edits, persistent announcements, queued
-// sends and auto-deleted replies. Explicit caller entities are already formatted.
+// sends and auto-deleted replies. A non-nil entity slice marks prepared text,
+// including messages whose caller explicitly supplied no entities.
 func PrepareCopyable(chattable tgbotapi.Chattable) tgbotapi.Chattable {
 	switch msg := chattable.(type) {
 	case tgbotapi.MessageConfig:
-		if len(msg.Entities) == 0 {
-			msg.Text, msg.Entities = formatCopyable(msg.Text, msg.ParseMode)
+		if msg.Entities == nil {
+			msg.Text, msg.ParseMode, msg.Entities = preparePresentation(msg.Text, msg.ParseMode)
 		}
 		return msg
 	case tgbotapi.EditMessageTextConfig:
-		if len(msg.Entities) == 0 {
-			msg.Text, msg.Entities = formatCopyable(msg.Text, msg.ParseMode)
+		if msg.Entities == nil {
+			msg.Text, msg.ParseMode, msg.Entities = preparePresentation(msg.Text, msg.ParseMode)
 		}
 		return msg
 	case *tgbotapi.MessageConfig:

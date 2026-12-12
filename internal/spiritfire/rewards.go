@@ -68,8 +68,8 @@ func RenderNoticeText(db *gorm.DB, text string) string {
 	if !found || err != nil || owner <= 0 {
 		return text
 	}
-	name := textfmt.TelegramNameText(storage.GroupNameIn(db, owner, ""), textfmt.TelegramNameMaxUTF16)
-	return "🔥 异火出世！" + textfmt.Copyable(name) + "通过" + detail
+	name := textfmt.TelegramNameMention(owner, storage.GroupNameIn(db, owner, ""), textfmt.TelegramNameMaxUTF16)
+	return "🔥 异火出世！" + name + "通过" + detail
 }
 
 func queueFireAnnouncement(tx *gorm.DB, owner int64, fireName, source string, activityChatID int64) error {

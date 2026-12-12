@@ -135,7 +135,7 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 		if err != nil {
 			fail(err)
 		} else {
-			send(text)
+			telegram.ReplyHTML(bot, msg.Chat.ID, text)
 		}
 	case "我的异火", "焚诀":
 		text, keys, err := renderFireCard(user, "home", 0, now)
@@ -251,51 +251,45 @@ func spiritFireBoard(holders bool, now time.Time) (string, error) {
 		return "", err
 	}
 	names := storage.LoadGroupNames(storage.DB, fs, func(fire model.SpiritFire) int64 { return fire.OwnerID })
-	ownerName := func(id int64) string {
-		return textfmt.TelegramNameText(names.Or(id, ""), textfmt.TelegramNameMaxUTF16)
-	}
-	var b strings.Builder
 	if !holders {
-		var owned, unowned []model.SpiritFire
+		var owned []textfmt.TelegramNameRow
+		var unowned []string
 		var special string
 		for _, f := range fs {
-			switch {
-			case f.Rank == 1:
+			if f.Rank == 1 {
 				special = "#1 帝炎｜特殊｜暂未开放"
-			case f.OwnerID != 0:
-				owned = append(owned, f)
-			default:
-				unowned = append(unowned, f)
+				continue
 			}
+			details := fmt.Sprintf("#%d %s｜%s阶｜+%d%%｜基价%d", f.ID, html.EscapeString(f.Name), spiritfire.GradeName(f.Grade), r.Percents[f.Grade], r.Prices[f.Grade])
+			var listing string
+			if f.ListingID != 0 {
+				listing = fmt.Sprintf("｜交易中 #%d", f.ListingID)
+			}
+			if f.OwnerID == 0 {
+				unowned = append(unowned, details+listing)
+				continue
+			}
+			owned = append(owned, textfmt.TelegramNameRow{
+				Prefix: details + "｜",
+				UserID: f.OwnerID,
+				Name:   names.Or(f.OwnerID, ""),
+				Suffix: listing + "\n",
+			})
 		}
-		b.WriteString("🔥 全服异火榜\n每种唯一，编号与原著榜位一致。\n\n")
-		for _, section := range []struct {
-			title, empty string
-			fires        []model.SpiritFire
-		}{
-			{"已认主", "尚无异火认主。", owned},
-			{"未认主", "所有已开放异火均已认主。", unowned},
-		} {
-			fmt.Fprintf(&b, "%s（%d）\n", section.title, len(section.fires))
-			if len(section.fires) == 0 {
-				fmt.Fprintln(&b, section.empty)
-			}
-			for _, f := range section.fires {
-				fmt.Fprintf(&b, "#%d %s｜%s阶｜+%d%%｜基价%d", f.ID, f.Name, spiritfire.GradeName(f.Grade), r.Percents[f.Grade], r.Prices[f.Grade])
-				if f.OwnerID != 0 {
-					fmt.Fprintf(&b, "｜%s", ownerName(f.OwnerID))
-				}
-				if f.ListingID != 0 {
-					fmt.Fprintf(&b, "｜交易中 #%d", f.ListingID)
-				}
-				b.WriteByte('\n')
-			}
-			b.WriteByte('\n')
+		header := fmt.Sprintf("🔥 全服异火榜\n每种唯一，编号与原著榜位一致。\n\n已认主（%d）\n", len(owned))
+		if len(owned) == 0 {
+			header += "尚无异火认主。\n"
+		}
+		footer := fmt.Sprintf("\n未认主（%d）\n", len(unowned))
+		if len(unowned) == 0 {
+			footer += "所有已开放异火均已认主。"
+		} else {
+			footer += strings.Join(unowned, "\n")
 		}
 		if special != "" {
-			b.WriteString(special)
+			footer += "\n\n" + special
 		}
-		return strings.TrimRight(b.String(), "\n"), nil
+		return textfmt.FormatTelegramNamePageHTML(header, footer, owned), nil
 	}
 	type entry struct {
 		ID           int64
@@ -344,14 +338,20 @@ func spiritFireBoard(holders bool, now time.Time) (string, error) {
 		}
 		return a.ID < c.ID
 	})
-	b.WriteString("🏆 异火持有榜\n\n")
-	for i, e := range entries {
-		fmt.Fprintf(&b, "%d. %s｜%d种｜品阶分%d\n", i+1, ownerName(e.ID), e.Count, e.Score)
-	}
+	const header = "🏆 异火持有榜\n\n"
 	if len(entries) == 0 {
-		b.WriteString("尚无异火认主。")
+		return header + "尚无异火认主。", nil
 	}
-	return b.String(), nil
+	rows := make([]textfmt.TelegramNameRow, 0, len(entries))
+	for i, e := range entries {
+		rows = append(rows, textfmt.TelegramNameRow{
+			Prefix: fmt.Sprintf("%d. ", i+1),
+			UserID: e.ID,
+			Name:   names.Or(e.ID, ""),
+			Suffix: fmt.Sprintf("｜%d种｜品阶分%d\n", e.Count, e.Score),
+		})
+	}
+	return textfmt.FormatTelegramNamePageHTML(header, "", rows), nil
 }
 func spiritFirePanel(user int64, now time.Time) (string, error) {
 	var fs []model.SpiritFire

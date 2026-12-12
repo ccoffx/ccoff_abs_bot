@@ -3,6 +3,7 @@ package books
 import (
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"strconv"
 	"strings"
@@ -23,7 +24,7 @@ func formatBookRequestAdminText(req model.BookRequest) string {
 
 	assigneeText := "未接单"
 	if req.AssigneeID != 0 || req.AssigneeName != "" {
-		assigneeText = textfmt.TelegramNameText(storage.GroupNameIn(storage.DB, req.AssigneeID, req.AssigneeName), bookRequestNameMaxUTF16)
+		assigneeText = textfmt.TelegramNameHTMLWithLimit(req.AssigneeID, storage.GroupNameIn(storage.DB, req.AssigneeID, req.AssigneeName), bookRequestNameMaxUTF16)
 	}
 
 	text := fmt.Sprintf(
@@ -38,13 +39,13 @@ func formatBookRequestAdminText(req model.BookRequest) string {
 			"管理员备注：\n%s",
 		req.ID,
 		bookRequestStatusText(req.Status),
-		DisplayBookRequestText(assigneeText, "未接单"),
+		assigneeText,
 		lastActionText,
-		textfmt.TelegramNameText(storage.GroupNameIn(storage.DB, req.UserID, req.UserName), bookRequestNameMaxUTF16),
+		textfmt.TelegramNameHTMLWithLimit(req.UserID, storage.GroupNameIn(storage.DB, req.UserID, req.UserName), bookRequestNameMaxUTF16),
 		req.UserID,
-		req.XmlyLink,
-		DisplayBookRequestText(req.UserNote, "无"),
-		DisplayBookRequestText(req.AdminNote, "无"),
+		html.EscapeString(req.XmlyLink),
+		html.EscapeString(DisplayBookRequestText(req.UserNote, "无")),
+		html.EscapeString(DisplayBookRequestText(req.AdminNote, "无")),
 	)
 
 	if isBookRequestClosedStatus(req.Status) {
@@ -54,7 +55,7 @@ func formatBookRequestAdminText(req model.BookRequest) string {
 		}
 		text += fmt.Sprintf(
 			"\n\n处理人：%s\n处理时间：%s",
-			textfmt.TelegramNameText(DisplayBookRequestText(adminName, "未知管理员"), bookRequestNameMaxUTF16),
+			textfmt.TelegramNameHTMLWithLimit(req.AdminID, DisplayBookRequestText(adminName, "未知管理员"), bookRequestNameMaxUTF16),
 			formatBookRequestTime(req.CompletedAt),
 		)
 	}
@@ -67,6 +68,7 @@ func EditBookRequestAdminMessage(bot *tgbotapi.BotAPI, chatID int64, messageID i
 		return
 	}
 	edit := tgbotapi.NewEditMessageText(chatID, messageID, formatBookRequestAdminText(req))
+	edit.ParseMode = tgbotapi.ModeHTML
 	edit.DisableWebPagePreview = true
 	if removeButtons {
 		emptyMarkup := telegram.NewInlineKeyboardMarkup()
@@ -187,7 +189,7 @@ func notifyBookRequestAdmins(bot *tgbotapi.BotAPI, req model.BookRequest) {
 	)
 
 	for adminID := range adminIDs {
-		msg := tgbotapi.NewMessage(adminID, adminText)
+		msg := telegram.NewHTMLMessage(adminID, adminText)
 		msg.DisableWebPagePreview = true
 		msg.ReplyMarkup = keyboard
 
@@ -274,24 +276,24 @@ func ShowMyBookRequests(bot *tgbotapi.BotAPI, chatID int64, userID int64) {
 
 		assigneeText := "未接单"
 		if req.AssigneeID != 0 || req.AssigneeName != "" {
-			assigneeText = textfmt.TelegramNameText(names.Or(req.AssigneeID, req.AssigneeName), bookRequestNameMaxUTF16)
+			assigneeText = textfmt.TelegramNameHTMLWithLimit(req.AssigneeID, names.Or(req.AssigneeID, req.AssigneeName), bookRequestNameMaxUTF16)
 		}
 
 		b.WriteString(fmt.Sprintf("#%d  %s\n", req.ID, bookRequestStatusText(req.Status)))
 		b.WriteString(fmt.Sprintf("接单人：%s\n", assigneeText))
 		b.WriteString(fmt.Sprintf("最近更新：%s\n", lastActionText))
 		b.WriteString("喜马拉雅链接：\n")
-		b.WriteString(req.XmlyLink)
+		b.WriteString(html.EscapeString(req.XmlyLink))
 		b.WriteString("\n")
 		b.WriteString("用户备注：\n")
-		b.WriteString(DisplayBookRequestText(req.UserNote, "无"))
+		b.WriteString(html.EscapeString(DisplayBookRequestText(req.UserNote, "无")))
 		b.WriteString("\n")
 		b.WriteString("管理员备注：\n")
-		b.WriteString(DisplayBookRequestText(req.AdminNote, "无"))
+		b.WriteString(html.EscapeString(DisplayBookRequestText(req.AdminNote, "无")))
 		b.WriteString("\n\n")
 	}
 
-	msg := tgbotapi.NewMessage(chatID, b.String())
+	msg := telegram.NewHTMLMessage(chatID, b.String())
 
 	// 待接单的工单提供取消入口（二次点击确认，确认后退还创建时扣除的积分）。
 	cancelRows, err := buildBookRequestUserCancelRows(userID)
@@ -335,7 +337,7 @@ func ShowPendingBookRequests(bot *tgbotapi.BotAPI, chatID int64) {
 		builder.WriteString(fmt.Sprintf(
 			"#%d\n用户：%s\n提交时间：%s\n\n",
 			req.ID,
-			textfmt.TelegramNameCopyable(names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16),
+			textfmt.TelegramNameMention(req.UserID, names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16),
 			req.CreatedAt.Format("2006-01-02 15:04"),
 		))
 
@@ -387,7 +389,7 @@ func ShowMyClaimedBookRequests(bot *tgbotapi.BotAPI, chatID int64, adminID int64
 			"#%d  %s\n用户：%s\n最近更新：%s\n\n",
 			req.ID,
 			bookRequestStatusText(req.Status),
-			textfmt.TelegramNameCopyable(names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16),
+			textfmt.TelegramNameMention(req.UserID, names.Or(req.UserID, req.UserName), bookRequestNameMaxUTF16),
 			lastActionText,
 		))
 
@@ -408,7 +410,7 @@ func ShowMyClaimedBookRequests(bot *tgbotapi.BotAPI, chatID int64, adminID int64
 }
 
 func sendBookRequestDetail(bot *tgbotapi.BotAPI, chatID int64, req model.BookRequest) {
-	msg := tgbotapi.NewMessage(chatID, formatBookRequestAdminText(req))
+	msg := telegram.NewHTMLMessage(chatID, formatBookRequestAdminText(req))
 	msg.DisableWebPagePreview = true
 	if req.Status == bookRequestStatusPending {
 		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(

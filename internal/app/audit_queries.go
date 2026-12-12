@@ -71,7 +71,7 @@ func showPointTransactions(bot *tgbotapi.BotAPI, chatID int64, requesterID int64
 	title := "📒 我的今日积分流水"
 	if requesterID != targetID {
 		name := storage.GroupNameIn(storage.DB, targetID, "")
-		title = fmt.Sprintf("📒 %s 最近 %d 天积分流水\nTG ID：`%d`", textfmt.Copyable(name), days, targetID)
+		title = fmt.Sprintf("📒 %s 最近 %d 天积分流水\nTG ID：`%d`", textfmt.TelegramNameMention(targetID, name, textfmt.TelegramNameMaxUTF16), days, targetID)
 	} else if days > 1 {
 		title = fmt.Sprintf("📒 我的最近 %d 天积分流水", days)
 	}
