@@ -192,6 +192,8 @@ docker compose exec -T bot /app/ccoff-abs-bot maintenance recollect-books 2026-1
 
 最多等待 180 秒，要求进程存在、SQLite 可读并且最近 120 秒内成功完成过 Telegram 轮询。启动阶段文件不作为运行健康证明。网络持续不可用也会导致健康检查失败；Docker 的 `unless-stopped` 不会仅因为 unhealthy 自动重启容器。
 
+Telegram 客户端固定使用 HTTP/1.1，并为长轮询、关注查询（`getChatMember`）、按钮确认、普通发送和媒体上传使用独立连接池；保留连接复用，空闲连接 60 秒过期。建连与 TLS 握手各最多等待 5 秒，请求总时限仍为按钮确认 4 秒、普通发送与关注查询 12 秒、长轮询与上传 90 秒。请求超时由 HTTP 客户端取消，不在这一层自动重放请求，避免重复发送或重复修改权限。此配置仅作用于 Telegram，不影响 ABS。此前通过 `.env` 的 `GODEBUG=http2client=0` 临时缓解的部署，在升级至包含此实现的版本后可移除该项；旧版本仍需保留临时配置。
+
 拉取、兼容或 ABS 接口检查失败时，原实例继续运行。停止旧实例之后失败，脚本保持现场并退出；启动检查失败时还会保存日志并停止新实例。它不会自动恢复数据库，也不会在新旧实例之间反复切换。查看 `status`、`deploy-state/history.tsv`、失败日志和最近备份，再选择恢复操作。
 
 操作通过目录锁互斥。进程被强制终止可能留下 `deploy-state/.lock`，确认没有维护任务运行后再手动移除。不要并行执行额外的 `docker compose up` 绕过此锁。

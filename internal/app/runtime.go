@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -43,6 +44,7 @@ type telegramMessageJob struct {
 type telegramHTTPClient struct {
 	longPoll       *http.Client
 	callback       *http.Client
+	membership     *http.Client
 	send           *http.Client
 	upload         *http.Client
 	observeMessage func(*tgbotapi.Message) error
@@ -50,11 +52,30 @@ type telegramHTTPClient struct {
 
 func newTelegramHTTPClient() *telegramHTTPClient {
 	return &telegramHTTPClient{
-		longPoll: &http.Client{Timeout: telegram.TelegramHTTPClientTimeout},
-		callback: &http.Client{Timeout: telegram.TelegramCallbackHTTPTimeout},
-		send:     &http.Client{Timeout: telegram.TelegramSendHTTPTimeout},
-		upload:   &http.Client{Timeout: telegram.TelegramHTTPClientTimeout},
+		longPoll:   newTelegramEndpointClient(telegram.TelegramHTTPClientTimeout),
+		callback:   newTelegramEndpointClient(telegram.TelegramCallbackHTTPTimeout),
+		membership: newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
+		send:       newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
+		upload:     newTelegramEndpointClient(telegram.TelegramHTTPClientTimeout),
 	}
+}
+
+func newTelegramEndpointClient(timeout time.Duration) *http.Client {
+	// Separate clients with nil Transports still share http.DefaultTransport.
+	// Keep independent pools so polling, uploads and membership checks cannot
+	// occupy the connections needed for interactive replies.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Production saw persistent retransmissions on a shared HTTP/2 connection.
+	// HTTP/1.1 keeps reuse without multiplexing unrelated requests onto it.
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	transport.ForceAttemptHTTP2 = false
+	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = 5 * time.Second
+	transport.IdleConnTimeout = 60 * time.Second
+	transport.MaxIdleConns = 16
+	transport.MaxIdleConnsPerHost = 8
+	return &http.Client{Timeout: timeout, Transport: transport}
 }
 
 func (c *telegramHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -90,6 +111,8 @@ func (c *telegramHTTPClient) clientForEndpoint(endpoint string) *http.Client {
 		return c.longPoll
 	case "answerCallbackQuery":
 		return c.callback
+	case "getChatMember":
+		return c.membership
 	case "sendDocument", "sendPhoto", "sendVideo", "sendAudio", "sendVoice", "sendAnimation":
 		return c.upload
 	default:
