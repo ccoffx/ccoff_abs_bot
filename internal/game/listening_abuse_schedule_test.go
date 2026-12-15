@@ -312,3 +312,22 @@ func TestListeningAbuseRetriesSavedReportReadFailures(t *testing.T) {
 		t.Fatalf("retry did not complete: %q %v", day, err)
 	}
 }
+
+func TestAbuseScanReadsEvidenceInBatches(t *testing.T) {
+	setupListeningAbuseScheduleDB(t)
+	var users []model.User
+	for i := 100; i < 701; i++ {
+		users = append(users, model.User{TelegramID: int64(i), Username: fmt.Sprint(i), AbsUserID: fmt.Sprint(i), Status: "active"})
+	}
+	if err := storage.DB.CreateInBatches(users, 50).Error; err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int64
+	if err := storage.DB.Callback().Query().Before("gorm:query").Register("test:abuse_batch", func(*gorm.DB) { reads.Add(1) }); err != nil {
+		t.Fatal(err)
+	}
+	warnings, freezes, skipped, err := scanListeningAbuseForDay(nil, "2026-10-27", time.Now())
+	if err != nil || warnings+freezes != 0 || skipped < 601 || reads.Load() > 10 {
+		t.Fatalf("warnings=%d freezes=%d skipped=%d reads=%d err=%v", warnings, freezes, skipped, reads.Load(), err)
+	}
+}

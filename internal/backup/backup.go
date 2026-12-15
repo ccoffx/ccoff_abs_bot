@@ -66,7 +66,11 @@ func CreateEncryptedDBBackup() (string, func(), error) {
 
 	// SQLite 正确备份方式：用 VACUUM INTO 导出一个一致性的数据库快照。
 	// 注意：这里会短暂产生一个明文临时数据库文件，所以后面必须确保删除。
-	if err := storage.DB.Exec("VACUUM INTO ?", plainPath).Error; err != nil {
+	db, err := storage.DB.DB()
+	if err != nil {
+		return "", nil, err
+	}
+	if err := Snapshot(db, config.AppConfig.DbURL, plainPath); err != nil {
 		cleanupPlain()
 		return "", nil, fmt.Errorf("导出 SQLite 备份失败: %w", err)
 	}

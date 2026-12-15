@@ -3,8 +3,10 @@ package market
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
@@ -194,5 +196,116 @@ func TestMarketplacePurchaseRejectsNonpositiveQuantity(t *testing.T) {
 	}
 	if inventorySettlementQuantity(t, 2) != 0 {
 		t.Fatal("invalid quantity delivered inventory")
+	}
+}
+
+func TestPurchaseRollsBackOnInventoryFailure(t *testing.T) {
+	for _, mode := range []string{"overflow", "missed sale"} {
+		t.Run(mode, func(t *testing.T) {
+			id := setupInventorySettlement(t)
+			want := 0
+			if mode == "overflow" {
+				want = math.MaxInt
+				if err := storage.DB.Create(&model.Inventory{UserID: 2, ItemName: "测试物品", Quantity: want}).Error; err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Skip once so a broken retry loop can terminate in this test.
+				for _, sql := range []string{"CREATE TABLE skipped_sale(id INTEGER)", `CREATE TRIGGER skip_sale BEFORE UPDATE OF status ON marketplace_secrets
+ WHEN NOT EXISTS(SELECT 1 FROM skipped_sale)
+ BEGIN INSERT INTO skipped_sale VALUES(1); SELECT RAISE(IGNORE); END`} {
+					if err := storage.DB.Exec(sql).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := purchaseMarketplaceListing(2, id, 1, ""); err == nil {
+				t.Fatal("unexpected successful purchase")
+			}
+			if got := inventorySettlementQuantity(t, 2); got != want {
+				t.Fatal(got)
+			}
+			var stock, changes int64
+			if err := storage.DB.Model(&model.MarketplaceSecret{}).Where("listing_id = ? AND status = ?", id, marketplaceSecretAvailable).Count(&stock).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := storage.DB.Model(&model.PointTransaction{}).Count(&changes).Error; err != nil {
+				t.Fatal(err)
+			}
+			if stock != 5 || changes != 0 {
+				t.Fatal(stock, changes)
+			}
+		})
+	}
+}
+
+func TestMarketplaceExpiryAcrossTimeZones(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	expired := now.Add(-time.Hour).In(time.FixedZone("east", 8*3600))
+	live := now.Add(time.Hour).In(time.FixedZone("west", -8*3600))
+	for name, expiry := range map[string]*time.Time{"expired": &expired, "live": &live, "missing": nil, "boundary": &now} {
+		t.Run(name, func(t *testing.T) {
+			id := setupInventorySettlement(t)
+			if err := storage.DB.Model(&model.MarketplaceListing{}).Where("id = ?", id).Update("expires_at", expiry).Error; err != nil {
+				t.Fatal(err)
+			}
+			var available int64
+			if err := marketplaceActiveListingQuery(storage.DB, now).Model(&model.MarketplaceListing{}).Where("id = ?", id).Count(&available).Error; err != nil {
+				t.Fatal(err)
+			}
+			if (available == 1) != (name == "live") {
+				t.Errorf("available=%d", available)
+			}
+			var sweep marketplaceExpirySweep
+			sweep.run(nil, now)
+			want := 5
+			if name == "live" {
+				want = 0
+			}
+			if got := inventorySettlementQuantity(t, 1); got != want {
+				t.Errorf("returned=%d want=%d", got, want)
+			}
+		})
+	}
+}
+
+func TestExpirySweepAdvancesPastFailedBatch(t *testing.T) {
+	id := setupInventorySettlement(t)
+	now := time.Now()
+	past := now.Add(-time.Hour)
+	if err := storage.DB.Model(&model.MarketplaceListing{}).Where("id = ?", id).Updates(map[string]any{"item_name": "", "expires_at": past}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < marketplaceExpirySweepBatchSize; i++ {
+		broken := model.MarketplaceListing{SellerID: 1, Name: "broken", ListingType: marketplaceTypeInventory, ExpiresAt: &past, Status: marketplaceStatusActive}
+		if err := storage.DB.Create(&broken).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := storage.DB.Create(&model.MarketplaceSecret{ListingID: broken.ID, SellerID: 1, CodeHash: fmt.Sprint(i), CodeEnc: "x", Status: marketplaceSecretAvailable}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := storage.DB.Create(&model.Inventory{UserID: 1, ItemName: "valid", Quantity: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	valid, err := createMarketplaceInventoryListing(1, "seller", "valid", 100, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Model(&model.MarketplaceListing{}).Where("id = ?", valid).Update("expires_at", now).Error; err != nil {
+		t.Fatal(err)
+	}
+	var sweep marketplaceExpirySweep
+	sweep.run(nil, now)
+	sweep.run(nil, now)
+	if got := inventorySettlementQuantity(t, 1); got != 1 {
+		t.Fatalf("blocked refund: %d", got)
+	}
+	if err := storage.DB.Model(&model.MarketplaceListing{}).Where("id = ?", id).Update("item_name", "测试物品").Error; err != nil {
+		t.Fatal(err)
+	}
+	sweep.run(nil, now)
+	if got := inventorySettlementQuantity(t, 1); got != 6 {
+		t.Fatalf("repaired listing was not retried: %d", got)
 	}
 }

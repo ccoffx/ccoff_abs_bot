@@ -145,3 +145,28 @@ func TestExpiredRedPacketsCannotBeClaimedBeforeSweep(t *testing.T) {
 		}
 	}
 }
+
+func TestClaimablePacketSkipsInvalidAndOrdersByInstant(t *testing.T) {
+	db := setupLotteryDB(t)
+	if err := db.AutoMigrate(&model.RedPacket{}, &model.RedPacketGrab{}, &model.WorldBossParticipant{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	east, west := time.FixedZone("east", 12*3600), time.FixedZone("west", -12*3600)
+	packets := []model.RedPacket{
+		{ID: "HB-invalid", LeftCount: 3, LeftPoints: 2, CreatedAt: now.Add(-20 * time.Hour)},
+		{ID: "HB-expired", LeftCount: 3, LeftPoints: 30, CreatedAt: now.Add(-25 * time.Hour).In(east)},
+		{ID: "HB-first", LeftCount: 3, LeftPoints: 30, CreatedAt: now.Add(-18 * time.Hour).In(west)},
+		{ID: "HB-next", LeftCount: 3, LeftPoints: 30, CreatedAt: now.Add(-17 * time.Hour).In(east)},
+	}
+	if err := db.Create(&packets).Error; err != nil {
+		t.Fatal(err)
+	}
+	var got []model.RedPacket
+	if err := claimableRedPacketQuery(db, 11, "HB-").Find(&got).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != "HB-first" || got[1].ID != "HB-next" {
+		t.Fatalf("wrong claim queue: %+v", got)
+	}
+}

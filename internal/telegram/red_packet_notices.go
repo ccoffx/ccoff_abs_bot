@@ -63,10 +63,26 @@ func noticeRejection(chatID int64, err error, now time.Time) redPacketNoticeReje
 }
 
 func persistRedPacketNoticeRejection(packetID string, result redPacketNoticeRejection) {
-	res := storage.DB.Model(&model.RedPacket{}).Where("id = ? AND notice_chat_id = ? AND notice_send_state = ? AND COALESCE(notice_message_id, 0) = 0", packetID, result.ChatID, "uncertain").Updates(map[string]any{"notice_send_state": result.State, "notice_retry_at": result.RetryAt})
-	if res.Error != nil {
+	pending := func() *gorm.DB {
+		return storage.DB.Model(&model.RedPacket{}).Where("id = ? AND notice_chat_id = ? AND notice_send_state = ? AND COALESCE(notice_message_id, 0) = 0", packetID, result.ChatID, "uncertain")
+	}
+	res := pending().Updates(map[string]any{"notice_send_state": result.State, "notice_retry_at": result.RetryAt})
+	err := res.Error
+	if err == nil && res.RowsAffected == 0 {
+		// A newer receipt supersedes this result. A skipped write leaves the reservation intact.
+		var count int64
+		err = pending().Count(&count).Error
+		if err == nil && count != 0 {
+			err = fmt.Errorf("red packet rejection update missed")
+		}
+		if err == nil && result.State == "rate_limited" && result.RetryAt != nil && time.Now().Before(*result.RetryAt) {
+			pendingRedPacketNoticeRejections[packetID] = result
+			return
+		}
+	}
+	if err != nil {
 		pendingRedPacketNoticeRejections[packetID] = result
-		log.Printf("红包公告明确拒绝后状态登记失败，将重试: packet=%s err=%s", packetID, textfmt.FormatPlainError(res.Error))
+		log.Printf("红包公告明确拒绝后状态登记失败，将重试: packet=%s err=%s", packetID, textfmt.FormatPlainError(err))
 		return
 	}
 	delete(pendingRedPacketNoticeRejections, packetID)
@@ -98,7 +114,7 @@ func retainRedPacketNotice(record model.AutoDeleteMsg, now time.Time) (bool, err
 		return false, nil
 	}
 	var count int64
-	err := storage.DB.Model(&model.RedPacket{}).Where("id = ? AND notice_chat_id = ? AND notice_message_id = ? AND is_finished = ? AND left_count > 0 AND left_points > 0", record.PacketID, record.ChatID, record.MessageID, false).Where("created_at > ?", now.Add(-storage.RedPacketLifetime)).Count(&count).Error
+	err := storage.DB.Model(&model.RedPacket{}).Where("id = ? AND notice_chat_id = ? AND notice_message_id = ? AND is_finished = ?", record.PacketID, record.ChatID, record.MessageID, false).Where(storage.ActiveRedPacketSQL, now.Add(-storage.RedPacketLifetime)).Count(&count).Error
 	return count > 0, err
 }
 
@@ -118,8 +134,19 @@ func completeRedPacketNoticeCleanup(record model.AutoDeleteMsg) error {
 
 func redPacketNoticeActive(packetID string) (bool, error) {
 	var count int64
-	err := storage.DB.Model(&model.RedPacket{}).Where("id = ? AND is_finished = ? AND left_count > 0 AND left_points > 0", packetID, false).Where("created_at > ?", time.Now().Add(-storage.RedPacketLifetime)).Count(&count).Error
+	err := storage.DB.Model(&model.RedPacket{}).Where("id = ? AND is_finished = ?", packetID, false).Where(storage.ActiveRedPacketSQL, time.Now().Add(-storage.RedPacketLifetime)).Count(&count).Error
 	return count > 0, err
+}
+
+// Recheck every eligibility condition when reserving, including cleanup
+// receipts that may have appeared since the initial scan.
+func pendingRedPacketNotices(now time.Time) *gorm.DB {
+	return storage.DB.Model(&model.RedPacket{}).
+		Where("COALESCE(notice_message_id, 0) = 0 AND COALESCE(notice_send_state, '') IN ('', 'rejected', 'rate_limited') AND is_finished = ?", false).
+		Where(storage.ActiveRedPacketSQL, now.Add(-storage.RedPacketLifetime)).
+		Where("NOT EXISTS (SELECT 1 FROM auto_delete_msgs WHERE auto_delete_msgs.packet_id = red_packets.id)").
+		Where("notice_retry_at IS NULL OR julianday(notice_retry_at) <= julianday(?)", now).
+		Where(redPacketLegacyCleanupCompleteSQL)
 }
 
 // SyncRedPacketNotices also catches pool bursts from transaction-only callers.
@@ -143,14 +170,14 @@ func SyncRedPacketNotices(bot *tgbotapi.BotAPI, chatID int64) {
 		}
 	}
 	var limited int64
-	if err := storage.DB.Model(&model.RedPacket{}).Where("notice_send_state = ? AND notice_retry_at > ?", "rate_limited", time.Now()).Count(&limited).Error; err != nil || limited > 0 {
+	if err := storage.DB.Model(&model.RedPacket{}).Where("notice_send_state = ? AND julianday(notice_retry_at) > julianday(?)", "rate_limited", time.Now()).Count(&limited).Error; err != nil || limited > 0 {
 		return
 	}
 	for _, record := range pendingRedPacketNoticeCleanup {
 		compensateRedPacketNotice(bot, record)
 	}
 	var packets []model.RedPacket
-	if err := storage.DB.Where("COALESCE(notice_message_id, 0) = 0 AND COALESCE(notice_send_state, '') IN ('', 'rejected', 'rate_limited') AND is_finished = ? AND left_count > 0 AND left_points > 0", false).Where("created_at > ?", time.Now().Add(-storage.RedPacketLifetime)).Where("NOT EXISTS (SELECT 1 FROM auto_delete_msgs WHERE auto_delete_msgs.packet_id = red_packets.id)").Where("notice_retry_at IS NULL OR notice_retry_at <= ?", time.Now()).Where(redPacketLegacyCleanupCompleteSQL).Order("created_at asc").Find(&packets).Error; err != nil {
+	if err := pendingRedPacketNotices(time.Now()).Order("julianday(created_at) asc, id asc").Find(&packets).Error; err != nil {
 		log.Printf("红包公告待发送队列读取失败: %s", textfmt.FormatPlainError(err))
 		return
 	}
@@ -164,7 +191,8 @@ func SyncRedPacketNotices(bot *tgbotapi.BotAPI, chatID int64) {
 		}
 		// Persist uncertainty BEFORE making the external call. A crash or a lost
 		// response must never turn into an automatic duplicate publication.
-		reservation := storage.DB.Model(&model.RedPacket{}).Where("id = ? AND notice_chat_id = ? AND COALESCE(notice_message_id, 0) = 0 AND COALESCE(notice_send_state, '') IN ('', 'rejected', 'rate_limited') AND is_finished = ? AND left_count > 0 AND left_points > 0", packet.ID, targetChatID, false).Where("created_at > ?", time.Now().Add(-storage.RedPacketLifetime)).Where("notice_retry_at IS NULL OR notice_retry_at <= ?", time.Now()).Where(redPacketLegacyCleanupCompleteSQL).Updates(map[string]any{"notice_chat_id": targetChatID, "notice_send_state": "uncertain"})
+		reservation := pendingRedPacketNotices(time.Now()).
+			Where("id = ? AND notice_chat_id = ?", packet.ID, targetChatID).Updates(map[string]any{"notice_chat_id": targetChatID, "notice_send_state": "uncertain"})
 		if reservation.Error != nil {
 			log.Printf("红包公告发送预登记失败: packet=%s err=%v", packet.ID, reservation.Error)
 			continue
@@ -201,10 +229,21 @@ func SyncRedPacketNotices(bot *tgbotapi.BotAPI, chatID int64) {
 		}
 		receipt := model.AutoDeleteMsg{ChatID: targetChatID, MessageID: sent.MessageID, PacketID: packet.ID, DeleteAt: time.Now().Add(botMessageAutoDeleteDelay)}
 		err = storage.DB.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Model(&model.RedPacket{}).Where("id = ?", packet.ID).Updates(map[string]any{"notice_chat_id": targetChatID, "notice_message_id": sent.MessageID, "notice_send_state": "sent", "notice_retry_at": nil}).Error; err != nil {
-				return err
+			res := tx.Model(&model.RedPacket{}).Where("id = ? AND notice_chat_id = ? AND notice_send_state = ?", packet.ID, targetChatID, "uncertain").Updates(map[string]any{"notice_chat_id": targetChatID, "notice_message_id": sent.MessageID, "notice_send_state": "sent", "notice_retry_at": nil})
+			if res.Error != nil {
+				return res.Error
 			}
-			return tx.Create(&receipt).Error
+			if res.RowsAffected != 1 {
+				return fmt.Errorf("red packet notice registration missed")
+			}
+			res = tx.Create(&receipt)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return fmt.Errorf("red packet cleanup receipt missing")
+			}
+			return nil
 		})
 		if err == nil {
 			active, checkErr := redPacketNoticeActive(packet.ID)

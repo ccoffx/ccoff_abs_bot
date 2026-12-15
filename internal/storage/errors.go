@@ -18,6 +18,7 @@ var (
 	ErrSectSecretRealmAlreadyActive   = errors.New("REALM_ALREADY_ACTIVE")
 	ErrSectSecretRealmWeeklyLimit     = errors.New("REALM_WEEKLY_LIMIT")
 	ErrSectTechnologyLevelChanged     = errors.New("TECH_LEVEL_CHANGED")
+	ErrPointOverflow                  = errors.New("POINT_BALANCE_OVERFLOW")
 	ErrPointsNotEnough                = errors.New("POINTS_NOT_ENOUGH")
 	ErrInsufficientPoints             = errors.New("INSUFFICIENT_POINTS")
 	ErrAlreadyGrabbed                 = errors.New("ALREADY_GRABBED")

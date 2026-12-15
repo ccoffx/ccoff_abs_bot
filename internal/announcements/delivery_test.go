@@ -31,6 +31,10 @@ type apiCapture struct {
 	postAllowed            bool
 	channelKind            string
 	linkedChatID           int64
+	channelResponse        string
+	reminderResponse       string
+	editText               string
+	onGetChat              func()
 }
 
 func announcementFixture(t *testing.T) (*tgbotapi.BotAPI, *apiCapture) {
@@ -66,6 +70,10 @@ func announcementFixture(t *testing.T) (*tgbotapi.BotAPI, *apiCapture) {
 		result := any(true)
 		switch method {
 		case "getChat":
+			if cap.onGetChat != nil {
+				cap.onGetChat()
+				cap.onGetChat = nil
+			}
 			result = map[string]any{"id": -100200, "type": cap.channelKind, "username": "public_channel", "linked_chat_id": cap.linkedChatID}
 		case "getChatMember":
 			result = map[string]any{"status": "administrator", "can_post_messages": cap.postAllowed}
@@ -76,10 +84,18 @@ func announcementFixture(t *testing.T) (*tgbotapi.BotAPI, *apiCapture) {
 			if id == "-100200" {
 				fail = cap.failChannel
 				cap.failChannel = 0
+				if cap.channelResponse != "" {
+					fmt.Fprint(w, cap.channelResponse)
+					return
+				}
 			}
 			if id == "-100300" {
 				fail = cap.failGroup
 				cap.failGroup = 0
+				if cap.reminderResponse != "" {
+					fmt.Fprint(w, cap.reminderResponse)
+					return
+				}
 			}
 			if fail != 0 {
 				fmt.Fprintf(w, `{"ok":false,"error_code":%d,"description":"simulated send failure"}`, fail)
@@ -97,6 +113,7 @@ func announcementFixture(t *testing.T) (*tgbotapi.BotAPI, *apiCapture) {
 				return
 			}
 			cap.edits++
+			cap.editText = r.Form.Get("text")
 			result = map[string]any{"message_id": 1, "chat": map[string]any{"id": -100200, "type": "channel"}}
 		case "pinChatMessage":
 			cap.pins++
@@ -435,5 +452,246 @@ func TestEditsWaitingForUnknownParentsDoNotStarveNewPosts(t *testing.T) {
 	Dispatch(bot, nil)
 	if loadDelivery(t, fresh.ID).State != "sent" || c.sends["-100200"] != 1 {
 		t.Fatal("waiting edits blocked a ready post")
+	}
+}
+
+func TestInterruptedFinalEditIsDispatchable(t *testing.T) {
+	for _, state := range []string{"sending", "pending"} {
+		t.Run(state, func(t *testing.T) {
+			bot, c := announcementFixture(t)
+			root := queueTest(t, "root", false)
+			Dispatch(bot, nil)
+			if err := QueueEdit(storage.DB, "final", root.Key, "service_edit", "final", 1, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := storage.DB.Model(&model.AnnouncementDelivery{}).Where("key = ?", "final").Updates(map[string]any{"state": state, "attempts": 3}).Error; err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := Recover(storage.DB); err != nil {
+					t.Fatal(err)
+				}
+			}
+			Dispatch(bot, nil)
+			Dispatch(bot, nil)
+			var edit model.AnnouncementDelivery
+			if err := storage.DB.Where("key = ?", "final").First(&edit).Error; err != nil {
+				t.Fatal(err)
+			}
+			if edit.State != "sent" || c.edits != 1 || c.sends["-100200"] != 1 {
+				t.Fatal("stranded edit", edit.State, edit.Attempts, c.edits)
+			}
+		})
+	}
+}
+func TestObsoleteLotteryIntrosCannotBlockQueue(t *testing.T) {
+	bot, c := announcementFixture(t)
+	for i := 1; i <= 30; i++ {
+		if err := Queue(storage.DB, model.AnnouncementDelivery{Key: fmt.Sprintf("lottery:%d:intro", i), Kind: "lottery_intro", TargetChatID: -100200, ActorID: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := queueTest(t, "ready", false)
+	Dispatch(bot, nil)
+	Dispatch(bot, nil)
+	if loadDelivery(t, fresh.ID).State != "sent" || c.sends["-100200"] != 1 {
+		t.Fatal("orphaned intros blocked a ready post")
+	}
+}
+func TestRetryUsesLatestCampaignStatus(t *testing.T) {
+	for _, kind := range []string{"registration_open", "compensation"} {
+		t.Run(kind, func(t *testing.T) {
+			bot, c := announcementFixture(t)
+			root := queueTest(t, "campaign", false)
+			if err := storage.DB.Model(&root).Update("kind", kind).Error; err != nil {
+				t.Fatal(err)
+			}
+			c.failChannel = 400
+			Dispatch(bot, nil)
+			finalKind := "registration_closed"
+			if kind == "compensation" {
+				finalKind = "compensation_done"
+			}
+			if err := QueueEdit(storage.DB, "campaign:final", root.Key, finalKind, "finished", 1, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := Resolve(bot, root.ID, "频道公告重试", 0, 1); err != nil {
+				t.Fatal(err)
+			}
+			Dispatch(bot, nil)
+			if c.texts["-100200"] != "finished" || c.sends["-100200"] != 2 {
+				t.Fatal("published obsolete status", c.texts["-100200"])
+			}
+		})
+	}
+}
+
+func TestMissingPostIDRequiresConfirmationBeforeReminder(t *testing.T) {
+	bot, c := announcementFixture(t)
+	d := queueTest(t, "missing-id", true)
+	if err := storage.DB.Model(&d).Update("state", "sent").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := Recover(storage.DB); err != nil {
+		t.Fatal(err)
+	}
+	Dispatch(bot, nil)
+	if got := loadDelivery(t, d.ID); got.State != "uncertain" || c.sends["-100300"] != 0 || c.sends["-100200"] != 0 {
+		t.Fatal("unusable post was treated as sent", got.State, c.sends)
+	}
+	if err := Resolve(bot, d.ID, "频道公告已发", 22, 1); err != nil {
+		t.Fatal(err)
+	}
+	Dispatch(bot, nil)
+	if c.sends["-100200"] != 0 || c.sends["-100300"] != 1 || !strings.Contains(c.texts["-100300"], "/22") {
+		t.Fatal("incorrect manual recovery", c.sends)
+	}
+}
+func TestMalformedIntroHasBoundedRetries(t *testing.T) {
+	bot, c := announcementFixture(t)
+	d := queueTest(t, "bad-key", false)
+	if err := storage.DB.Model(&d).Update("kind", "lottery_intro").Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		if err := storage.DB.Model(&d).Update("retry_at", time.Time{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		Dispatch(bot, nil)
+	}
+	if got := loadDelivery(t, d.ID); got.State != "failed" || got.Attempts != 3 || c.sends["-100200"] != 0 {
+		t.Fatal("invalid intro retried indefinitely", got.State, got.Attempts)
+	}
+}
+
+func TestRecoveryRollsBackIfReminderRepairFails(t *testing.T) {
+	bot, c := announcementFixture(t)
+	post := queueTest(t, "interrupted", false)
+	reminder := queueTest(t, "reminder", true)
+	if err := storage.DB.Model(&post).Update("state", "sending").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Model(&reminder).Updates(map[string]any{"state": "sent", "message_id": 15, "reminder_state": "sending"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Exec(`CREATE TRIGGER reject_reminder_recovery BEFORE UPDATE OF reminder_state ON announcement_deliveries BEGIN SELECT RAISE(ABORT,'test rollback'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := Recover(storage.DB); err == nil {
+		t.Fatal("expected failure")
+	}
+	if loadDelivery(t, post.ID).State != "sending" {
+		t.Fatal("partial recovery committed")
+	}
+	if err := storage.DB.Exec("DROP TRIGGER reject_reminder_recovery").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := Recover(storage.DB); err != nil {
+		t.Fatal(err)
+	}
+	Dispatch(bot, nil)
+	if loadDelivery(t, post.ID).State != "uncertain" || loadDelivery(t, reminder.ID).ReminderState != "uncertain" || c.sends["-100200"] != 0 || c.sends["-100300"] != 0 {
+		t.Fatal("unconfirmed send repeated")
+	}
+}
+
+func TestIncompleteReminderReceipt(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"missing_chat", `{"ok":true,"result":{}}`},
+		{"zero_id", `{"ok":true,"result":{"message_id":0,"chat":{"id":-100300}}}`},
+		{"wrong_chat", `{"ok":true,"result":{"message_id":1,"chat":{"id":-100399}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bot, c := announcementFixture(t)
+			d := queueTest(t, "missing-reminder", true)
+			c.reminderResponse = tc.body
+			Dispatch(bot, nil)
+			Dispatch(bot, nil)
+			r := loadDelivery(t, d.ID)
+			if r.State != "sent" || r.ReminderState != "uncertain" || c.sends["-100300"] != 1 || c.sends["-100200"] != 1 {
+				t.Fatal("incorrect receipt", r.ReminderState, c.sends)
+			}
+			var n int64
+			if err := storage.DB.Model(&model.AutoDeleteMsg{}).Count(&n).Error; err != nil || n != 0 {
+				t.Fatal("invalid receipt scheduled deletion", n, err)
+			}
+		})
+	}
+}
+
+func TestLateEditCannotRevertNewerPost(t *testing.T) {
+	bot, c := announcementFixture(t)
+	root := queueTest(t, "post", true)
+	Dispatch(bot, nil)
+	for _, key := range []string{"old", "new"} {
+		if err := QueueEdit(storage.DB, key, root.Key, "service_edit", key, 1, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var old model.AnnouncementDelivery
+	if err := storage.DB.Where("key = ?", "old").First(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Model(&old).Updates(map[string]any{"state": "failed", "retry_at": time.Now().Add(time.Hour)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	Dispatch(bot, nil)
+	if err := storage.DB.Model(&old).Update("retry_at", time.Time{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	Dispatch(bot, nil)
+	if c.edits != 1 || c.editText != "new" || c.sends["-100300"] != 2 {
+		t.Fatal("old edit or reminder replayed", c.editText, c.edits, c.sends)
+	}
+}
+
+func TestWrongChannelReceiptStopsReminder(t *testing.T) {
+	bot, c := announcementFixture(t)
+	d := queueTest(t, "wrong-channel", true)
+	c.channelResponse = `{"ok":true,"result":{"message_id":3,"chat":{"id":-100399}}}`
+	Dispatch(bot, nil)
+	Dispatch(bot, nil)
+	if got := loadDelivery(t, d.ID); got.State != "uncertain" || got.MessageID != 0 || c.sends["-100200"] != 1 || c.sends["-100300"] != 0 {
+		t.Fatal("unverified channel post", got, c.sends)
+	}
+}
+
+func TestLaterEditCancelsEarlierReminderRetry(t *testing.T) {
+	bot, c := announcementFixture(t)
+	root := queueTest(t, "original", true)
+	Dispatch(bot, nil)
+	if err := QueueEdit(storage.DB, "one", root.Key, "edit", "first", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	c.failGroup = 400
+	Dispatch(bot, nil)
+	var old model.AnnouncementDelivery
+	if err := storage.DB.Where("key = ?", "one").First(&old).Error; err != nil || old.ReminderState != "failed" {
+		t.Fatal(old.ReminderState, err)
+	}
+	if err := QueueEdit(storage.DB, "two", root.Key, "edit", "second", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Model(&old).Update("retry_at", time.Time{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	Dispatch(bot, nil)
+	if loadDelivery(t, old.ID).ReminderState != "superseded" || c.sends["-100300"] != 3 || !strings.Contains(c.texts["-100300"], "second") {
+		t.Fatal("older reminder replayed", c.sends)
+	}
+}
+
+func TestReminderChecksForEditsAfterChatLookup(t *testing.T) {
+	bot, c := announcementFixture(t)
+	root := queueTest(t, "during-lookup", true)
+	c.onGetChat = func() {
+		if err := QueueEdit(storage.DB, "updated", root.Key, "service_edit", "updated", 1, true); err != nil {
+			t.Error(err)
+		}
+	}
+	Dispatch(bot, nil)
+	Dispatch(bot, nil)
+	if c.sends["-100300"] != 1 || !strings.Contains(c.texts["-100300"], "updated") {
+		t.Fatal("stale reminder sent", c.sends)
 	}
 }

@@ -4,9 +4,11 @@ import (
 	"log"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
+	"ccoff-abs-bot/internal/metrics"
 	"ccoff-abs-bot/internal/textfmt"
 )
 
@@ -56,4 +58,37 @@ func IsOldTelegramCallbackError(err error) bool {
 	return strings.Contains(text, "query is too old") ||
 		strings.Contains(text, "response timeout expired") ||
 		strings.Contains(text, "query id is invalid")
+}
+
+// StartDelayedCallbackAck schedules a single fallback without keeping a sleeping
+// goroutine per request. The caller cancels the timer on completion.
+func StartDelayedCallbackAck(bot *tgbotapi.BotAPI, id string) func() {
+	if bot == nil || id == "" {
+		return func() {}
+	}
+	state := &atomic.Bool{}
+	if _, loaded := CallbackAckStates.LoadOrStore(id, state); loaded {
+		return func() {}
+	}
+	timer := time.AfterFunc(CallbackFastAckDelay, func() {
+		if state.Load() {
+			return
+		}
+		EnqueueTelegramAsync(TelegramAsyncJob{Kind: "callback_ack", Priority: TelegramAsyncPriorityHigh, MaxAttempts: 1, Send: func() error {
+			if !state.CompareAndSwap(false, true) {
+				return nil
+			}
+			metrics.RecordCallbackFastAck()
+			_, err := bot.Request(tgbotapi.NewCallback(id, "操作处理中"))
+			if IsOldTelegramCallbackError(err) {
+				return nil
+			}
+			return err
+		}})
+	})
+	return func() {
+		state.Store(true)
+		timer.Stop()
+		CallbackAckStates.CompareAndDelete(id, state)
+	}
 }

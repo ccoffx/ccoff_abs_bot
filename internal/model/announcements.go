@@ -8,7 +8,7 @@ type AnnouncementDelivery struct {
 	ID                uint   `gorm:"primaryKey"`
 	Key               string `gorm:"uniqueIndex;not null"`
 	Kind              string
-	ParentKey         string
+	ParentKey         string `gorm:"index"`
 	TargetChatID      int64
 	ReminderGroupID   int64
 	ActorID           int64

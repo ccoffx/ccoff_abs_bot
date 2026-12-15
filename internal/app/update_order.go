@@ -1,23 +1,33 @@
 package app
 
-import "sync"
+import (
+	"sync"
+
+	"ccoff-abs-bot/internal/metrics"
+)
 
 // Only the ready head of each user's queue may occupy a message worker.
 // Callbacks share arrival order but wait outside the message worker pool.
 type userUpdateTurn struct {
-	userID    int64
-	ready     chan struct{}
-	next      *userUpdateTurn
-	completed bool
-	message   bool
-	dispatch  func()
+	userID                     int64
+	ready                      chan struct{}
+	next                       *userUpdateTurn
+	completed                  bool
+	message, callback, blocked bool
+	dispatch                   func()
 }
-type userUpdateQueue struct{ head, tail *userUpdateTurn }
+type userUpdateQueue struct {
+	head, tail *userUpdateTurn
+	callbacks  int
+}
+
+const maxCallbacksPerUser = 8
 
 var updateOrder = struct {
 	sync.Mutex
-	users    map[int64]*userUpdateQueue
-	messages int
+	users                             map[int64]*userUpdateQueue
+	messages, callbacks               int
+	blockedMessages, blockedCallbacks int
 }{users: make(map[int64]*userUpdateQueue)}
 
 func reserveUserUpdateLocked(userID int64) *userUpdateTurn {
@@ -32,11 +42,13 @@ func reserveUserUpdateLocked(userID int64) *userUpdateTurn {
 	}
 	return turn
 }
+
 func reserveUserUpdate(userID int64) *userUpdateTurn {
 	updateOrder.Lock()
 	defer updateOrder.Unlock()
 	return reserveUserUpdateLocked(userID)
 }
+
 func reserveUserMessage(userID int64, capacity int) *userUpdateTurn {
 	updateOrder.Lock()
 	defer updateOrder.Unlock()
@@ -46,8 +58,14 @@ func reserveUserMessage(userID int64, capacity int) *userUpdateTurn {
 	turn := reserveUserUpdateLocked(userID)
 	turn.message = true
 	updateOrder.messages++
+	if !turn.isReady() {
+		turn.blocked = true
+		updateOrder.blockedMessages++
+	}
+	recordTurnsLocked()
 	return turn
 }
+
 func (turn *userUpdateTurn) isReady() bool {
 	select {
 	case <-turn.ready:
@@ -56,11 +74,13 @@ func (turn *userUpdateTurn) isReady() bool {
 		return false
 	}
 }
+
 func (turn *userUpdateTurn) wait() {
 	if turn != nil {
 		<-turn.ready
 	}
 }
+
 func (turn *userUpdateTurn) whenReady(dispatch func()) {
 	updateOrder.Lock()
 	turn.dispatch = dispatch
@@ -70,6 +90,7 @@ func (turn *userUpdateTurn) whenReady(dispatch func()) {
 		dispatch()
 	}
 }
+
 func (turn *userUpdateTurn) finish() {
 	if turn == nil {
 		return
@@ -80,10 +101,16 @@ func (turn *userUpdateTurn) finish() {
 		return
 	}
 	turn.completed = true
+	queue := updateOrder.users[turn.userID]
+	turn.unblockLocked()
+	if turn.callback {
+		updateOrder.callbacks--
+		queue.callbacks--
+	}
 	if turn.message {
 		updateOrder.messages--
 	}
-	queue := updateOrder.users[turn.userID]
+	recordTurnsLocked()
 	if queue == nil || queue.head != turn {
 		updateOrder.Unlock()
 		return
@@ -95,6 +122,8 @@ func (turn *userUpdateTurn) finish() {
 	if queue.head == nil {
 		delete(updateOrder.users, turn.userID)
 	} else {
+		queue.head.unblockLocked()
+		recordTurnsLocked()
 		close(queue.head.ready)
 		dispatch = queue.head.dispatch
 	}
@@ -102,4 +131,41 @@ func (turn *userUpdateTurn) finish() {
 	if dispatch != nil {
 		dispatch()
 	}
+}
+
+func recordTurnsLocked() {
+	metrics.RecordTurns(updateOrder.messages, updateOrder.blockedMessages, updateOrder.callbacks, updateOrder.blockedCallbacks)
+}
+
+func (turn *userUpdateTurn) unblockLocked() {
+	if !turn.blocked {
+		return
+	}
+	turn.blocked = false
+	if turn.message {
+		updateOrder.blockedMessages--
+	} else {
+		updateOrder.blockedCallbacks--
+	}
+}
+
+func reserveCallback(id int64, capacity int) *userUpdateTurn {
+	updateOrder.Lock()
+	defer updateOrder.Unlock()
+	if updateOrder.callbacks >= capacity {
+		return nil
+	}
+	if queue := updateOrder.users[id]; queue != nil && queue.callbacks >= maxCallbacksPerUser {
+		return nil
+	}
+	turn := reserveUserUpdateLocked(id)
+	updateOrder.users[id].callbacks++
+	turn.callback = true
+	updateOrder.callbacks++
+	if !turn.isReady() {
+		turn.blocked = true
+		updateOrder.blockedCallbacks++
+	}
+	recordTurnsLocked()
+	return turn
 }

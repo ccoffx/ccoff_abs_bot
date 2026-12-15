@@ -29,7 +29,7 @@ func TestDatabaseFreshStartAndRestart(t *testing.T) {
 		}
 		return
 	}
-	configpkg.AppConfig = &configpkg.Config{DbURL: filepath.Join(t.TempDir(), "fresh.db"), DatabaseMaxOpenConns: 2, DatabaseMaxIdleConns: 2, DatabaseBusyTimeoutMS: 1000, SecurityPepper: strings.Repeat("s", 64)}
+	configpkg.AppConfig = &configpkg.Config{NoticeGroupID: -100, DbURL: filepath.Join(t.TempDir(), "fresh.db"), DatabaseMaxOpenConns: 2, DatabaseMaxIdleConns: 2, DatabaseBusyTimeoutMS: 1000, SecurityPepper: strings.Repeat("s", 64)}
 	InitDB()
 	assertSQLiteConnectionSettings(t)
 	assertCurrentDatabaseIndexes(t)

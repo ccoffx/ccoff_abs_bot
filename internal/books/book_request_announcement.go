@@ -59,6 +59,7 @@ type absFlexibleTime struct {
 }
 
 func (t *absFlexibleTime) UnmarshalJSON(data []byte) error {
+	t.Time = time.Time{}
 	raw := strings.TrimSpace(string(data))
 	if raw == "" || raw == "null" {
 		return nil
@@ -107,7 +108,8 @@ func absUnixTime(n int64) time.Time {
 	if n <= 0 {
 		return time.Time{}
 	}
-	if n > 1_000_000_000_000 {
+	// Historical millisecond dates before September 2001 have only 12 digits.
+	if n >= 100_000_000_000 {
 		return time.UnixMilli(n)
 	}
 	return time.Unix(n, 0)
@@ -155,6 +157,17 @@ func validBookAnnouncementCandidate(candidate BookAnnouncementCandidate) bool {
 		!candidate.RecentAt.IsZero()
 }
 
+// Cache fallback is for temporary outages, not bad credentials, missing
+// configuration or unrecognized response formats.
+func temporaryLibraryFailure(err error) bool {
+	var apiErr *abs.AbsAPIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == 429 || apiErr.StatusCode >= 500
+	}
+	var requestErr *url.Error
+	return errors.As(err, &requestErr)
+}
+
 func GetRecentBookAnnouncementCandidates(c *abs.AbsClient, window time.Duration, now time.Time) ([]BookAnnouncementCandidate, error) {
 	if window <= 0 {
 		window = bookRequestAnnouncementWindow
@@ -165,16 +178,65 @@ func GetRecentBookAnnouncementCandidates(c *abs.AbsClient, window time.Duration,
 
 	libraries, err := getAbsLibraries(c)
 	if err != nil {
-		return nil, err
+		if !temporaryLibraryFailure(err) {
+			return nil, err
+		}
+		return cachedBookCandidates(now, nil, err)
 	}
 	if len(libraries) == 0 {
 		return nil, nil
 	}
+	candidates, scanErr := scanRecentLibraryItems(c, libraries, window, now)
+	if scanErr != nil {
+		if !temporaryLibraryFailure(scanErr) {
+			return nil, scanErr
+		}
+		// Preserve partial results for the cache without repeating a failing scan.
+		if len(candidates) > 0 && storage.DB != nil {
+			if err := persistLibraryEvents(candidates, now); err != nil {
+				log.Printf("求书入库事件保存失败: %s", textfmt.FormatPlainError(err))
+			}
+		}
+		return cachedBookCandidates(now, candidates, scanErr)
+	}
+	if len(candidates) == 0 {
+		return cachedBookCandidates(now, nil, nil)
+	}
+	return candidates, nil
+}
 
+func cachedBookCandidates(now time.Time, live []BookAnnouncementCandidate, scanErr error) ([]BookAnnouncementCandidate, error) {
+	// The keyboard page size must not truncate the pool before title matching.
+	events, err := loadRecentBookLibraryEvents(100, now)
+	if err != nil {
+		log.Printf("求书入库事件本地回退读取失败: %s", textfmt.FormatPlainError(err))
+		if len(live) > 0 {
+			return live, nil
+		}
+		return nil, errors.Join(scanErr, err)
+	}
+	live = mergeLibraryEvents(live, events, now)
+	if len(live) == 0 {
+		return nil, scanErr
+	}
+	sortBookCandidates(live)
+	return live, nil
+}
+
+func sortBookCandidates(candidates []BookAnnouncementCandidate) {
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].RecentAt.Equal(candidates[j].RecentAt) {
+			return candidates[i].ItemID < candidates[j].ItemID
+		}
+		return candidates[i].RecentAt.After(candidates[j].RecentAt)
+	})
+}
+
+// Both live previews and the collector use the same bounded, newest-first scan.
+func scanRecentLibraryItems(c *abs.AbsClient, libraries []absLibrarySummary, window time.Duration, now time.Time) ([]BookAnnouncementCandidate, error) {
 	libraryNames := make(map[string]string, len(libraries))
 	candidatesByItemID := make(map[string]BookAnnouncementCandidate)
-	successfulLibraries := 0
-	libraryScanFailed := false
+	var scanErr error
 
 	for _, library := range libraries {
 		library.ID = strings.TrimSpace(library.ID)
@@ -183,16 +245,17 @@ func GetRecentBookAnnouncementCandidates(c *abs.AbsClient, window time.Duration,
 		}
 		libraryNames[library.ID] = strings.TrimSpace(library.Name)
 
-		libraryReadSucceeded := false
-		libraryReadFailed := false
 		for page := 0; page < bookRequestAnnouncementMaxQueryPages; page++ {
 			items, err := getRecentAbsLibraryItemsPage(c, library.ID, bookRequestAnnouncementQueryLimit, page)
 			if err != nil {
 				log.Printf("ABS recent library page read failed: library=%s page=%d err=%s", textfmt.FormatPlainValue(library.ID), page, textfmt.FormatPlainError(err))
-				libraryReadFailed = true
+				// Continue collecting healthy libraries, but never hide an
+				// authorization or format error behind a later transient one.
+				if scanErr == nil || temporaryLibraryFailure(scanErr) {
+					scanErr = err
+				}
 				break
 			}
-			libraryReadSucceeded = true
 			pageReachedWindowEnd := false
 			for _, item := range items {
 				candidate := bookAnnouncementCandidateFromItem(item, libraryNames)
@@ -200,7 +263,10 @@ func GetRecentBookAnnouncementCandidates(c *abs.AbsClient, window time.Duration,
 					continue
 				}
 				if candidate.RecentAt.Before(now.Add(-window)) {
-					pageReachedWindowEnd = true
+					// ABS sorts by addedAt, not by the fallback creation or update time.
+					if !item.AddedAt.IsZero() {
+						pageReachedWindowEnd = true
+					}
 					continue
 				}
 				if existing, ok := candidatesByItemID[candidate.ItemID]; !ok || candidate.RecentAt.After(existing.RecentAt) {
@@ -211,55 +277,17 @@ func GetRecentBookAnnouncementCandidates(c *abs.AbsClient, window time.Duration,
 				break
 			}
 		}
-		if libraryReadSucceeded {
-			successfulLibraries++
-		}
-		if libraryReadFailed {
-			libraryScanFailed = true
-		}
-	}
-
-	// 候选列表要求全量媒体库扫描成功：某个媒体库读取失败可能只是该库暂时不可用，
-	// 但也可能意味着该库正好包含本次求书对应的新书，因此宁可让管理员稍后重试，
-	// 也不要生成一个可能漏掉目标书籍的候选列表。
-	if successfulLibraries == 0 || libraryScanFailed {
-		// 实时扫描失败时，先尝试立即采集一次，再回退到本地事件表。
-		if scanErr := scanAndPersistBookLibraryEvents(now); scanErr != nil {
-			log.Printf("求书入库事件即时采集失败: err=%s", textfmt.FormatPlainError(scanErr))
-		}
-		events, eventErr := loadRecentBookLibraryEvents(bookRequestAnnouncementDisplayLimit)
-		if eventErr == nil {
-			candidates := bookLibraryEventsAsCandidates(events)
-			if len(candidates) > 0 {
-				return candidates, nil
-			}
-		} else {
-			log.Printf("求书入库事件本地回退读取失败: err=%s", textfmt.FormatPlainError(eventErr))
-		}
-		return nil, fmt.Errorf("部分或全部 ABS 媒体库最近入库读取失败，请稍后重试")
 	}
 
 	candidates := make([]BookAnnouncementCandidate, 0, len(candidatesByItemID))
 	for _, candidate := range candidatesByItemID {
 		candidates = append(candidates, candidate)
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].RecentAt.Equal(candidates[j].RecentAt) {
-			return candidates[i].ItemID < candidates[j].ItemID
-		}
-		return candidates[i].RecentAt.After(candidates[j].RecentAt)
-	})
-	if len(candidates) == 0 {
-		// 实时扫描窗口内没有结果时，回退到本地持久化的近期入库事件，
-		// 避免管理员标记已上传稍晚后因 20 分钟窗口已过而找不到候选。
-		events, eventErr := loadRecentBookLibraryEvents(bookRequestAnnouncementDisplayLimit)
-		if eventErr != nil {
-			log.Printf("求书入库事件本地回退读取失败: err=%s", textfmt.FormatPlainError(eventErr))
-		} else {
-			candidates = bookLibraryEventsAsCandidates(events)
-		}
+	sortBookCandidates(candidates)
+	if len(libraryNames) == 0 {
+		return nil, fmt.Errorf("ABS 媒体库缺少有效编号")
 	}
-	return candidates, nil
+	return candidates, scanErr
 }
 
 func getAbsLibraries(c *abs.AbsClient) ([]absLibrarySummary, error) {
@@ -274,12 +302,12 @@ func getAbsLibraries(c *abs.AbsClient) ([]absLibrarySummary, error) {
 	var wrapped struct {
 		Libraries []absLibrarySummary `json:"libraries"`
 	}
-	if err := json.Unmarshal(body, &wrapped); err == nil && len(wrapped.Libraries) > 0 {
+	if err := json.Unmarshal(body, &wrapped); err == nil && wrapped.Libraries != nil {
 		return wrapped.Libraries, nil
 	}
 
 	var direct []absLibrarySummary
-	if err := json.Unmarshal(body, &direct); err == nil {
+	if err := json.Unmarshal(body, &direct); err == nil && direct != nil {
 		return direct, nil
 	}
 
@@ -328,15 +356,17 @@ func parseAbsLibraryItems(body []byte) ([]absLibraryItem, error) {
 			return wrapped.Items, nil
 		case len(wrapped.LibraryItems) > 0:
 			return wrapped.LibraryItems, nil
+		case wrapped.Results != nil || wrapped.Items != nil || wrapped.LibraryItems != nil:
+			return nil, nil
 		}
 	}
 
 	var direct []absLibraryItem
-	if err := json.Unmarshal(body, &direct); err == nil {
+	if err := json.Unmarshal(body, &direct); err == nil && direct != nil {
 		return direct, nil
 	}
 
-	return nil, nil
+	return nil, fmt.Errorf("解析 ABS 媒体库条目失败")
 }
 
 func bookAnnouncementCandidateFromItem(item absLibraryItem, libraryNames map[string]string) BookAnnouncementCandidate {
@@ -578,7 +608,7 @@ func buildBookAnnouncementCandidatePageWithTokenStore(reqID uint, snapshotToken 
 		tgbotapi.NewInlineKeyboardButtonData("\u8df3\u8fc7\u516c\u544a", fmt.Sprintf("br_ann_skip_%d", reqID)),
 	))
 
-	text := fmt.Sprintf("\u2705 \u6c42\u4e66\u5de5\u5355 #%d \u5df2\u5904\u7406\u3002\n\n\u8fd1 20 \u5206\u949f\u5171\u627e\u5230 %d \u672c\u65b0\u4e66\uff0c\u5f53\u524d\u7b2c %d/%d \u9875\u3002\u8bf7\u9009\u62e9\u672c\u5de5\u5355\u5bf9\u5e94\u4e66\u7c4d\u540e\u518d\u9884\u89c8\u53d1\u5e03\u3002", reqID, len(candidates), page+1, totalPages)
+	text := fmt.Sprintf("✅ 求书工单 #%d 已处理。\n\n共找到 %d 本候选书籍，当前第 %d/%d 页。请选择本工单对应书籍后再预览发布。", reqID, len(candidates), page+1, totalPages)
 	return text, tgbotapi.NewInlineKeyboardMarkup(rows...), page, true
 }
 

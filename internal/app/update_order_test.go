@@ -119,3 +119,58 @@ func TestWaitingUserMessagesDoNotOccupyWorkers(t *testing.T) {
 		t.Fatal("message budget leaked", pending)
 	}
 }
+
+func TestCallbackBudgetIncludesBlockedTurns(t *testing.T) {
+	head := reserveUserUpdate(93411)
+	defer head.finish()
+	first := reserveCallback(93411, 2)
+	second := reserveCallback(93412, 2)
+	if first == nil || second == nil {
+		t.Fatal("unexpected rejection")
+	}
+	defer first.finish()
+	defer second.finish()
+	if extra := reserveCallback(93413, 2); extra != nil {
+		extra.finish()
+		t.Fatal("blocked callbacks bypassed limit")
+	}
+	called := false
+	first.whenReady(func() { called = true })
+	if called || !second.isReady() {
+		t.Fatal("unrelated callback blocked or order lost")
+	}
+	head.finish()
+	if !called {
+		t.Fatal("callback not released")
+	}
+}
+
+func TestCallbackQuotaLeavesCapacityForOtherUsers(t *testing.T) {
+	const id = 88321
+	var first *userUpdateTurn
+	for i := 0; i < maxCallbacksPerUser; i++ {
+		turn := reserveCallback(id, 256)
+		if turn == nil {
+			t.Fatal("premature rejection")
+		}
+		defer turn.finish()
+		if i == 0 {
+			first = turn
+		}
+	}
+	if extra := reserveCallback(id, 256); extra != nil {
+		extra.finish()
+		t.Fatal("single-user quota bypassed")
+	}
+	other := reserveCallback(id+1, 256)
+	if other == nil {
+		t.Fatal("another user was blocked")
+	}
+	defer other.finish()
+	first.finish()
+	retry := reserveCallback(id, 256)
+	if retry == nil {
+		t.Fatal("completed callback did not release quota")
+	}
+	retry.finish()
+}

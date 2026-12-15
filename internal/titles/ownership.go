@@ -11,7 +11,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/rankings"
 	"ccoff-abs-bot/internal/realm"
@@ -238,65 +237,6 @@ func TrackMember(chatID int64, name string, userID int64) error {
 			return err
 		}
 		return EnsureMemberInTx(tx, chatID, userID)
-	})
-}
-
-// 默认称号不依赖参与小游戏。新绑定账号、境界变化、解绑和称号失效
-// 都会反映到持久化的期望标签，网络同步仍独立重试。
-func RefreshDefaults() error {
-	return Transaction(func(tx *gorm.DB) error {
-		if config.AppConfig != nil && config.AppConfig.NoticeGroupID < 0 {
-			groupID := config.AppConfig.NoticeGroupID
-			if err := TrackGroupInTx(tx, groupID, ""); err != nil {
-				return err
-			}
-			var users []model.User
-			if err := tx.Select("telegram_id").Where("abs_user_id <> ? AND status <> ? AND telegram_id > 0", "", "unbound").Find(&users).Error; err != nil {
-				return err
-			}
-			for _, u := range users {
-				if err := EnsureMemberInTx(tx, groupID, u.TelegramID); err != nil {
-					return err
-				}
-			}
-		}
-		// 当前官方群中先活动、后来才绑定账号的成员，也应自动获得默认称号。
-		var members []model.TitleMember
-		if err := tx.Where("chat_id = ?", defaultGroupID()).Where("NOT EXISTS (SELECT 1 FROM title_equipments e WHERE e.chat_id = title_members.chat_id AND e.user_id = title_members.user_id)").Find(&members).Error; err != nil {
-			return err
-		}
-		for _, member := range members {
-			if err := EnsureMemberInTx(tx, member.ChatID, member.UserID); err != nil {
-				return err
-			}
-		}
-		var rows []model.TitleEquipment
-		if err := tx.Where("chat_id = ?", defaultGroupID()).Find(&rows).Error; err != nil {
-			return err
-		}
-		for _, e := range rows {
-			key, tag := e.TitleKey, e.DesiredTag
-			d, ok := ByKey(key)
-			if ok && d.Unique {
-				held, err := heldInTx(tx, e.ChatID, e.UserID, d)
-				if err != nil {
-					return err
-				}
-				if held {
-					continue
-				}
-			}
-			key = RealmKey
-			var err error
-			tag, _, err = RealmTitleInTx(tx, e.UserID)
-			if err != nil {
-				return err
-			}
-			if err := setDesiredInTx(tx, e.ChatID, e.UserID, key, tag, false); err != nil {
-				return err
-			}
-		}
-		return nil
 	})
 }
 

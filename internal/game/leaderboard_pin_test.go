@@ -33,6 +33,14 @@ func setupLeaderboardPinTest(t *testing.T, rejectedEndpoint string) (*tgbotapi.B
 		mu.Lock()
 		calls = append(calls, endpoint)
 		mu.Unlock()
+		if endpoint == "sendMessage" && rejectedEndpoint == "wrong_chat" {
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":42,"chat":{"id":-999,"type":"supergroup"}}}`)
+			return
+		}
+		if endpoint == "unpinChatMessage" && rejectedEndpoint == "no_rights" {
+			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: not enough rights to manage pinned messages"}`)
+			return
+		}
 		if endpoint == rejectedEndpoint {
 			fmt.Fprint(w, `{"ok":false,"error_code":403,"description":"Forbidden: pin permission denied"}`)
 			return
@@ -108,6 +116,9 @@ func TestLeaderboardStateWriteFailurePreservesPreviousPin(t *testing.T) {
 
 func TestLeaderboardPinsReplacementBeforeRemovingPreviousPin(t *testing.T) {
 	bot, calls := setupLeaderboardPinTest(t, "")
+	if err := storage.SavePinnedMessageID("pinned_leaderboard_daily", -100, 41); err != nil {
+		t.Fatal(err)
+	}
 	if err := sendAndManageLeaderboardPinSync(bot, -100, "新榜单", "daily"); err != nil {
 		t.Fatal(err)
 	}
@@ -117,5 +128,37 @@ func TestLeaderboardPinsReplacementBeforeRemovingPreviousPin(t *testing.T) {
 	state, err := storage.GetSystemConfigStringChecked("pinned_leaderboard_daily")
 	if err != nil || state != "42" {
 		t.Fatalf("new pin was not recorded: %q %v", state, err)
+	}
+}
+
+func TestLeaderboardPinChatIsolation(t *testing.T) {
+	for _, mode := range []string{"legacy", "other_chat", "wrong_chat", "no_rights"} {
+		t.Run(mode, func(t *testing.T) {
+			bot, calls := setupLeaderboardPinTest(t, mode)
+			if mode != "legacy" {
+				group := "-100"
+				if mode == "other_chat" {
+					group = "-999"
+				}
+				if err := storage.SetSystemConfigStringChecked("pinned_leaderboard_daily:"+group, "41"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := sendAndManageLeaderboardPinSync(bot, -100, "新榜单", "daily")
+			switch mode {
+			case "wrong_chat":
+				if err == nil || len(calls()) != 1 {
+					t.Fatal("unexpected receipt used for pin", calls())
+				}
+			case "no_rights":
+				if err == nil {
+					t.Fatal("permission failure reported as success")
+				}
+			default:
+				if err != nil || !reflect.DeepEqual(calls(), []string{"sendMessage", "pinChatMessage"}) {
+					t.Fatal("unverified old pin removed", calls(), err)
+				}
+			}
+		})
 	}
 }

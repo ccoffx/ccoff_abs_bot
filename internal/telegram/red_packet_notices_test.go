@@ -89,8 +89,9 @@ func TestRedPacketNoticeRecoveryAndLifecycle(t *testing.T) {
 }
 
 func TestRedPacketNoticeRegistrationFailureCompensation(t *testing.T) {
-	for _, target := range []string{"red_packets", "auto_delete_msgs"} {
-		t.Run(target, func(t *testing.T) {
+	for _, mode := range []string{"red_packets", "auto_delete_msgs", "ignore_red_packets", "ignore_auto_delete_msgs"} {
+		t.Run(mode, func(t *testing.T) {
+			target := strings.TrimPrefix(mode, "ignore_")
 			db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "failure.db")), &gorm.Config{})
 			if err != nil {
 				t.Fatal(err)
@@ -117,7 +118,11 @@ func TestRedPacketNoticeRegistrationFailureCompensation(t *testing.T) {
 				operation = "INSERT"
 				condition = ""
 			}
-			if err := db.Exec(fmt.Sprintf("CREATE TRIGGER reject_registration BEFORE %s ON %s%s BEGIN SELECT RAISE(ABORT, 'registration failed'); END", operation, target, condition)).Error; err != nil {
+			failure := "RAISE(ABORT, 'registration failed')"
+			if mode != target {
+				failure = "RAISE(IGNORE)"
+			}
+			if err := db.Exec(fmt.Sprintf("CREATE TRIGGER reject_registration BEFORE %s ON %s%s BEGIN SELECT %s; END", operation, target, condition, failure)).Error; err != nil {
 				t.Fatal(err)
 			}
 			sends, deletes, rejectDelete := 0, 0, true
@@ -497,6 +502,12 @@ func TestFailedAnnouncementDeletionPreservesPublication(t *testing.T) {
 }
 
 func TestDefiniteRejectionRecoveryRetriesDatabaseFailure(t *testing.T) {
+	for _, failure := range []string{"RAISE(ABORT, 'database locked')", "RAISE(IGNORE)"} {
+		t.Run(failure, func(t *testing.T) { checkDefiniteRejectionRecovery(t, failure) })
+	}
+}
+
+func checkDefiniteRejectionRecovery(t *testing.T, failure string) {
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "rejection.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +528,7 @@ func TestDefiniteRejectionRecoveryRetriesDatabaseFailure(t *testing.T) {
 	if err := db.Create(&packet).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`CREATE TRIGGER reject_result BEFORE UPDATE ON red_packets WHEN NEW.notice_send_state IN ('rejected', 'rate_limited') BEGIN SELECT RAISE(ABORT, 'database locked'); END`).Error; err != nil {
+	if err := db.Exec(`CREATE TRIGGER reject_result BEFORE UPDATE ON red_packets WHEN NEW.notice_send_state IN ('rejected', 'rate_limited') BEGIN SELECT ` + failure + `; END`).Error; err != nil {
 		t.Fatal(err)
 	}
 	sends := 0
@@ -762,6 +773,10 @@ func TestNoticeRetryPolicyIsPersistedAndHonorsFloodWait(t *testing.T) {
 				t.Fatal("premature or permanent-error retry")
 			}
 			if tc.code == 429 {
+				// Persist the same instant in another zone, as after a database move.
+				if err := db.Model(&packet).Update("notice_retry_at", packet.NoticeRetryAt.In(time.FixedZone("west", -12*3600))).Error; err != nil {
+					t.Fatal(err)
+				}
 				// A different packet and destination must also respect the bot's flood wait.
 				if err := db.Create(&model.RedPacket{ID: "HB-other", NoticeChatID: -200, LeftCount: 3, LeftPoints: 30}).Error; err != nil {
 					t.Fatal(err)
@@ -772,7 +787,7 @@ func TestNoticeRetryPolicyIsPersistedAndHonorsFloodWait(t *testing.T) {
 				}
 			}
 			if tc.delay > 0 {
-				if err := db.Model(&packet).Update("notice_retry_at", time.Now().Add(-time.Second)).Error; err != nil {
+				if err := db.Model(&packet).Update("notice_retry_at", time.Now().Add(-time.Second).In(time.FixedZone("east", 12*3600))).Error; err != nil {
 					t.Fatal(err)
 				}
 				SyncRedPacketNotices(bot, 0)

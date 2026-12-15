@@ -19,6 +19,7 @@ import (
 	"ccoff-abs-bot/internal/account"
 	"ccoff-abs-bot/internal/activity"
 	"ccoff-abs-bot/internal/announcements"
+	"ccoff-abs-bot/internal/backup"
 	"ccoff-abs-bot/internal/books"
 	"ccoff-abs-bot/internal/buildinfo"
 	"ccoff-abs-bot/internal/config"
@@ -234,6 +235,19 @@ func run(loadConfig func()) {
 		go joinVerification.Run(context.Background())
 	}
 
+	inbox, err := newMemberInbox(fmt.Sprintf("%s.members-%d", config.AppConfig.DbURL, bot.Self.ID), persistMemberUpdate)
+	if err != nil {
+		log.Fatalf("成员事件队列不可读: %v", err)
+	}
+	if !config.AppConfig.IsTest() {
+		db, err := storage.DB.DB()
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := backup.RestoreMemberEvents(db, bot.Self.ID, inbox.spool); err != nil {
+			log.Fatalf("恢复成员事件失败: %v", err)
+		}
+	}
 	// 正式启动后台核心任务（生命周期巡检与加密备份）
 	startBackgroundJobs(bot)
 
@@ -260,10 +274,11 @@ func run(loadConfig func()) {
 		go botWorker(bot, jobs)
 	}
 
-	pollTelegramUpdates(bot, jobs)
+	pollTelegramUpdates(bot, jobs, inbox)
 }
 
-func pollTelegramUpdates(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob) {
+func pollTelegramUpdates(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob, inbox *memberInbox) {
+	go inbox.run(bot)
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = telegram.TelegramLongPollTimeout
 	u.AllowedUpdates = []string{"message", "callback_query", "chat_member"}
@@ -297,40 +312,38 @@ func pollTelegramUpdates(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob) {
 		log.Printf("📥 收到 Telegram updates: count=%d first=%d last=%d queue=%d/%d", len(updates), firstID, lastID, len(jobs), cap(jobs))
 
 		for _, update := range updates {
+			dispatchWithMemberSink(bot, jobs, update, inbox.accept)
 			if update.UpdateID >= u.Offset {
 				u.Offset = update.UpdateID + 1
 			}
-			dispatchTelegramUpdate(bot, jobs, update)
 		}
 	}
 }
 
 func dispatchTelegramUpdate(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob, update tgbotapi.Update) {
+	// Direct dispatch is used without a long-poll inbox by local callers.
+	dispatchWithMemberSink(bot, jobs, update, persistMemberUpdate)
+}
+
+func dispatchWithMemberSink(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob, update tgbotapi.Update, saveMember func(tgbotapi.Update) error) {
 	if !testUpdateAllowed(update) {
 		return
 	}
 	if update.ChatMember != nil {
-		// 事件一旦被后续 getUpdates 确认就不会再次投递。这里只确保
-		// 独立事件队列已持久化，佩戴表的处理与重试交给后台。
+		// Never advance the poll offset if neither durable destination is writable.
+		var lastAlert time.Time
 		for {
-			if err := titles.HandleMemberUpdate(update.ChatMember); err == nil {
-				break
+			if err := saveMember(update); err == nil {
+				return
 			} else {
-				log.Printf("⚠️ 更新成员身份后的称号同步任务持久化失败，将重试: %s", textfmt.FormatPlainError(err))
+				log.Printf("无法暂存成员事件: %v", err)
+			}
+			if bot != nil && time.Since(lastAlert) >= time.Hour {
+				lastAlert = time.Now()
+				telegram.NotifySuperAdminsPlain(bot, "成员事件无法写入数据库或本地暂存目录，已暂停确认更新并自动重试。请检查数据卷空间和写入权限。")
 			}
 			time.Sleep(telegram.TelegramPollRetryDelay)
 		}
-	}
-	if joinVerification != nil && update.ChatMember != nil {
-		for {
-			if err := joinVerification.Enqueue(update); err == nil {
-				break
-			} else {
-				log.Printf("入群验证事件持久化失败，将重试: %s", textfmt.FormatPlainError(err))
-			}
-			time.Sleep(telegram.TelegramPollRetryDelay)
-		}
-		return
 	}
 	if update.Message != nil {
 		if joinVerification != nil {
@@ -365,113 +378,113 @@ func dispatchTelegramUpdate(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob
 	}
 
 	if update.CallbackQuery != nil && update.CallbackQuery.From != nil {
-		turn := reserveUserUpdate(update.CallbackQuery.From.ID)
-		go func(cb *tgbotapi.CallbackQuery) {
-			defer turn.finish()
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("⚠️ 处理 callback 时发生 panic，已恢复: user=%d data=%s panic=%s\nstack:\n%s",
-						cb.From.ID, textfmt.FormatPlainValue(cb.Data), textfmt.FormatPlainValue(r), string(debug.Stack()))
-				}
-			}()
-			defer logCallbackHandlingDuration(cb, time.Now())
-			books.StartDelayedCallbackAck(bot, cb.ID)
-			turn.wait()
-			unlock := telegram.LockUser(cb.From.ID)
-			defer unlock()
-			// Every private feature can replace the active wizard, including
-			// callbacks handled before the ordinary menus below.
-			opensBookRequestPrice := cb.Data == bookRequestPriceMenuCallback
-			if !opensBookRequestPrice && cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.IsPrivate() && cb.Message.Chat.ID == cb.From.ID && !strings.HasPrefix(cb.Data, groupAdminPrefix) {
-				clearGroupAdminSession(cb.From.ID)
-			}
-			if strings.HasPrefix(cb.Data, joinverify.CallbackPrefix) {
-				if joinVerification == nil {
-					telegram.AnswerCallback(bot, cb.ID, "入群验证当前未启用。")
-				} else {
-					telegram.AnswerCallback(bot, cb.ID, joinVerification.Callback(cb))
-				}
-				return
-			}
-			if joinVerification != nil {
-				if ok, hint := joinVerification.Check(cb.From.ID); !ok {
-					telegram.AnswerCallback(bot, cb.ID, hint)
-					if cb.Message != nil && cb.Message.Chat != nil {
-						sendJoinVerificationAccessMessage(bot, cb.Message.Chat.ID, cb.From.ID, hint)
-					}
-					return
-				}
-			}
-			// 官方群成员门禁与消息路径（interactive.go）保持一致：
-			// 防止已退群用户继续通过历史面板上的按钮触发功能。
-			if config.AppConfig != nil && config.AppConfig.NoticeGroupID != 0 && !telegram.IsUserInGroupFresh(bot, cb.From.ID, config.AppConfig.NoticeGroupID) {
-				ack := tgbotapi.NewCallback(cb.ID, "⚠️ 访问受限：请先加入官方交流群再使用本功能。")
-				ack.ShowAlert = true
-				if _, err := bot.Request(ack); err != nil && !telegram.IsOldTelegramCallbackError(err) {
-					log.Printf("⚠️ 拒绝非群成员 callback 应答失败: user=%d err=%s", cb.From.ID, textfmt.FormatTelegramSendError(err))
-				}
-				return
-			}
-			if opensBookRequestPrice {
-				handleAdminMenuCallback(bot, cb)
-				return
-			}
-			isOwnPrivateChat := cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.IsPrivate() && cb.Message.Chat.ID == cb.From.ID
-			if isOwnPrivateChat && !strings.HasPrefix(cb.Data, "garden:") {
-				game.LeaveGardenSellFlow(cb.From.ID)
-				game.LeaveGardenOpenFlow(cb.From.ID)
-			}
-			if market.HandleSpiritFireListingCallback(bot, cb) {
-				if isOwnPrivateChat {
-					game.LeaveSpiritFireLoadout(cb.From.ID)
-				}
-				return
-			}
-			if isOwnPrivateChat {
-				market.LeaveSpiritFireListing(cb.From.ID)
-				if !strings.HasPrefix(cb.Data, "sf:draft:") {
-					game.LeaveSpiritFireLoadout(cb.From.ID)
-				}
-			}
-			if game.HandleSpiritFireCallback(bot, cb) {
-				return
-			}
-			if activity.HandleLotteryEntryCallback(bot, cb) {
-				return
-			}
-			if game.HandleBreakthroughGuardCallback(bot, cb) {
-				return
-			}
-			if activity.HandleTreasureHuntCallback(bot, cb) {
-				return
-			}
-			if activity.HandleTribulationCallback(bot, cb) || titles.HandleCallback(bot, cb) {
-				return
-			}
-			if game.HandleGardenCallback(bot, cb) {
-				return
-			}
-			if game.HandleSectMemberPageCallback(bot, cb) {
-				return
-			}
-			if account.HandleWealthLeaderboardCallback(bot, cb) {
-				return
-			}
-			if handleMenuCallback(bot, cb) {
-				return
-			}
-			if handleGroupReplyCallback(bot, cb) {
-				return
-			}
-			if handleGroupAdminCallback(bot, cb) {
-				return
-			}
-			if handleAdminMenuCallback(bot, cb) {
-				return
-			}
-			books.HandleBookRequestCallback(bot, cb)
-		}(update.CallbackQuery)
+		enqueueCallback(bot, update.CallbackQuery, update.UpdateID)
 	}
+}
+
+func handleQueuedCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, turn *userUpdateTurn, queuedAt time.Time, updateID int) {
+	defer turn.finish()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("⚠️ 处理 callback 时发生 panic，已恢复: user=%d data=%s panic=%s\nstack:\n%s",
+				cb.From.ID, textfmt.FormatPlainValue(cb.Data), textfmt.FormatPlainValue(r), string(debug.Stack()))
+		}
+	}()
+	defer logCallbackHandlingDuration(cb, queuedAt)
+	metrics.RecordQueueWait(time.Since(queuedAt))
+	unlock := telegram.LockUser(cb.From.ID)
+	defer unlock()
+	// Every private feature can replace the active wizard, including
+	// callbacks handled before the ordinary menus below.
+	opensBookRequestPrice := cb.Data == bookRequestPriceMenuCallback
+	if !opensBookRequestPrice && cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.IsPrivate() && cb.Message.Chat.ID == cb.From.ID && !strings.HasPrefix(cb.Data, groupAdminPrefix) {
+		clearGroupAdminSession(cb.From.ID)
+	}
+	if strings.HasPrefix(cb.Data, joinverify.CallbackPrefix) {
+		if joinVerification == nil {
+			telegram.AnswerCallback(bot, cb.ID, "入群验证当前未启用。")
+		} else {
+			telegram.AnswerCallback(bot, cb.ID, joinVerification.CallbackWithUpdateID(cb, updateID))
+		}
+		return
+	}
+	if joinVerification != nil {
+		if ok, hint := joinVerification.Check(cb.From.ID); !ok {
+			telegram.AnswerCallback(bot, cb.ID, hint)
+			if cb.Message != nil && cb.Message.Chat != nil {
+				sendJoinVerificationAccessMessage(bot, cb.Message.Chat.ID, cb.From.ID, hint)
+			}
+			return
+		}
+	}
+	// 官方群成员门禁与消息路径（interactive.go）保持一致：
+	// 防止已退群用户继续通过历史面板上的按钮触发功能。
+	if config.AppConfig != nil && config.AppConfig.NoticeGroupID != 0 && !telegram.IsUserInGroupFresh(bot, cb.From.ID, config.AppConfig.NoticeGroupID) {
+		ack := tgbotapi.NewCallback(cb.ID, "⚠️ 访问受限：请先加入官方交流群再使用本功能。")
+		ack.ShowAlert = true
+		if _, err := bot.Request(ack); err != nil && !telegram.IsOldTelegramCallbackError(err) {
+			log.Printf("⚠️ 拒绝非群成员 callback 应答失败: user=%d err=%s", cb.From.ID, textfmt.FormatTelegramSendError(err))
+		}
+		return
+	}
+	if opensBookRequestPrice {
+		handleAdminMenuCallback(bot, cb)
+		return
+	}
+	isOwnPrivateChat := cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.IsPrivate() && cb.Message.Chat.ID == cb.From.ID
+	if isOwnPrivateChat && !strings.HasPrefix(cb.Data, "garden:") {
+		game.LeaveGardenSellFlow(cb.From.ID)
+		game.LeaveGardenOpenFlow(cb.From.ID)
+	}
+	if market.HandleSpiritFireListingCallback(bot, cb) {
+		if isOwnPrivateChat {
+			game.LeaveSpiritFireLoadout(cb.From.ID)
+		}
+		return
+	}
+	if isOwnPrivateChat {
+		market.LeaveSpiritFireListing(cb.From.ID)
+		if !strings.HasPrefix(cb.Data, "sf:draft:") {
+			game.LeaveSpiritFireLoadout(cb.From.ID)
+		}
+	}
+	if game.HandleSpiritFireCallback(bot, cb) {
+		return
+	}
+	if activity.HandleLotteryEntryCallback(bot, cb) {
+		return
+	}
+	if game.HandleBreakthroughGuardCallback(bot, cb) {
+		return
+	}
+	if activity.HandleTreasureHuntCallback(bot, cb) {
+		return
+	}
+	if activity.HandleTribulationCallback(bot, cb) || titles.HandleCallback(bot, cb) {
+		return
+	}
+	if game.HandleGardenCallback(bot, cb) {
+		return
+	}
+	if game.HandleSectMemberPageCallback(bot, cb) {
+		return
+	}
+	if account.HandleWealthLeaderboardCallback(bot, cb) {
+		return
+	}
+	if handleMenuCallback(bot, cb) {
+		return
+	}
+	if handleGroupReplyCallback(bot, cb) {
+		return
+	}
+	if handleGroupAdminCallback(bot, cb) {
+		return
+	}
+	if handleAdminMenuCallback(bot, cb) {
+		return
+	}
+	books.HandleBookRequestCallback(bot, cb)
 }
 
 func sendJoinVerificationAccessMessage(bot *tgbotapi.BotAPI, chatID, userID int64, hint string) {
@@ -652,6 +665,9 @@ func botWorker(bot *tgbotapi.BotAPI, jobs <-chan telegramMessageJob) {
 				}
 			}()
 
+			if !job.enqueuedAt.IsZero() {
+				metrics.RecordQueueWait(time.Since(job.enqueuedAt))
+			}
 			msg := job.msg
 			if msg == nil {
 				return

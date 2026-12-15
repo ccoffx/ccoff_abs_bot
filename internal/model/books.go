@@ -133,10 +133,11 @@ type BookRequest struct {
 
 	CompletedAt *time.Time
 
-	CostPaid     int        `gorm:"not null;default:0"`
-	RefundedAt   *time.Time `gorm:"index"`
-	RemindCount  int        `gorm:"not null;default:0"`
-	LastRemindAt *time.Time
+	CostPaid      int        `gorm:"not null;default:0"`
+	RefundedAt    *time.Time `gorm:"index"`
+	RemindRetryAt *time.Time
+	RemindCount   int `gorm:"not null;default:0"`
+	LastRemindAt  *time.Time
 }
 
 func (BookRequest) TableName() string {

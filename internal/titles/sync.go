@@ -182,10 +182,18 @@ func StartScheduler(bot *tgbotapi.BotAPI) {
 		if rankErr != nil {
 			log.Printf("⚠️ 刷新榜首称号失败: %s", textfmt.FormatPlainError(rankErr))
 		}
-		if err := RefreshDefaults(); err != nil {
-			log.Printf("⚠️ 刷新默认境界称号失败: %s", textfmt.FormatPlainError(err))
-		} else if rankErr == nil {
+		if rankErr == nil {
 			lastRefresh = now
+		}
+	})
+	var reconciled time.Time
+	startTitleTask("境界", func() {
+		now := time.Now()
+		full := now.Sub(reconciled) >= time.Hour
+		if err := refreshChangedDefaults(full); err != nil {
+			log.Printf("⚠️ 刷新默认境界称号失败: %s", textfmt.FormatPlainError(err))
+		} else if full {
+			reconciled = now
 		}
 	})
 	startTitleTask("标签", func() { SyncTags(bot, time.Now()) })

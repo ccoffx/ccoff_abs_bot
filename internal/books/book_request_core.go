@@ -169,10 +169,11 @@ func MarkBookRequestUserReplied(db *gorm.DB, req model.BookRequest, actorName st
 			Where("id = ? AND user_id = ? AND status = ? AND last_action_at = ? AND assignee_id = ? AND user_note = ?",
 				req.ID, req.UserID, BookRequestStatusNeedInfo, req.LastActionAt, req.AssigneeID, req.UserNote).
 			Updates(map[string]interface{}{
-				"status":         bookRequestStatusClaimed,
-				"user_note":      newNote,
-				"last_action_at": &now,
-				"remind_count":   0,
+				"status":          bookRequestStatusClaimed,
+				"user_note":       newNote,
+				"last_action_at":  &now,
+				"remind_count":    0,
+				"remind_retry_at": nil,
 			})
 		if res.Error != nil {
 			return fmt.Errorf("book request user reply update failed: %s", textfmt.FormatPlainError(res.Error))

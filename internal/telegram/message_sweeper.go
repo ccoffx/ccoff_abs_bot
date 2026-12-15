@@ -38,7 +38,7 @@ func StartMessageSweeper(bot *tgbotapi.BotAPI) {
 			SyncRedPacketNotices(bot, defaultChatID)
 
 			var msgs []model.AutoDeleteMsg
-			if err := storage.DB.Where("delete_at <= ?", time.Now()).Find(&msgs).Error; err != nil {
+			if err := storage.DB.Where("julianday(delete_at) <= julianday(?)", time.Now()).Find(&msgs).Error; err != nil {
 				log.Printf("⚠️ 自动删消息队列读取失败: err=%s", textfmt.FormatPlainError(err))
 				continue
 			}

@@ -277,6 +277,10 @@ func savedListeningAbuseDays(userID int64, absUserID string, dayKey, previousKey
 		Find(&stats).Error; err != nil {
 		return nil, err
 	}
+	return validateAbuseDays(stats)
+}
+
+func validateAbuseDays(stats []model.DailyListeningStat) (map[string]float64, error) {
 	days := make(map[string]float64, len(stats))
 	for _, stat := range stats {
 		if stat.OfficialPolicy && !stat.Archived {
@@ -311,73 +315,76 @@ func scanListeningAbuseForDay(bot *tgbotapi.BotAPI, dayKey string, now time.Time
 	freezes := 0
 	skipped := 0
 	pending := 0
-	for _, u := range users {
-		if storage.IsSuperAdminUser(u) || u.IsSuspended || storage.IsUserExpiredAt(u, now) {
-			skipped++
-			continue
-		}
-
-		// A retry must not repeat successful warnings/freezes. These records
-		// survive restarts and are written atomically with their audits.
-		var processed int64
-		if err := storage.DB.Model(&model.ListeningAbuseRecord{}).
-			Where("user_id = ? AND day_key = ? AND action IN ?", u.TelegramID, dayKey,
-				[]string{storage.ListeningAbuseActionWarning, storage.ListeningAbuseActionFreeze}).
-			Count(&processed).Error; err != nil {
-			log.Printf("listening abuse processed record read failed: user=%d day=%s err=%s", u.TelegramID, textfmt.FormatPlainValue(dayKey), textfmt.FormatPlainError(err))
-			pending++
-			skipped++
-			continue
-		}
-		if processed > 0 {
-			continue
-		}
-
-		days, err := savedListeningAbuseDays(u.TelegramID, u.AbsUserID, dayKey, previousKey)
+	for len(users) > 0 {
+		n := min(len(users), 300)
+		batch := users[:n]
+		users = users[n:]
+		evidence, err := loadAbuseEvidence(storage.DB, batch, dayKey, previousKey)
 		if err != nil {
-			log.Printf("listening abuse saved report read failed: user=%d day=%s err=%s", u.TelegramID, textfmt.FormatPlainValue(dayKey), textfmt.FormatPlainError(err))
-			pending++
-			skipped++
-			continue
+			return warnings, freezes, skipped, fmt.Errorf("listening abuse evidence: %w", err)
 		}
-		// No saved report means no basis for a penalty. A missing previous
-		// day can never establish two consecutive over-limit reports.
-		if _, exists := days[dayKey]; !exists {
-			skipped++
-			continue
-		}
-		rawHours := abs.PositiveListeningSeconds(days[dayKey]) / 3600
-		if !listeningAbuseShouldWarn(rawHours) {
-			continue
-		}
-		previousRawHours := abs.PositiveListeningSeconds(days[previousKey]) / 3600
-		if listeningAbuseShouldFreeze(rawHours, previousRawHours) {
-			started, err := startListeningAbuseFreeze(bot, u, dayKey, previousKey, rawHours, previousRawHours, now)
-			if err != nil {
-				pending++
-				log.Printf("listening abuse freeze failed: user=%d day=%s err=%s", u.TelegramID, textfmt.FormatPlainValue(dayKey), textfmt.FormatPlainError(err))
-				writeListeningAbuseFailureAudit(bot, "LISTENING_ABUSE_FREEZE_FAILED", u.TelegramID, "播放异常自动冻结失败",
-					fmt.Sprintf("failed to freeze abnormal listening user; day=%s raw_hours=%.2f previous_day=%s previous_raw_hours=%.2f error=%s",
-						textfmt.FormatPlainValue(dayKey), rawHours, textfmt.FormatPlainValue(previousKey), previousRawHours, textfmt.FormatPlainError(err)))
+		for _, u := range batch {
+			if storage.IsSuperAdminUser(u) || u.IsSuspended || storage.IsUserExpiredAt(u, now) {
+				skipped++
 				continue
 			}
-			if started {
-				freezes++
+			e := evidence[u.TelegramID]
+			if e.processed {
+				continue
 			}
-			continue
+			days, err := validateAbuseDays(e.stats)
+			if e.pending {
+				err = fmt.Errorf("LISTENING_ABUSE_DAY_CLOSE_PENDING")
+			}
+			// Only candidates need a fresh binding and report read before the mutation.
+			if err == nil && listeningAbuseShouldWarn(abs.PositiveListeningSeconds(days[dayKey])/3600) {
+				days, err = savedListeningAbuseDays(u.TelegramID, u.AbsUserID, dayKey, previousKey)
+			}
+			if err != nil {
+				log.Printf("listening abuse saved report read failed: user=%d day=%s err=%s", u.TelegramID, textfmt.FormatPlainValue(dayKey), textfmt.FormatPlainError(err))
+				pending++
+				skipped++
+				continue
+			}
+			// No saved report means no basis for a penalty. A missing previous
+			// day can never establish two consecutive over-limit reports.
+			if _, exists := days[dayKey]; !exists {
+				skipped++
+				continue
+			}
+			rawHours := abs.PositiveListeningSeconds(days[dayKey]) / 3600
+			if !listeningAbuseShouldWarn(rawHours) {
+				continue
+			}
+			previousRawHours := abs.PositiveListeningSeconds(days[previousKey]) / 3600
+			if listeningAbuseShouldFreeze(rawHours, previousRawHours) {
+				started, err := startListeningAbuseFreeze(bot, u, dayKey, previousKey, rawHours, previousRawHours, now)
+				if err != nil {
+					pending++
+					log.Printf("listening abuse freeze failed: user=%d day=%s err=%s", u.TelegramID, textfmt.FormatPlainValue(dayKey), textfmt.FormatPlainError(err))
+					writeListeningAbuseFailureAudit(bot, "LISTENING_ABUSE_FREEZE_FAILED", u.TelegramID, "播放异常自动冻结失败",
+						fmt.Sprintf("failed to freeze abnormal listening user; day=%s raw_hours=%.2f previous_day=%s previous_raw_hours=%.2f error=%s",
+							textfmt.FormatPlainValue(dayKey), rawHours, textfmt.FormatPlainValue(previousKey), previousRawHours, textfmt.FormatPlainError(err)))
+					continue
+				}
+				if started {
+					freezes++
+				}
+				continue
+			}
+
+			warned, err := createListeningAbuseWarning(bot, u, dayKey, rawHours, now)
+			if err != nil {
+				pending++
+				log.Printf("listening abuse warning failed: user=%d day=%s err=%s", u.TelegramID, textfmt.FormatPlainValue(dayKey), textfmt.FormatPlainError(err))
+				continue
+			}
+			if warned {
+				warnings++
+			}
 		}
 
-		warned, err := createListeningAbuseWarning(bot, u, dayKey, rawHours, now)
-		if err != nil {
-			pending++
-			log.Printf("listening abuse warning failed: user=%d day=%s err=%s", u.TelegramID, textfmt.FormatPlainValue(dayKey), textfmt.FormatPlainError(err))
-			continue
-		}
-		if warned {
-			warnings++
-		}
 	}
-
 	if pending > 0 {
 		return warnings, freezes, skipped, fmt.Errorf("LISTENING_ABUSE_SCAN_PENDING: %d users require retry", pending)
 	}
@@ -401,6 +408,12 @@ func createListeningAbuseRecordInTx(tx *gorm.DB, record *model.ListeningAbuseRec
 }
 
 func createListeningAbuseWarning(bot *tgbotapi.BotAPI, u model.User, dayKey string, rawHours float64, now time.Time) (bool, error) {
+	release, reserveErr := lifecycle.ReserveScheduledAccount(u.TelegramID)
+	if reserveErr != nil {
+		return false, reserveErr
+	}
+	defer release()
+
 	record := model.ListeningAbuseRecord{
 		UserID:    u.TelegramID,
 		AbsUserID: u.AbsUserID,
@@ -450,6 +463,12 @@ func createListeningAbuseWarning(bot *tgbotapi.BotAPI, u model.User, dayKey stri
 }
 
 func startListeningAbuseFreeze(bot *tgbotapi.BotAPI, u model.User, dayKey string, previousDayKey string, rawHours float64, previousRawHours float64, now time.Time) (bool, error) {
+	release, reserveErr := lifecycle.ReserveScheduledAccount(u.TelegramID)
+	if reserveErr != nil {
+		return false, reserveErr
+	}
+	defer release()
+
 	freezeEnd := now.Add(time.Duration(storage.ListeningAbuseFreezeHours) * time.Hour)
 	record := model.ListeningAbuseRecord{
 		UserID:           u.TelegramID,

@@ -217,15 +217,19 @@ func RebindLocalUserWithAudit(actorID int64, targetID uint, expectedAbsUserID st
 				}
 				nicknameChanged = nicknameChanged || wallet.NicknameChanged
 				nicknameVersion = max(nicknameVersion, wallet.NicknameVersion)
-				if err := tx.Model(&target).Update("points", gorm.Expr("points + ?", wallet.Points)).Error; err != nil {
+				merged, err := storage.CheckedPointSum(target.Points, wallet.Points)
+				if err != nil {
+					return err
+				}
+				if err := requireRebindWrite(tx.Model(&target).Update("points", merged)); err != nil {
 					return err
 				}
 				if wallet.LastSignAt != nil && (target.LastSignAt == nil || wallet.LastSignAt.After(*target.LastSignAt)) {
-					if err := tx.Model(&target).Update("last_sign_at", wallet.LastSignAt).Error; err != nil {
+					if err := requireRebindWrite(tx.Model(&target).Update("last_sign_at", wallet.LastSignAt)); err != nil {
 						return err
 					}
 				}
-				if err := tx.Unscoped().Delete(&wallet).Error; err != nil {
+				if err := requireRebindWrite(tx.Unscoped().Delete(&wallet)); err != nil {
 					return err
 				}
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {

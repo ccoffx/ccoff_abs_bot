@@ -133,7 +133,7 @@ func Backup(database, output, key string) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec("VACUUM INTO ?", plainPath)
+	err = backup.Snapshot(db, database, plainPath)
 	db.Close()
 	if err != nil {
 		return err

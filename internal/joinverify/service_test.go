@@ -1419,3 +1419,1261 @@ func TestReusableEntryPreservesPendingUnban(t *testing.T) {
 		t.Fatal("pending unban did not settle")
 	}
 }
+
+func TestInvalidStatusDoesNotEndVerification(t *testing.T) {
+	s, f, now := fixture(t)
+	enqueue(t, s, event(1, -100, 1, 1, "left", "member", *now))
+	s.Sweep()
+	before := record(t, s, 1)
+	for i, status := range []string{" ", "unknown"} {
+		enqueue(t, s, event(2+i, -100, 1, 1, "restricted", status, *now))
+		s.Sweep()
+		after := record(t, s, 1)
+		if after.State != "pending" || after.Round != before.Round || !after.Deadline.Equal(before.Deadline) || f.group[1].Status != "restricted" {
+			t.Fatalf("status %q changed verification to %q", status, after.State)
+		}
+	}
+	enqueue(t, s, event(4, -100, 1, 1, "restricted", "left", *now))
+	s.Sweep()
+	if r := record(t, s, 1); r.State != "left" {
+		t.Fatal(r.State)
+	}
+}
+
+func TestDamagedEventRecovery(t *testing.T) {
+	for _, mode := range []string{"pending", "quarantined", "legacy_done"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			row := model.JoinVerificationEvent{UpdateID: 42, Payload: "{", CreatedAt: now.Add(-49 * time.Hour), Done: mode == "legacy_done"}
+			if err := s.db.Create(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			read := func() model.JoinVerificationEvent {
+				t.Helper()
+				var got model.JoinVerificationEvent
+				if err := s.db.First(&got, 42).Error; err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			if mode != "pending" {
+				s.Sweep()
+				*now = now.Add(72 * time.Hour)
+				s.Sweep()
+				if got := read(); got.Payload != "{" {
+					t.Fatal("original lost")
+				}
+			}
+			valid := event(42, -100, 1, 1, "left", "member", *now)
+			enqueue(t, s, valid)
+			if got := read(); got.Done || got.Payload == "{" {
+				t.Fatal("repair was discarded")
+			}
+			s.Sweep()
+			if !read().Done || f.group[1].Status != "restricted" {
+				t.Fatal("repair not applied")
+			}
+			enqueue(t, s, valid)
+			if !read().Done {
+				t.Fatal("duplicate re-opened completed event")
+			}
+			s.Sweep()
+			if f.calls["restrictChatMember"] != 1 {
+				t.Fatal("duplicate restriction")
+			}
+		})
+	}
+}
+
+func TestEventUpgradeAndConcurrentRepair(t *testing.T) {
+	s, f, now := fixture(t)
+	// Simulate a database created before the two nullable columns existed.
+	if err := s.db.Migrator().DropTable(&model.JoinVerificationEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Exec("CREATE TABLE join_verification_events (update_id integer PRIMARY KEY, done numeric, payload text, created_at datetime)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Exec("INSERT INTO join_verification_events VALUES(?,?,?,?)", 42, true, "{", now.Add(-72*time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.AutoMigrate(&model.JoinVerificationEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	s.Sweep()
+	var snapshot model.JoinVerificationEvent
+	if err := s.db.First(&snapshot, 42).Error; err != nil || snapshot.QuarantinedAt == nil || snapshot.Payload != "{" {
+		t.Fatal(snapshot, err)
+	}
+	valid := event(42, -100, 1, 1, "left", "member", *now)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Enqueue(valid); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := s.quarantineEvent(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	s.Sweep()
+	var got model.JoinVerificationEvent
+	if err := s.db.First(&got, 42).Error; err != nil || !got.Done || got.QuarantinedAt != nil || got.OriginalPayload == nil || *got.OriginalPayload != "{" || f.calls["restrictChatMember"] != 1 {
+		t.Fatal(got, err)
+	}
+	*now = now.Add(49 * time.Hour)
+	if err := s.cleanupEvents(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.First(&got, 42).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatal("completed event was not cleaned up", err)
+	}
+}
+
+func TestRepairedLeaveOrder(t *testing.T) {
+	for _, mode := range []string{"older", "same_second", "current", "retry"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			id := 41
+			at := *now
+			if mode == "older" {
+				at = now.Add(-time.Minute)
+			}
+			if mode == "current" || mode == "retry" {
+				id = 43
+			}
+			if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: id, Payload: "{", CreatedAt: at}).Error; err != nil {
+				t.Fatal(err)
+			}
+			enqueue(t, s, event(42, -100, 1, 1, "left", "member", *now))
+			s.Sweep()
+			before := record(t, s, 1)
+			if before.State != "pending" {
+				t.Fatal(before.State)
+			}
+			enqueue(t, s, event(id, -100, 1, 1, "member", "left", at))
+			if mode == "current" {
+				f.group[1] = member{Status: "left"}
+			}
+			if mode == "retry" {
+				f.fail["getChatMember:-100"] = 1
+			}
+			s.Sweep()
+			if mode == "retry" {
+				var row model.JoinVerificationEvent
+				if err := s.db.First(&row, id).Error; err != nil || row.Done {
+					t.Fatal("query failure consumed repair", err)
+				}
+				s.Sweep()
+			}
+			after := record(t, s, 1)
+			if mode == "current" {
+				if after.State != "left" {
+					t.Fatal("real departure ignored", after.State)
+				}
+			} else if after.State != "pending" || after.Round != before.Round || !after.Deadline.Equal(before.Deadline) {
+				t.Fatal("stale leave changed active round", after.State)
+			}
+			var row model.JoinVerificationEvent
+			if err := s.db.First(&row, id).Error; err != nil || !row.Done {
+				t.Fatal("repair still pending", err)
+			}
+		})
+	}
+}
+
+func TestManualRepairRedelivery(t *testing.T) {
+	s, f, now := fixture(t)
+	if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 41, Payload: "{", CreatedAt: *now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	s.Sweep()
+	u := event(41, -100, 1, 1, "left", "member", *now)
+	data, err := json.MarshalIndent(u.ChatMember, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Exec("UPDATE join_verification_events SET payload=? WHERE update_id=41", string(data)).Error; err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, s, u)
+	s.Sweep()
+	enqueue(t, s, u)
+	s.Sweep()
+	var row model.JoinVerificationEvent
+	if err := s.db.First(&row, 41).Error; err != nil || !row.Done || row.QuarantinedAt != nil || f.calls["restrictChatMember"] != 1 {
+		t.Fatal(err, row.Done, row.QuarantinedAt, f.calls)
+	}
+}
+
+func TestManualRepairConflictPreserved(t *testing.T) {
+	s, _, now := fixture(t)
+	if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 41, Payload: "{", CreatedAt: *now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	s.Sweep()
+	edited := event(41, -100, 1, 1, "left", "member", *now)
+	data, err := json.Marshal(edited.ChatMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Exec("UPDATE join_verification_events SET payload=? WHERE update_id=41", string(data)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enqueue(event(41, -100, 2, 2, "left", "member", *now)); !errors.Is(err, ErrRepairConflict) {
+		t.Fatal(err)
+	}
+	var row model.JoinVerificationEvent
+	if err := s.db.First(&row, 41).Error; err != nil || row.Payload != string(data) || row.QuarantinedAt == nil || row.OriginalPayload == nil || *row.OriginalPayload != "{" {
+		t.Fatal("conflict destroyed original or manual edit", err)
+	}
+}
+
+func TestRepairHistoryScope(t *testing.T) {
+	s, _, now := fixture(t)
+	newer := event(42, -100, 1, 1, "left", "member", *now)
+	enqueue(t, s, newer)
+	s.Sweep()
+	for _, tc := range []struct {
+		chat, user int64
+		stale      bool
+	}{{-100, 1, true}, {-100, 2, false}, {-200, 1, false}} {
+		u := event(41, tc.chat, tc.user, 1, "left", "member", *now)
+		err := s.checkRepair(41, *u.ChatMember, model.JoinVerification{})
+		if (tc.stale && !errors.Is(err, errSuperseded)) || (!tc.stale && err != nil) {
+			t.Fatal(tc, err)
+		}
+	}
+}
+
+func TestRepairedJoinAfterPermissionChange(t *testing.T) {
+	s, f, now := fixture(t)
+	at := *now
+	if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 10, Payload: "{", CreatedAt: at}).Error; err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(time.Second)
+	original := permissions{SendMessages: true, SendPhotos: false}
+	f.group[1] = member{Status: "restricted", IsMember: true, permissions: original}
+	enqueue(t, s, event(11, -100, 1, 99, "member", "restricted", *now))
+	s.Sweep()
+	join := event(10, -100, 1, 1, "left", "member", at)
+	enqueue(t, s, join)
+	s.Sweep()
+	enqueue(t, s, join)
+	s.Sweep()
+	if f.calls["restrictChatMember"] != 1 || f.group[1].SendMessages || record(t, s, 1).State != "pending" {
+		t.Fatal("permission edit suppressed join verification")
+	}
+	f.channel[1] = member{Status: "member"}
+	s.CallbackWithUpdateID(callback(s, record(t, s, 1), 1), 12)
+	if record(t, s, 1).State != "passed" || f.group[1].permissions != original {
+		t.Fatal("lost moderator permissions")
+	}
+}
+
+func TestRepairedUnsubscribeRevokesConfirmation(t *testing.T) {
+	for _, mode := range []string{"queued", "processed", "lookup_failure", "newer_click", "same_second", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			r := record(t, s, 1)
+			f.channel[1] = member{Status: "member"}
+			f.fail["restrictChatMember"] = 1
+			cb := callback(s, r, 1)
+			clickID := 10
+			if mode == "legacy" {
+				clickID = 0
+			}
+			if mode == "newer_click" {
+				clickID = 13
+			}
+			s.CallbackWithUpdateID(cb, clickID)
+			if record(t, s, 1).State != "restoring" {
+				t.Fatal("setup")
+			}
+			if mode != "same_second" && mode != "newer_click" {
+				*now = now.Add(time.Second)
+			}
+			at := *now
+			if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 11, Payload: "{", CreatedAt: at}).Error; err != nil {
+				t.Fatal(err)
+			}
+			*now = now.Add(time.Second)
+			follow := event(12, -200, 1, 1, "left", "member", *now)
+			if mode == "processed" {
+				f.fail["restrictChatMember"] = 1
+				enqueue(t, s, follow)
+				s.Sweep()
+				if record(t, s, 1).State != "restoring" {
+					t.Fatal("restore should still be pending")
+				}
+			}
+			enqueue(t, s, event(11, -200, 1, 1, "member", "left", at))
+			if mode == "queued" {
+				enqueue(t, s, follow)
+			}
+			if mode == "lookup_failure" {
+				f.fail["getChatMember:-200"] = 1
+			}
+			s.Sweep()
+			if mode == "lookup_failure" {
+				if record(t, s, 1).Confirmed {
+					t.Fatal("failed lookup retained confirmation")
+				}
+				s.Sweep()
+			}
+			after := record(t, s, 1)
+			if mode == "newer_click" {
+				if after.State != "passed" || !after.Confirmed {
+					t.Fatal("late repair revoked a newer click")
+				}
+				return
+			}
+			if after.Confirmed || after.ConfirmedUpdateID != 0 || after.State != "pending" || after.Round != r.Round || !after.Deadline.Equal(r.Deadline) || f.group[1].SendMessages {
+				t.Fatal("old confirmation reused or round changed", after.State, after.Confirmed)
+			}
+			s.CallbackWithUpdateID(cb, 14)
+			if record(t, s, 1).State != "passed" || !f.group[1].SendMessages {
+				t.Fatal("fresh confirmation did not restore permissions")
+			}
+		})
+	}
+}
+
+func TestRepairedJoinPreservesManualIntervention(t *testing.T) {
+	s, f, now := fixture(t)
+	at := *now
+	if e := s.db.Create(&model.JoinVerificationEvent{UpdateID: 10, Payload: "{", CreatedAt: at}).Error; e != nil {
+		t.Fatal(e)
+	}
+	s.Check(1)
+	*now = now.Add(time.Second)
+	f.group[1] = member{Status: "member"}
+	enqueue(t, s, event(11, -100, 1, 99, "restricted", "member", *now))
+	s.Sweep()
+	if record(t, s, 1).State != "manual" {
+		t.Fatal("setup")
+	}
+	enqueue(t, s, event(10, -100, 1, 1, "left", "member", at))
+	s.Sweep()
+	if got := record(t, s, 1); got.State != "manual" {
+		t.Fatal("moderator override lost", got.State)
+	}
+}
+
+func TestReplayDuringRemoval(t *testing.T) {
+	for _, mode := range []string{"unban_failure", "ban_response_lost", "same_second", "delayed_leave", "rejoin", "human_ban", "lookup_failure"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			at := *now
+			if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 10, Payload: "{", CreatedAt: at}).Error; err != nil {
+				t.Fatal(err)
+			}
+			enqueue(t, s, event(11, -100, 1, 99, "restricted", "member", at))
+			s.Sweep()
+			s.Check(1)
+			old := record(t, s, 1)
+			*now = old.Deadline
+			switch mode {
+			case "ban_response_lost":
+				f.lost["banChatMember"] = 1
+			case "rejoin":
+				f.lost["unbanChatMember"] = 1
+			default:
+				f.fail["unbanChatMember"] = 1
+			}
+			s.Sweep()
+			if state := record(t, s, 1).State; state != "kicking" && state != "unbanning" {
+				t.Fatal("expected pending removal", state)
+			}
+			switch mode {
+			case "rejoin":
+				f.group[1] = member{Status: "member"}
+				at = *now
+			case "human_ban":
+				enqueue(t, s, event(12, -100, 1, 99, "member", "kicked", *now))
+			case "lookup_failure":
+				f.fail["getChatMember:-100"] = 1
+				at = *now
+			case "same_second":
+				at = *now
+			}
+			if mode == "delayed_leave" {
+				enqueue(t, s, event(10, -100, 1, 1, "member", "left", at))
+			} else {
+				enqueue(t, s, event(10, -100, 1, 1, "left", "member", at))
+			}
+			s.Sweep()
+			if mode == "lookup_failure" && record(t, s, 1).State != "unbanning" {
+				t.Fatal("lookup failure cancelled unban")
+			}
+			s.Sweep()
+			got := record(t, s, 1)
+			switch mode {
+			case "rejoin":
+				if got.State != "pending" || got.Round == old.Round || !got.Deadline.Equal(now.Add(Timeout)) {
+					t.Fatal("new membership missed verification", got.State)
+				}
+			case "human_ban":
+				if got.State != "left" || f.group[1].Status != "kicked" || f.calls["unbanChatMember"] != 1 {
+					t.Fatal("moderator ban undone", got.State, f.calls)
+				}
+			default:
+				if got.State != "expired" || f.group[1].Status != "left" {
+					t.Fatal("removal intent lost", got.State, f.group[1].Status)
+				}
+			}
+		})
+	}
+}
+
+func TestCallbackOrderAcrossRestart(t *testing.T) {
+	s, f, now := fixture(t)
+	s.Check(1)
+	f.channel[1] = member{Status: "member"}
+	cb := callback(s, record(t, s, 1), 1)
+	f.fail["restrictChatMember"] = 3
+	s.CallbackWithUpdateID(cb, 10)
+	s.CallbackWithUpdateID(cb, 13)
+	restarted := New(s.db, f, -100, -200, 999, s.channelURL, nil, s.botUsername)
+	restarted.now = s.now
+	s = restarted
+	s.CallbackWithUpdateID(cb, 10)
+	if r := record(t, s, 1); r.ConfirmedUpdateID != 13 || !r.Confirmed {
+		t.Fatal("confirmation regressed", r.ConfirmedUpdateID)
+	}
+	if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 11, Payload: "{", CreatedAt: *now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	enqueue(t, s, event(11, -200, 1, 1, "member", "left", *now))
+	s.Sweep()
+	if record(t, s, 1).State != "passed" {
+		t.Fatal("earlier unsubscribe cancelled a later confirmation")
+	}
+}
+
+func TestRevokedCallbackCannotReconfirm(t *testing.T) {
+	s, f, now := fixture(t)
+	s.Check(1)
+	f.channel[1] = member{Status: "member"}
+	cb := callback(s, record(t, s, 1), 1)
+	f.fail["restrictChatMember"] = 1
+	s.CallbackWithUpdateID(cb, 10)
+	enqueue(t, s, event(12, -200, 1, 1, "member", "left", *now))
+	s.Sweep()
+	restarted := New(s.db, f, -100, -200, 999, s.channelURL, nil, s.botUsername)
+	restarted.now = s.now
+	for _, id := range []int{10, 11} {
+		restarted.CallbackWithUpdateID(cb, id)
+		if r := record(t, s, 1); r.Confirmed || r.State != "pending" || f.group[1].SendMessages {
+			t.Fatal("stale click confirmed after unsubscribe", id, r.State)
+		}
+	}
+	restarted.CallbackWithUpdateID(cb, 13)
+	if record(t, s, 1).State != "passed" {
+		t.Fatal("fresh confirmation blocked")
+	}
+}
+
+func TestRejectedOrDelayedClickRequiresNewConfirmation(t *testing.T) {
+	for _, mode := range []string{"not_subscribed", "repaired_unsubscribe"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			cb := callback(s, record(t, s, 1), 1)
+			if mode == "not_subscribed" {
+				s.CallbackWithUpdateID(cb, 10)
+				f.channel[1] = member{Status: "member"}
+			} else {
+				if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 11, Payload: "{", CreatedAt: *now}).Error; err != nil {
+					t.Fatal(err)
+				}
+				f.channel[1] = member{Status: "member"}
+				enqueue(t, s, event(11, -200, 1, 1, "member", "left", *now))
+				s.Sweep()
+			}
+			s.CallbackWithUpdateID(cb, 10)
+			if got := record(t, s, 1); got.State != "pending" || got.Confirmed {
+				t.Fatal("old callback became valid after follow", got.State)
+			}
+			s.CallbackWithUpdateID(cb, 12)
+			if record(t, s, 1).State != "passed" {
+				t.Fatal("fresh callback rejected")
+			}
+		})
+	}
+}
+
+func TestLeaveBetweenKickRetries(t *testing.T) {
+	for _, mode := range []string{"split", "same_batch", "lookup_retry", "still_banned", "repair", "at_deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			initial := record(t, s, 1)
+			*now = initial.Deadline
+			if mode == "still_banned" {
+				f.lost["banChatMember"] = 1
+			} else {
+				f.fail["banChatMember"] = 1
+			}
+			s.Sweep()
+			if record(t, s, 1).State != "kicking" {
+				t.Fatal("missing pending removal")
+			}
+			if mode != "at_deadline" {
+				*now = now.Add(time.Second)
+			}
+			if mode == "repair" {
+				if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 21, Payload: "{", CreatedAt: *now}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			enqueue(t, s, event(21, -100, 1, 1, "restricted", "left", *now))
+			if mode == "still_banned" {
+				s.Sweep()
+				if f.group[1].Status != "left" || f.calls["unbanChatMember"] != 1 {
+					t.Fatal("lost outstanding unban")
+				}
+				return
+			}
+			*now = now.Add(time.Second)
+			// Telegram may retain the previous mute and report the new membership
+			// before the corresponding join update reaches the polling loop.
+			f.group[1] = member{Status: "restricted", IsMember: true}
+			if mode == "lookup_retry" {
+				f.fail["getChatMember:-100"] = 1
+				s.Sweep()
+				if record(t, s, 1).State != "kicking" {
+					t.Fatal("lookup failure discarded intent")
+				}
+			}
+			if mode != "same_batch" {
+				s.Sweep()
+			}
+			enqueue(t, s, event(22, -100, 1, 1, "left", "restricted", *now))
+			s.Sweep()
+			got := record(t, s, 1)
+			if got.State != "pending" || got.Round == initial.Round || f.calls["banChatMember"] != 1 || f.group[1].Status != "restricted" {
+				t.Fatal(got.State, f.group[1].Status, f.calls)
+			}
+		})
+	}
+}
+
+func TestRejoinAfterUnbanWithClockSkew(t *testing.T) {
+	for _, mode := range []string{"member", "restricted", "left", "kicked", "lookup_retry"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			initial := record(t, s, 1)
+			*now = initial.Deadline
+			if mode == "kicked" {
+				f.fail["unbanChatMember"] = 1
+			} else {
+				f.lost["unbanChatMember"] = 1
+			}
+			s.Sweep()
+			if record(t, s, 1).State != "unbanning" {
+				t.Fatal("missing unban")
+			}
+			if mode == "member" || mode == "lookup_retry" {
+				f.group[1] = member{Status: "member"}
+			}
+			if mode == "restricted" {
+				f.group[1] = member{Status: "restricted", IsMember: true}
+			}
+			enqueue(t, s, event(22, -100, 1, 1, "left", "member", now.Add(-time.Second)))
+			if mode == "lookup_retry" {
+				f.fail["getChatMember:-100"] = 1
+				s.Sweep()
+				if record(t, s, 1).State != "unbanning" {
+					t.Fatal("query failure consumed unban")
+				}
+			}
+			s.Sweep()
+			got := record(t, s, 1)
+			if mode == "left" || mode == "kicked" {
+				if got.State != "expired" || f.group[1].Status != "left" {
+					t.Fatal(got.State, f.group[1].Status)
+				}
+				return
+			}
+			if got.State != "pending" || got.Round == initial.Round || !got.Deadline.Equal(now.Add(Timeout)) || f.group[1].SendMessages {
+				t.Fatal("missed new verification", got.State)
+			}
+		})
+	}
+}
+
+func TestDelayedJoinCannotRenewFailedKick(t *testing.T) {
+	s, f, now := fixture(t)
+	s.Check(1)
+	initial := record(t, s, 1)
+	*now = initial.Deadline
+	f.fail["banChatMember"] = 1
+	s.Sweep()
+	if record(t, s, 1).State != "kicking" {
+		t.Fatal("expected failed kick")
+	}
+	// The original Telegram join was stamped a second ahead of local time.
+	enqueue(t, s, event(23, -100, 1, 1, "left", "member", initial.StartedAt.Add(time.Second)))
+	s.Sweep()
+	got := record(t, s, 1)
+	if got.Round != initial.Round || got.State != "expired" || f.group[1].Status != "left" {
+		t.Fatal("old join restarted verification", got.State)
+	}
+}
+
+func TestFailedKickOldMembershipEvents(t *testing.T) {
+	for _, repair := range []bool{false, true} {
+		for _, change := range []string{"join", "leave"} {
+			for _, live := range []string{"restricted", "member", "administrator", "left"} {
+				for _, offset := range []time.Duration{0, time.Second, Timeout - time.Second} {
+					t.Run("repair="+strconv.FormatBool(repair)+"/"+change+"/"+live+"/"+offset.String(), func(t *testing.T) {
+						checkOldMembershipEvent(t, repair, change, live, offset)
+					})
+				}
+			}
+		}
+	}
+}
+
+func checkOldMembershipEvent(t *testing.T, repair bool, change, live string, offset time.Duration) {
+	t.Helper()
+	s, f, now := fixture(t)
+	at := now.Add(offset)
+	if repair {
+		if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: 10, Payload: "{", CreatedAt: *now}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Check(1)
+	initial := record(t, s, 1)
+	*now = initial.Deadline
+	f.fail["banChatMember"] = 1
+	s.Sweep()
+	if record(t, s, 1).State != "kicking" {
+		t.Fatal("missing failed kick")
+	}
+	if live != "restricted" {
+		f.group[1] = member{Status: live}
+	}
+	old, next := "left", "member"
+	if change == "leave" {
+		old, next = next, old
+	}
+	enqueue(t, s, event(10, -100, 1, 1, old, next, at))
+	s.Sweep()
+	if live == "member" {
+		enqueue(t, s, event(11, -100, 1, 99, "restricted", "member", *now))
+	}
+	*now = now.Add(5 * time.Minute)
+	s.Sweep()
+	got := record(t, s, 1)
+	state, status, bans := "expired", "left", 2
+	switch live {
+	case "member":
+		state, status, bans = "manual", live, 1
+	case "administrator":
+		state, status, bans = "passed", live, 1
+	case "left":
+		state, bans = "left", 1
+	}
+	if got.State != state || got.Round != initial.Round || f.group[1].Status != status || f.calls["restrictChatMember"] != 1 || f.calls["banChatMember"] != bans {
+		t.Fatalf("state=%s status=%s calls=%v", got.State, f.group[1].Status, f.calls)
+	}
+}
+
+func TestDelayedPairDuringFailedKick(t *testing.T) {
+	for _, status := range []string{"member", "restricted"} {
+		for _, mode := range []string{"same_batch", "restart", "lookup_retry", "moderator", "older_join", "other_user", "duplicate", "lost_ban", "boundary", "repair"} {
+			t.Run(status+"/"+mode, func(t *testing.T) {
+				s, f, now := fixture(t)
+				s.Check(1)
+				initial := record(t, s, 1)
+				*now = initial.Deadline
+				if mode == "lost_ban" {
+					f.lost["banChatMember"] = 1
+				} else {
+					f.fail["banChatMember"] = 1
+				}
+				s.Sweep()
+				if record(t, s, 1).State != "kicking" {
+					t.Fatal("missing failed kick")
+				}
+				*now = now.Add(time.Second)
+				if mode != "lost_ban" {
+					f.group[1] = member{Status: status, IsMember: true}
+				}
+				at := initial.Deadline.Add(-time.Second)
+				if mode == "repair" {
+					for _, id := range []int{21, 22} {
+						if err := s.db.Create(&model.JoinVerificationEvent{UpdateID: id, Payload: "{", CreatedAt: *now}).Error; err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				enqueue(t, s, event(21, -100, 1, 1, "restricted", "left", at))
+				if mode == "restart" || mode == "duplicate" {
+					s.Sweep()
+					if got := record(t, s, 1); got.State != "kicking" || got.RetryLeaveID != 21 {
+						t.Fatal("lost leave")
+					}
+					s = New(s.db, f, -100, -200, 999, "https://t.me/example", nil, "testbot")
+					s.now = func() time.Time { return *now }
+					*now = now.Add(4 * time.Second)
+				}
+				id := int64(1)
+				switch mode {
+				case "other_user":
+					id = 2
+				case "older_join":
+					at = at.Add(-time.Second)
+				case "lookup_retry":
+					f.fail["getChatMember:-100"] = 1
+				case "boundary":
+					at = initial.Deadline
+				}
+				if mode == "duplicate" {
+					enqueue(t, s, event(22, -100, 1, 1, "restricted", "left", at))
+				} else {
+					enqueue(t, s, event(22, -100, id, id, "left", status, at))
+				}
+				if mode == "moderator" {
+					f.group[1] = member{Status: "member"}
+					enqueue(t, s, event(23, -100, 1, 99, "restricted", "member", at))
+				}
+				s.Sweep()
+				*now = initial.Deadline.Add(6 * time.Second)
+				s.Sweep()
+				got := record(t, s, 1)
+				switch mode {
+				case "moderator":
+					if got.State != "manual" || f.group[1].Status != "member" || f.calls["restrictChatMember"] != 1 {
+						t.Fatal("overrode moderator", got.State, f.calls)
+					}
+				case "lost_ban":
+					if got.State != "expired" || f.group[1].Status != "left" || f.calls["unbanChatMember"] != 1 {
+						t.Fatal("lost unban")
+					}
+				case "other_user", "older_join", "duplicate":
+					if got.Round != initial.Round || (status == "member" && got.State != "manual") || (status == "restricted" && got.State != "expired") {
+						t.Fatal("invalid pair", got.State)
+					}
+				default:
+					if got.State != "pending" || got.Round == initial.Round || got.RetryLeaveID != 0 || f.group[1].Status != "restricted" || f.calls["banChatMember"] != 1 {
+						t.Fatal("lost rejoin", got.State, f.calls)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDelayedPairAfterUnmute(t *testing.T) {
+	s, f, now := fixture(t)
+	s.Check(1)
+	initial := record(t, s, 1)
+	*now = initial.Deadline
+	f.fail["banChatMember"] = 1
+	s.Sweep()
+	at := initial.Deadline.Add(-time.Second)
+	enqueue(t, s, event(21, -100, 1, 1, "restricted", "left", at))
+	enqueue(t, s, event(22, -100, 1, 1, "left", "restricted", at))
+	// A moderator has already lifted the retained restriction, but the
+	// corresponding update arrives in a later polling batch.
+	f.group[1] = member{Status: "member"}
+	s.Sweep()
+	enqueue(t, s, event(23, -100, 1, 99, "restricted", "member", *now))
+	s.Sweep()
+	if got := record(t, s, 1); got.State != "manual" || f.group[1].Status != "member" || f.calls["restrictChatMember"] != 1 {
+		t.Fatal("overrode delayed unmute", got.State, f.group[1].Status, f.calls)
+	}
+}
+
+func TestKickRetryQueueAndModeratorPriority(t *testing.T) {
+	for _, mode := range []string{"early_admin", "deadline_admin", "partial_admin", "deadline_partial", "backlog", "unrelated", "normal"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			initial := record(t, s, 1)
+			*now = initial.Deadline
+			f.fail["banChatMember"] = 1
+			s.Sweep()
+			if record(t, s, 1).State != "kicking" {
+				t.Fatal("expected failed removal")
+			}
+			*now = now.Add(2 * time.Second)
+			at := initial.Deadline.Add(-time.Second)
+			if mode == "deadline_admin" || mode == "deadline_partial" {
+				at = initial.Deadline
+			}
+			enqueue(t, s, event(21, -100, 1, 1, "restricted", "left", at))
+			if mode == "deadline_partial" {
+				s.Sweep()
+			}
+			if mode == "backlog" || mode == "unrelated" {
+				s.Sweep()
+				for i := 22; i < 122; i++ {
+					enqueue(t, s, event(i, -200, 2, 2, "left", "member", *now))
+				}
+			}
+			if mode == "unrelated" {
+				enqueue(t, s, event(122, -100, 2, 2, "member", "left", at))
+				enqueue(t, s, event(123, -200, 1, 1, "left", "member", at))
+				*now = now.Add(5 * time.Second)
+				s.Sweep()
+				if record(t, s, 1).State != "expired" || f.calls["banChatMember"] != 2 {
+					t.Fatal("unrelated queue blocked removal")
+				}
+				return
+			}
+			enqueue(t, s, event(122, -100, 1, 1, "left", "restricted", at))
+			if mode == "backlog" {
+				*now = now.Add(5 * time.Second)
+			}
+			switch mode {
+			case "early_admin", "deadline_admin":
+				f.group[1] = member{Status: "member"}
+				enqueue(t, s, event(123, -100, 1, 99, "restricted", "member", *now))
+			case "partial_admin", "deadline_partial":
+				f.group[1] = member{Status: "restricted", IsMember: true, permissions: permissions{SendMessages: true}, UntilDate: now.Add(time.Hour).Unix()}
+			}
+			s.Sweep()
+			if mode == "partial_admin" || mode == "deadline_partial" {
+				enqueue(t, s, event(123, -100, 1, 99, "restricted", "restricted", *now))
+			}
+			s.Sweep()
+			r := record(t, s, 1)
+
+			switch mode {
+			case "normal", "backlog":
+				if r.State != "pending" || r.Round == initial.Round || f.calls["banChatMember"] != 1 {
+					t.Fatal("rejoin lost")
+				}
+			default:
+				if mode == "partial_admin" || mode == "deadline_partial" {
+					if !f.group[1].SendMessages || f.group[1].UntilDate != now.Add(time.Hour).Unix() {
+						t.Fatal("partial permissions lost")
+					}
+				} else if f.group[1].Status != "member" {
+					t.Fatal("unmute lost")
+				}
+				if r.State != "manual" || f.calls["restrictChatMember"] != 1 {
+					t.Fatal("moderator overwritten")
+				}
+			}
+		})
+	}
+}
+
+func TestRemovalQueueTimingAndOriginalRestrictions(t *testing.T) {
+	for _, mode := range []string{"first", "first_backlog", "retry_backlog", "retry_inflight", "first_inflight", "channel_inflight", "partial_normal", "partial_retry"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			r := record(t, s, 1)
+			*now = r.Deadline
+			retry := mode == "retry_backlog" || mode == "retry_inflight" || mode == "partial_retry"
+			if retry {
+				f.fail["banChatMember"] = 1
+				s.Sweep()
+			}
+			*now = now.Add(time.Second)
+			pair := func() {
+				enqueue(t, s, event(121, -100, 1, 1, "restricted", "left", *now))
+				u := event(122, -100, 1, 1, "left", "restricted", *now)
+				if mode == "partial_normal" || mode == "partial_retry" {
+					u.ChatMember.NewChatMember.CanSendMessages = true
+					f.group[1] = member{Status: "restricted", IsMember: true, permissions: permissions{SendMessages: true}}
+				}
+				enqueue(t, s, u)
+			}
+			if mode == "first_backlog" || mode == "retry_backlog" {
+				for i := 1; i <= 100; i++ {
+					enqueue(t, s, event(i, -200, 2, 2, "left", "member", *now))
+				}
+			}
+			if strings.HasSuffix(mode, "_inflight") {
+				target := "-100"
+				if mode == "channel_inflight" {
+					target = "-200"
+				}
+				f.beforeCall = func(method string, p tgbotapi.Params) {
+					if method == "getChatMember" && p["chat_id"] == target {
+						f.beforeCall = nil
+						pair()
+					}
+				}
+			} else {
+				pair()
+			}
+			s.Sweep()
+			s.Sweep()
+			got := record(t, s, 1)
+			wantBans := 0
+			if retry {
+				wantBans = 1
+			}
+			if f.calls["banChatMember"] != wantBans {
+				t.Fatal("removed before queued updates were processed", f.calls)
+			}
+			if got.State != "pending" || got.Round == r.Round || f.group[1].SendMessages {
+				t.Fatal("missed new round", got.State)
+			}
+			if strings.HasPrefix(mode, "partial_") {
+				f.channel[1] = member{Status: "member"}
+				s.Callback(callback(s, got, 1))
+				if record(t, s, 1).State != "passed" || !f.group[1].SendMessages {
+					t.Fatal("original restriction was not restored")
+				}
+			}
+		})
+	}
+}
+
+func TestRejoinRestrictionExpiry(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run("changed="+strconv.FormatBool(changed), func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			*now = record(t, s, 1).Deadline
+			f.fail["banChatMember"] = 1
+			s.Sweep()
+			enqueue(t, s, event(21, -100, 1, 1, "restricted", "left", *now))
+			join := event(22, -100, 1, 1, "left", "restricted", *now)
+			until := now.Add(time.Hour).Unix()
+			join.ChatMember.NewChatMember.UntilDate = until
+			enqueue(t, s, join)
+			if changed {
+				until += 600
+			}
+			f.group[1] = member{Status: "restricted", IsMember: true, UntilDate: until}
+			s.Sweep()
+			r := record(t, s, 1)
+			if changed {
+				if r.State != "manual" || f.group[1].UntilDate != until || f.calls["restrictChatMember"] != 1 {
+					t.Fatal("overrode moderator expiry")
+				}
+				return
+			}
+			if r.State != "pending" || r.OriginalUntil != until {
+				t.Fatal("lost original expiry", r.State)
+			}
+			f.channel[1] = member{Status: "member"}
+			s.Callback(callback(s, r, 1))
+			if f.group[1].UntilDate != until {
+				t.Fatal("expiry not restored")
+			}
+		})
+	}
+}
+
+func TestModeratorBanQueuedDuringRemoval(t *testing.T) {
+	s, f, now := fixture(t)
+	s.Check(1)
+	*now = record(t, s, 1).Deadline
+	f.beforeCall = func(method string, p tgbotapi.Params) {
+		if method == "banChatMember" {
+			f.beforeCall = nil
+			enqueue(t, s, event(42, -100, 1, 99, "restricted", "kicked", *now))
+		}
+	}
+	s.Sweep()
+	s.Sweep()
+	if f.calls["unbanChatMember"] != 0 || f.group[1].Status != "kicked" || record(t, s, 1).State != "left" {
+		t.Fatal("undid moderator ban")
+	}
+}
+
+func TestPendingRejoinRespectsModerator(t *testing.T) {
+	for _, mode := range []string{"queued", "delayed", "unchanged"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			initial := record(t, s, 1)
+			*now = now.Add(10 * time.Second)
+			enqueue(t, s, event(31, -100, 1, 1, "restricted", "left", *now))
+			enqueue(t, s, event(32, -100, 1, 1, "left", "restricted", *now))
+			if mode != "unchanged" {
+				f.group[1] = member{Status: "member"}
+				if mode == "delayed" {
+					s.Sweep()
+				}
+				enqueue(t, s, event(33, -100, 1, 99, "restricted", "member", *now))
+			}
+			s.Sweep()
+			r := record(t, s, 1)
+			if mode == "unchanged" {
+				if r.State != "pending" || r.Round == initial.Round {
+					t.Fatal("missing new round")
+				}
+			} else if r.State != "manual" || f.group[1].Status != "member" || f.calls["restrictChatMember"] != 1 {
+				t.Fatal("overrode unmute", r.State, f.group[1].Status, f.calls)
+			}
+		})
+	}
+}
+
+func TestRestoreAfterSlowGroupLookup(t *testing.T) {
+	for _, mode := range []string{"expiry", "moderator", "departure", "lookup_error"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			if mode == "expiry" {
+				f.group[1] = member{Status: "restricted", IsMember: true, permissions: permissions{SendMessages: true}, UntilDate: now.Add(44 * time.Second).Unix()}
+			}
+			s.Check(1)
+			r := record(t, s, 1)
+			f.channel[1] = member{Status: "member"}
+			cb := callback(s, r, 1)
+			f.beforeCall = func(method string, _ tgbotapi.Params) {
+				if method != "getChat" {
+					return
+				}
+				f.beforeCall = nil
+				switch mode {
+				case "expiry":
+					*now = now.Add(6 * time.Second)
+				case "moderator":
+					f.group[1] = member{Status: "restricted", IsMember: true, permissions: permissions{SendPolls: true}, UntilDate: now.Add(time.Hour).Unix()}
+				case "departure":
+					f.group[1] = member{Status: "left"}
+				case "lookup_error":
+					f.fail["getChatMember:-100"] = 1
+				}
+			}
+			s.Callback(cb)
+			if f.calls["restrictChatMember"] != 1 {
+				t.Fatal("unsafe restore", f.group[1])
+			}
+			got := record(t, s, 1)
+			switch mode {
+			case "moderator":
+				if got.State != "manual" || !f.group[1].SendPolls {
+					t.Fatal(got.State)
+				}
+			case "departure":
+				if got.State != "left" || f.group[1].present() {
+					t.Fatal(got.State)
+				}
+			default:
+				if !got.Confirmed || !active(got.State) {
+					t.Fatal("confirmation lost")
+				}
+				*now = now.Add(time.Minute)
+				s.Sweep()
+				if record(t, s, 1).State != "passed" || !f.group[1].SendPhotos || f.group[1].UntilDate != 0 {
+					t.Fatal("failed to resume")
+				}
+			}
+		})
+	}
+}
+
+func TestUnknownLiveStatusDefersTimeout(t *testing.T) {
+	for _, chat := range []string{"group", "channel"} {
+		t.Run(chat, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			r := record(t, s, 1)
+			*now = r.Deadline
+			original := f.group[1]
+			if chat == "group" {
+				f.group[1] = member{Status: "unknown"}
+			} else {
+				f.channel[1] = member{}
+			}
+			s.Sweep()
+			if got := record(t, s, 1); got.State != "pending" || f.calls["banChatMember"] != 0 {
+				t.Fatal("acted on unknown status", got.State)
+			}
+			f.group[1] = original
+			f.channel[1] = member{Status: "left"}
+			s.Sweep()
+			if got := record(t, s, 1); got.State != "expired" {
+				t.Fatal("did not retry", got.State)
+			}
+		})
+	}
+}
+
+type missingDefaultsAPI struct{ API }
+
+func (a missingDefaultsAPI) MakeRequest(method string, p tgbotapi.Params) (*tgbotapi.APIResponse, error) {
+	if method == "getChat" {
+		return &tgbotapi.APIResponse{Ok: true, Result: json.RawMessage(`{"type":"supergroup"}`)}, nil
+	}
+	return a.API.MakeRequest(method, p)
+}
+
+func TestRestoreRechecksConfirmationAndDefaults(t *testing.T) {
+	for _, mode := range []string{"missing_defaults", "live_unsubscribe", "refollow", "older_unsubscribe", "other_user"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			r := record(t, s, 1)
+			f.channel[1] = member{Status: "member"}
+			cb := callback(s, r, 1)
+			if mode == "missing_defaults" {
+				s.api = missingDefaultsAPI{f}
+			} else {
+				f.beforeCall = func(method string, _ tgbotapi.Params) {
+					if method != "getChat" {
+						return
+					}
+					f.beforeCall = nil
+					if mode == "live_unsubscribe" {
+						f.channel[1] = member{Status: "left"}
+						return
+					}
+					id, uid := 11, int64(1)
+					if mode == "older_unsubscribe" {
+						id = 8
+					}
+					if mode == "other_user" {
+						uid = 2
+					}
+					enqueue(t, s, event(id, -200, uid, uid, "member", "left", *now))
+					enqueue(t, s, event(id+1, -200, uid, uid, "left", "member", *now))
+				}
+			}
+			s.CallbackWithUpdateID(cb, 10)
+			if mode == "older_unsubscribe" || mode == "other_user" {
+				if record(t, s, 1).State != "passed" {
+					t.Fatal("unrelated event blocked restore")
+				}
+				return
+			}
+			if f.calls["restrictChatMember"] != 1 || record(t, s, 1).State == "passed" {
+				t.Fatal("unsafe restore", record(t, s, 1).State)
+			}
+			s.api = f
+			s.Sweep()
+			if mode != "missing_defaults" {
+				if record(t, s, 1).Confirmed || f.group[1].SendMessages {
+					t.Fatal("stale confirmation")
+				}
+				f.channel[1] = member{Status: "member"}
+				s.CallbackWithUpdateID(cb, 14)
+			}
+			if record(t, s, 1).State != "passed" || !f.group[1].SendMessages {
+				t.Fatal("failed to recover")
+			}
+		})
+	}
+}
+
+func TestRestoreDefersToQueuedModeratorMute(t *testing.T) {
+	s, f, now := fixture(t)
+	s.Check(1)
+	r := record(t, s, 1)
+	f.channel[1] = member{Status: "member"}
+	cb := callback(s, r, 1)
+	f.beforeCall = func(method string, _ tgbotapi.Params) {
+		if method != "getChat" {
+			return
+		}
+		f.beforeCall = nil
+		// The moderator's final mute is indistinguishable from the bot's
+		// live snapshot, but the two updates are already in the inbox.
+		enqueue(t, s, event(11, -100, 1, 99, "restricted", "member", *now))
+		enqueue(t, s, event(12, -100, 1, 99, "member", "restricted", *now))
+	}
+	s.CallbackWithUpdateID(cb, 10)
+	s.Sweep()
+	if got := record(t, s, 1); got.State != "manual" || f.group[1].SendMessages || f.calls["restrictChatMember"] != 1 {
+		t.Fatal("overrode moderator mute", got.State, f.calls)
+	}
+}
+
+func TestAbortedRestoreDoesNotClaimModeratorUnmute(t *testing.T) {
+	for _, mode := range []string{"unsubscribe", "lookup_failure", "queued_unsubscribe"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, now := fixture(t)
+			s.Check(1)
+			r := record(t, s, 1)
+			f.channel[1] = member{Status: "member"}
+			cb := callback(s, r, 1)
+			f.beforeCall = func(method string, _ tgbotapi.Params) {
+				if method != "getChat" {
+					return
+				}
+				f.beforeCall = nil
+				switch mode {
+				case "unsubscribe":
+					f.channel[1] = member{Status: "left"}
+				case "lookup_failure":
+					f.fail["getChatMember:-100"] = 1
+				case "queued_unsubscribe":
+					enqueue(t, s, event(12, -200, 1, 1, "member", "left", *now))
+				}
+			}
+			s.CallbackWithUpdateID(cb, 11)
+			if f.calls["restrictChatMember"] != 1 {
+				t.Fatal("unexpected restore request")
+			}
+			// No restore request went out. A live unmute can only be external.
+			f.group[1] = member{Status: "member"}
+			restarted := New(s.db, f, -100, -200, 999, s.channelURL, nil, s.botUsername)
+			restarted.now = s.now
+			restarted.Sweep()
+			got := record(t, s, 1)
+			if got.State != "manual" || f.group[1].Status != "member" || f.calls["restrictChatMember"] != 1 {
+				t.Fatal("claimed external unmute", got.State, f.group[1].Status, f.calls)
+			}
+		})
+	}
+}
+
+func TestLostRestoreResponseWaitsForQueuedRevocation(t *testing.T) {
+	s, f, now := fixture(t)
+	s.Check(1)
+	r := record(t, s, 1)
+	f.channel[1] = member{Status: "member"}
+	cb := callback(s, r, 1)
+	f.lost["restrictChatMember"] = 1
+	s.CallbackWithUpdateID(cb, 10)
+	if record(t, s, 1).State != "restoring" || !f.group[1].SendMessages {
+		t.Fatal("missing uncertain restore")
+	}
+	enqueue(t, s, event(11, -200, 1, 1, "member", "left", *now))
+	enqueue(t, s, event(12, -200, 1, 1, "left", "member", *now))
+	if ok, _ := s.Check(1); ok {
+		t.Fatal("business access bypassed queued revocation")
+	}
+	s.Sweep()
+	if got := record(t, s, 1); got.State != "pending" || got.Confirmed || f.group[1].SendMessages {
+		t.Fatal("lost revocation", got.State)
+	}
+	s.CallbackWithUpdateID(cb, 13)
+	if record(t, s, 1).State != "passed" || !f.group[1].SendMessages {
+		t.Fatal("fresh click failed")
+	}
+}
+
+func TestFailedRestoreIntentWriteRetriesWithoutSending(t *testing.T) {
+	s, f, _ := fixture(t)
+	s.Check(1)
+	r := record(t, s, 1)
+	f.channel[1] = member{Status: "member"}
+	cb := callback(s, r, 1)
+	if err := s.db.Exec(`CREATE TRIGGER reject_restore BEFORE UPDATE ON join_verifications WHEN NEW.state='restoring' BEGIN SELECT RAISE(ABORT,'test failure'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	s.CallbackWithUpdateID(cb, 10)
+	if got := record(t, s, 1); got.State != "pending" || !got.Confirmed || got.RestorePermissions != "" || f.calls["restrictChatMember"] != 1 {
+		t.Fatal("failed intent escaped transaction", got.State)
+	}
+	if err := s.db.Exec("DROP TRIGGER reject_restore").Error; err != nil {
+		t.Fatal(err)
+	}
+	s.Sweep()
+	if record(t, s, 1).State != "passed" || !f.group[1].SendMessages {
+		t.Fatal("failed to retry")
+	}
+}

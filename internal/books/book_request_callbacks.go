@@ -6,13 +6,11 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"gorm.io/gorm"
 
-	"ccoff-abs-bot/internal/metrics"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/telegram"
@@ -51,32 +49,6 @@ func LoadBookRequestByID(db *gorm.DB, reqID uint, context string) (model.BookReq
 		return req, false, err
 	}
 	return req, true, nil
-}
-
-func StartDelayedCallbackAck(bot *tgbotapi.BotAPI, callbackID string) {
-	if bot == nil || strings.TrimSpace(callbackID) == "" {
-		return
-	}
-
-	stateValue, _ := telegram.CallbackAckStates.LoadOrStore(callbackID, &atomic.Bool{})
-	state, ok := stateValue.(*atomic.Bool)
-	if !ok {
-		telegram.CallbackAckStates.Delete(callbackID)
-		return
-	}
-
-	go func() {
-		time.Sleep(telegram.CallbackFastAckDelay)
-		defer telegram.CallbackAckStates.Delete(callbackID)
-		if !state.CompareAndSwap(false, true) {
-			return
-		}
-		metrics.RecordCallbackFastAck()
-		cb := tgbotapi.NewCallback(callbackID, telegram.FormatCallbackAlertText("操作处理中"))
-		if _, err := bot.Request(cb); err != nil && !telegram.IsOldTelegramCallbackError(err) {
-			log.Printf("⚠️ 快速确认 callback 失败: err=%s", textfmt.FormatTelegramSendError(err))
-		}
-	}()
 }
 
 // buildBookRequestUserCancelRows distinguishes an empty list from a failed read.
@@ -318,14 +290,15 @@ func HandleBookRequestCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery)
 			res := tx.Model(&model.BookRequest{}).
 				Where("id = ? AND status = ?", reqID, bookRequestStatusPending).
 				Updates(map[string]interface{}{
-					"status":         bookRequestStatusClaimed,
-					"assignee_id":    cb.From.ID,
-					"assignee_name":  adminName,
-					"admin_id":       cb.From.ID,
-					"admin_name":     adminName,
-					"claimed_at":     &now,
-					"last_action_at": &now,
-					"remind_count":   0,
+					"status":          bookRequestStatusClaimed,
+					"assignee_id":     cb.From.ID,
+					"assignee_name":   adminName,
+					"admin_id":        cb.From.ID,
+					"admin_name":      adminName,
+					"claimed_at":      &now,
+					"last_action_at":  &now,
+					"remind_count":    0,
+					"remind_retry_at": nil,
 				})
 			if res.Error != nil {
 				return fmt.Errorf("book request claim update failed: %s", textfmt.FormatPlainError(res.Error))

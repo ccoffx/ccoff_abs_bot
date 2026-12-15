@@ -8,16 +8,18 @@
 | --- | --- |
 | 启动和数据库初始化 | `internal/app/runtime.go`、`internal/app/database.go` |
 | Telegram 消息路由、管理菜单 | `internal/app/router.go`、`internal/app/*callbacks.go` |
-| 定时调度、账号到期处理 | `internal/app/scheduler.go` |
+| 私聊菜单和会话步骤 | `internal/app/menu_*_commands.go`、`internal/app/session_router.go`、`internal/app/session_*.go` |
+| 消息顺序、回调队列、成员事件暂存 | `internal/app/update_order.go`、`internal/app/callback_queue.go`、`internal/app/member_inbox.go` |
+| 定时调度、账号到期处理 | `internal/app/scheduler.go`、`internal/app/account_lifecycle.go` |
 | 开放注册、用户补偿和管理操作 | `internal/app/admin_*.go` |
 | 注册、绑定和账号状态 | `internal/account/` |
 | 邀请拉新、签到、财富榜 | `internal/account/` |
 | 求书工单、入库事件和公告投递 | `internal/books/` |
 | 斗气配置、突破和材料兑换 | `internal/game/cultivation*.go` |
-| 药园和背包 | `internal/game/garden.go` |
+| 药园和背包 | `internal/game/garden*.go` |
 | 宗门、科技、喇叭、宗门抽奖和秘境 | `internal/game/sect*.go` |
 | 听书统计、按日归档、违规检测和排行榜 | `internal/game/*listening*.go`、`internal/game/leaderboard.go` |
-| 世界 Boss | `internal/game/world_boss.go` |
+| 世界 Boss | `internal/game/world_boss*.go` |
 | 境界、称号、榜首荣誉和群标签 | `internal/realm/`、`internal/titles/` |
 | 抽奖、红包、盲盒和寻宝 | `internal/activity/` |
 | 交易行和卡密回收 | `internal/market/` |
@@ -63,6 +65,18 @@ Boss 和秘境入场共用 `ActivityEntryRequest` 持久化队列，按活动类
 个人闭关与宗门闭关确认进入独立的有界准备队列（2 个 worker、64 个任务），分别按用户和宗门去重。基线准备采用本人空闲同步/本地回退，不等待全服刷新锁、同账号在途同步或请求额度；宗门成员基线最多 3 人并发准备。事务提交前复核操作人原成员记录、宗门权限、成员资格和绑定，原子扣费与创建闭关；起止时间从正式提交开始，不倒填排队时间。队列任务尚未创建闭关前不扣费，重启后可按洞府实际状态重新提交。
 
 ### 指令调度与后台任务
+
+消息和按钮回调共享同一用户的到达顺序。回调由 12 个独立 worker 处理，全局最多接纳 256 个在途请求，每名用户最多 8 个，包含等待同用户前序操作的请求。超限时尝试异步提示稍后重试。后台状态分别显示就绪消息、在途数量、等待前序操作的数量、回调拒绝次数，以及最近 1,024 次消息和回调的排队耗时 P95、P99。
+
+成员变更事件优先写入称号同步和入群验证队列。写库失败时，接收循环把事件暂存到数据库旁的 `<数据库文件>.members-<Bot ID>/` 目录。目录权限为 0700，文件权限为 0600。后台每 3 秒按更新编号重放，持续失败时每小时最多告警一次。JSON 损坏、缺失成员事件或编号与文件名不一致时，原文件移入同目录的 `quarantine/`，后台通知管理员并继续处理后续事件。文件和数据库都不可写时，接收循环暂停确认该事件，尝试告警并持续重试，直到任一途径恢复。加密快照包含待处理事件，已隔离的文件需单独保留，详见[部署与恢复](deployment.md)。
+
+求书、新人任务、账号恢复、听书风控、账号巡检、宗门结算、奖池和备份各自串行执行。同一用户的新人结算、风控处罚和到期操作在领取任务时互斥，冲突由对应任务重试，数据库事务和持久化操作记录继续保护账号变更。每个任务结束后等待一分钟再检查，原有业务时间窗口仍生效。到期预警遇到 Telegram 403 后停止当日重试，其他发送错误按账号退避，最长 64 分钟。自动暂停与删除连续失败后分别退避，最长 30 分钟。
+
+求书巡检按原提醒时间和重试时间中较晚的一项排序，每类取最早到期的 20 条。管理员汇总至少送达一名管理员才计次。个人提醒失败不计次，普通失败延后 1 小时，403 延后 24 小时。需要补充信息的工单仍按上次操作后 48 小时自动取消并退款。
+
+配置官方群后，SQLite 触发器在绑定、境界或境界配置变化时更新 `title_default_queue`。每 5 秒读取最多 500 项，每批最多 100 人，在写事务中复核后提交并移除队列项。启动、境界配置变化以及每小时执行一次全量核对。无效境界只跳过该用户并保留旧称号，修正境界会再次触发刷新。榜首归属仍按独立周期计算。
+
+听书风控每 300 人批量读取处理记录、待收尾状态和两日统计。只对达到阈值的候选人再次读取当前绑定和统计，并在处罚事务内复核资格。
 
 消息按用户保留到达顺序，但只有用户队首可执行的消息进入 worker 队列。后续消息不占 worker 等待前序操作，待处理消息总量仍受队列容量限制。`/start` 的网络发送由 worker 执行，接收循环不发送用户消息。
 

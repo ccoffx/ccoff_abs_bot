@@ -1,0 +1,215 @@
+package game
+
+import (
+	"errors"
+	"fmt"
+	"html"
+	"log"
+	"strconv"
+	"strings"
+	"time"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"ccoff-abs-bot/internal/model"
+	"ccoff-abs-bot/internal/storage"
+	"ccoff-abs-bot/internal/telegram"
+	"ccoff-abs-bot/internal/textfmt"
+)
+
+func handleSectContributionRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, weekly bool) {
+	userID := msg.From.ID
+	chatID := msg.Chat.ID
+
+	var myMember model.SectMember
+	if err := loadSectMemberByUserInTx(storage.DB, userID, &myMember, false); err != nil {
+		replySectMemberReadError(bot, chatID, userID, err, "你尚未加入宗门，无法查看宗门贡献排行。", "宗门贡献排行")
+		return
+	}
+
+	var sect model.Sect
+	if err := storage.DB.Where("id = ?", myMember.SectID).First(&sect).Error; err != nil {
+		telegram.ReplyText(bot, chatID, "宗门档案读取失败，请稍后再试。")
+		return
+	}
+
+	members, err := querySectContributionRankRows(storage.DB, myMember.SectID, weekly, 20)
+	if err != nil {
+		telegram.ReplyText(bot, chatID, "宗门贡献排行读取失败，请稍后再试。")
+		return
+	}
+
+	if len(members) == 0 {
+		telegram.ReplyText(bot, chatID, "暂无宗门贡献排行数据。")
+		return
+	}
+
+	telegram.ReplyHTML(bot, chatID, formatSectContributionRank(sect, members, weekly))
+}
+
+func formatSectContributionRank(sect model.Sect, members []sectContributionRankRow, weekly bool) string {
+	title, valueName := "总贡献排行", "总贡献"
+	if weekly {
+		title, valueName = "本周贡献排行", "本周贡献"
+	}
+	header := fmt.Sprintf("<b>%s %s</b>\n\n", html.EscapeString(sect.Name), title)
+	names := storage.LoadGroupNames(storage.DB, members, func(member sectContributionRankRow) int64 { return member.UserID })
+	rows := make([]textfmt.TelegramNameRow, len(members))
+	for index, member := range members {
+		value := member.TotalContribution
+		if weekly {
+			value = member.WeeklyContribution
+		}
+
+		rows[index] = textfmt.TelegramNameRow{
+			Prefix: fmt.Sprintf("%d. ", index+1),
+			UserID: member.UserID,
+			Name:   names.Or(member.UserID, member.UserName),
+			Suffix: fmt.Sprintf(" [%s] %s <code>%d</code>\n", getSectRoleText(member.Role), valueName, value),
+		}
+	}
+	return textfmt.FormatTelegramNamePageHTML(header, "", rows)
+}
+
+func querySectContributionRankRows(db *gorm.DB, sectID int64, weekly bool, limit int) ([]sectContributionRankRow, error) {
+	if db == nil || sectID == 0 {
+		return nil, fmt.Errorf("INVALID_SECT_RANK_QUERY")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	if weekly {
+		var rows []sectContributionRankRow
+		err := db.Table("sect_members").
+			Select("user_id, user_name, role, joined_at, contribution, weekly_contribution, weekly_contribution AS total_contribution").
+			Where("sect_id = ? AND deleted_at IS NULL", sectID).
+			Order("weekly_contribution DESC, joined_at ASC").
+			Limit(limit).
+			Scan(&rows).Error
+		return rows, err
+	}
+
+	var rows []sectContributionRankRow
+	err := db.Table("sect_members AS sm").
+		Select(`
+			sm.user_id,
+			sm.user_name,
+			sm.role,
+			sm.joined_at,
+			sm.contribution,
+			sm.weekly_contribution,
+			`+sectTotalContributionSelectExpr()+` AS total_contribution
+		`).
+		Joins(`LEFT JOIN sect_shop_contribution_totals AS ssp
+			ON ssp.sect_id = sm.sect_id AND ssp.user_id = sm.user_id`).
+		Where("sm.sect_id = ? AND sm.deleted_at IS NULL", sectID).
+		Order("total_contribution DESC, sm.joined_at ASC").
+		Limit(limit).
+		Scan(&rows).Error
+	return rows, err
+}
+
+func sectTotalContributionSelectExpr() string {
+	return "sm.contribution + COALESCE(ssp.spent, 0)"
+}
+
+func HandleDonateSect(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, rawAmount string) {
+	userID := msg.From.ID
+
+	amount, err := strconv.Atoi(strings.TrimSpace(rawAmount))
+	if err != nil || amount <= 0 || amount > 100000 {
+		telegram.ReplyTextToMessage(bot, msg, "捐献数量必须是 1-100000 的整数。\n示例：`捐献宗门 100`")
+		return
+	}
+
+	var sectName string
+
+	err = storage.DB.Transaction(func(tx *gorm.DB) error {
+		var member model.SectMember
+		if err := loadSectMemberByUserInTx(tx, userID, &member, false); err != nil {
+			return err
+		}
+
+		var sect model.Sect
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", member.SectID).
+			First(&sect).Error; err != nil {
+			return err
+		}
+		sectName = sect.Name
+
+		if err := storage.ApplyPointDeltaInTx(
+			tx,
+			userID,
+			-amount,
+			"sect_donate",
+			fmt.Sprintf("捐献宗门 %s %d 积分", sectPointDescriptionName(sect.Name), amount),
+			"sect",
+			fmt.Sprintf("%d", member.SectID),
+		); err != nil {
+			return err
+		}
+
+		fundRes := tx.Model(&model.Sect{}).
+			Where("id = ?", member.SectID).
+			UpdateColumn("funds", gorm.Expr("funds + ?", amount))
+		if fundRes.Error != nil {
+			return fundRes.Error
+		}
+		if fundRes.RowsAffected == 0 {
+			return fmt.Errorf("SECT_DONATE_FUNDS_UPDATE_MISSED")
+		}
+
+		contributionGain := amount
+
+		memberRes := tx.Model(&model.SectMember{}).
+			Where("id = ?", member.ID).
+			Updates(map[string]interface{}{
+				"contribution":        gorm.Expr("contribution + ?", contributionGain),
+				"weekly_contribution": gorm.Expr("weekly_contribution + ?", contributionGain),
+			})
+		if memberRes.Error != nil {
+			return memberRes.Error
+		}
+		if memberRes.RowsAffected == 0 {
+			return fmt.Errorf("SECT_DONATE_MEMBER_CONTRIBUTION_UPDATE_MISSED")
+		}
+
+		fundsAfter, err := readSectFundsInTx(tx, member.SectID)
+		if err != nil {
+			return err
+		}
+
+		if err := createSectContributionLogInTx(tx, &model.SectContributionLog{
+			SectID:       member.SectID,
+			UserID:       userID,
+			Delta:        contributionGain,
+			Reason:       "宗门捐献",
+			RefType:      "sect_donate",
+			RefID:        time.Now().Format("20060102150405"),
+			BalanceAfter: fundsAfter,
+		}); err != nil {
+			return err
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrNotInSect):
+			telegram.ReplyTextToMessage(bot, msg, "你尚未加入宗门，无法捐献。")
+		case errors.Is(err, storage.ErrPointsNotEnough):
+			telegram.ReplyTextToMessage(bot, msg, "积分不足，无法完成宗门捐献。")
+		default:
+			log.Printf("⚠️ 宗门捐献失败: user=%d amount=%d err=%s", userID, amount, textfmt.FormatPlainError(err))
+			telegram.ReplyTextToMessage(bot, msg, "宗门捐献失败，请稍后再试。")
+		}
+		return
+	}
+
+	telegram.ReplyTextToMessage(bot, msg, fmt.Sprintf("已向宗门 **%s** 捐献 `%d` 积分。", textfmt.EscapeMarkdown(sectName), amount))
+}

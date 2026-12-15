@@ -15,6 +15,7 @@ import (
 
 	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/game"
+	"ccoff-abs-bot/internal/lifecycle"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/security"
 	"ccoff-abs-bot/internal/storage"
@@ -630,6 +631,12 @@ func settleReferralTrialTaskIfDue(activation model.ReferralActivation, now time.
 		return outcome, false, storage.ErrReferralAlreadyEffective
 	}
 
+	release, err := lifecycle.ReserveScheduledAccount(activation.InviteeID)
+	if err != nil {
+		return outcome, false, err
+	}
+	defer release()
+
 	attemptAt := settlementAttemptAt(now, activation.TrialEndsAt)
 	if now.After(activation.TrialEndsAt) {
 		if !allowAfterTrialEnd {
@@ -690,7 +697,7 @@ func settleReferralTrialTaskIfDue(activation model.ReferralActivation, now time.
 		return outcome, false, storage.ErrReferralTaskNotComplete
 	}
 
-	err := storage.DB.Transaction(func(tx *gorm.DB) error {
+	err = storage.DB.Transaction(func(tx *gorm.DB) error {
 		var locked model.ReferralActivation
 		if err := tx.Where("id = ?", activation.ID).First(&locked).Error; err != nil {
 			return err

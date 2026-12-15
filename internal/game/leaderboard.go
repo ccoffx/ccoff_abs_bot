@@ -298,7 +298,7 @@ func sendAndManageLeaderboardPin(bot *tgbotapi.BotAPI, chatID int64, text string
 	}
 	if telegram.EnqueueTelegramAsync(telegram.TelegramAsyncJob{
 		Kind:        "leaderboard_pin",
-		DedupeKey:   "leaderboard_pin:" + timeframe,
+		DedupeKey:   fmt.Sprintf("leaderboard_pin:%d:%s", chatID, timeframe),
 		Priority:    telegram.TelegramAsyncPriorityNormal,
 		MaxAttempts: 1,
 		Send: func() error {
@@ -320,16 +320,9 @@ func sendAndManageLeaderboardPinSync(bot *tgbotapi.BotAPI, chatID int64, text st
 	}
 	configKey := "pinned_leaderboard_" + timeframe
 
-	storedID, err := storage.GetSystemConfigStringChecked(configKey)
+	oldMsgID, err := storage.PinnedMessageID(configKey, chatID)
 	if err != nil {
 		return fmt.Errorf("read leaderboard pin state: %w", err)
-	}
-	oldMsgID := 0
-	if storedID = strings.TrimSpace(storedID); storedID != "" {
-		oldMsgID, err = strconv.Atoi(storedID)
-		if err != nil || oldMsgID < 0 {
-			return fmt.Errorf("invalid leaderboard pin state: key=%s value=%s", configKey, textfmt.FormatPlainValue(storedID))
-		}
 	}
 
 	msg := telegram.NewHTMLMessage(chatID, text)
@@ -337,6 +330,10 @@ func sendAndManageLeaderboardPinSync(bot *tgbotapi.BotAPI, chatID int64, text st
 	if err != nil {
 		log.Printf("❌ 【天机阁异常】新一期 [%s] 榜单发送失败: %s", textfmt.FormatPlainValue(timeframe), textfmt.FormatTelegramSendError(err))
 		return err
+	}
+
+	if sentMsg.Chat.ID != chatID {
+		return fmt.Errorf("leaderboard receipt has unexpected chat")
 	}
 
 	// Keep the previous pin until its replacement is pinned and persisted.
@@ -352,7 +349,7 @@ func sendAndManageLeaderboardPinSync(bot *tgbotapi.BotAPI, chatID int64, text st
 	}
 
 	newValue := strconv.Itoa(sentMsg.MessageID)
-	if err := storage.SetSystemConfigStringChecked(configKey, newValue); err != nil {
+	if err := storage.SavePinnedMessageID(configKey, chatID, sentMsg.MessageID); err != nil {
 		log.Printf("⚠️ 榜单置顶状态写入失败: key=%s value=%s err=%s", textfmt.FormatPlainValue(configKey), textfmt.FormatPlainValue(newValue), textfmt.FormatPlainError(err))
 		return err
 	}

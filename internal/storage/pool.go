@@ -32,6 +32,9 @@ func AddPointsToFusionPool(pointsToAdd int, fallbackChatID ...int64) (int, bool,
 			if err != nil {
 				return err
 			}
+			if parsedPool < 0 {
+				return fmt.Errorf("invalid fusion pool balance: %d", parsedPool)
+			}
 			currentPool = parsedPool
 			return nil
 		}
@@ -102,7 +105,13 @@ func AddPointsToFusionPoolInTx(tx *gorm.DB, pointsToAdd int, fallbackChatID ...i
 		return 0, false, fmt.Errorf("invalid fusion pool points value=%s: %w", textfmt.FormatPlainValue(poolCfg.Value), err)
 	}
 
-	currentPool += pointsToAdd
+	if currentPool < 0 {
+		return 0, false, fmt.Errorf("invalid fusion pool balance: %d", currentPool)
+	}
+	currentPool, err = CheckedPointSum(currentPool, pointsToAdd)
+	if err != nil {
+		return 0, false, err
+	}
 	isBurst := false
 	for currentPool >= 300 {
 		currentPool -= 300

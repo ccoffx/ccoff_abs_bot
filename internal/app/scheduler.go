@@ -48,12 +48,28 @@ func startBackgroundJobs(bot *tgbotapi.BotAPI) {
 		}
 	}()
 
-	go func() {
-		for {
-			runBackgroundSchedulerTickSafely(bot)
-			time.Sleep(1 * time.Minute)
-		}
-	}()
+	// Each job has one owner. Slow network calls cannot delay unrelated jobs or overlap themselves.
+	for name, task := range map[string]func(*tgbotapi.BotAPI, time.Time){
+		"求书": books.RunBookRequestStalePatrolIfNeeded,
+		"新人": account.RunReferralAutoClaimIfNeeded,
+		"恢复": func(_ *tgbotapi.BotAPI, _ time.Time) {
+			if err := account.RetryExpiredAccountReactivations(); err != nil {
+				log.Printf("账号恢复失败: %v", err)
+			}
+		},
+		"风控": game.RunListeningAbuseMonitorIfNeeded,
+		"账号": dailyTask(func(bot *tgbotapi.BotAPI, now time.Time) {
+			runDailyLifecycleIfNeeded(bot, now)
+			if err := retryExpiryNotices(bot, time.Now()); err != nil {
+				log.Printf("预警重试失败: %v", err)
+			}
+		}),
+		"宗门": dailyTask(runSectWeeklyTaskAutoSettlementIfNeeded),
+		"奖池": dailyTask(runDailyFusionPoolCollectIfNeeded),
+		"备份": dailyTask(runAutoBackupIfNeeded),
+	} {
+		go runScheduledTask(bot, name, task)
+	}
 
 	log.Println("✅ 后台任务调度器已启动：每日北京时间 00:00 收尾昨日听书；播放异常风控每日北京时间 00:10 后执行；备份与生命周期任务每日 03:00 后执行。")
 }
@@ -138,44 +154,27 @@ func closePreviousListeningDaySafely(now time.Time) (err error) {
 	return game.ClosePreviousListeningDay(now)
 }
 
-func runBackgroundSchedulerTickSafely(bot *tgbotapi.BotAPI) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("⚠️ 后台任务调度器发生 panic，已恢复: panic=%s", textfmt.FormatPlainValue(r))
-			telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("⚠️ 后台任务调度器发生异常，系统已自动恢复。\n\npanic: %s", textfmt.FormatPlainValue(r)))
+func dailyTask(task func(*tgbotapi.BotAPI, time.Time)) func(*tgbotapi.BotAPI, time.Time) {
+	return func(bot *tgbotapi.BotAPI, now time.Time) {
+		if isDailyOperationsWindowOpen(now) {
+			task(bot, now)
 		}
-	}()
-
-	if bot == nil || storage.DB == nil || config.AppConfig == nil {
-		return
 	}
+}
 
-	now := time.Now()
-
-	// 求书工单滞留巡检：自带 1 小时节流，不依赖每日运营窗口（超时阈值需要小时级精度）。
-	books.RunBookRequestStalePatrolIfNeeded(bot, now)
-
-	// 新人任务自动结算：试用时长以天计、听书进度随时增长，必须 24 小时持续巡检
-	// （自带 5 分钟节流），不能放进每日 03:00 运营窗口。
-	account.RunReferralAutoClaimIfNeeded(bot, now)
-
-	if err := account.RetryExpiredAccountReactivations(); err != nil {
-		log.Printf("账号到期暂停恢复重试失败: %s", textfmt.FormatPlainError(err))
+func runScheduledTask(bot *tgbotapi.BotAPI, name string, task func(*tgbotapi.BotAPI, time.Time)) {
+	for {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("后台任务 %s 异常: %s", name, textfmt.FormatPlainValue(r))
+					telegram.NotifySuperAdminsPlain(bot, fmt.Sprintf("后台任务 %s 异常，下一轮重试。", name))
+				}
+			}()
+			task(bot, time.Now())
+		}()
+		time.Sleep(time.Minute)
 	}
-
-	// 风控自带北京时间 00:10 门槛与重试节流，不依赖 03:00 运营窗口。
-	game.RunListeningAbuseMonitorIfNeeded(bot, now)
-
-	if isDailyOperationsWindowOpen(now) {
-		runDailyLifecycleIfNeeded(bot, now)
-	}
-	if !isDailyOperationsWindowOpen(now) {
-		return
-	}
-
-	runSectWeeklyTaskAutoSettlementIfNeeded(bot, now)
-	runDailyFusionPoolCollectIfNeeded(bot, now)
-	runAutoBackupIfNeeded(bot, now)
 }
 
 func runDailyFusionPoolCollectIfNeeded(bot *tgbotapi.BotAPI, now time.Time) {
@@ -619,9 +618,11 @@ func recordDailyLifecycleStateWriteFailure(bot *tgbotapi.BotAPI, todayKey string
 }
 
 func runAutoBackupIfNeeded(bot *tgbotapi.BotAPI, now time.Time) {
-	if config.AppConfig.BackupGroupID == 0 {
+	if config.AppConfig == nil || config.AppConfig.BackupGroupID == 0 || storage.DB == nil || !autoBackupMu.TryLock() {
 		return
 	}
+
+	defer autoBackupMu.Unlock()
 
 	todayKey := storage.DailyOperationsDateKey(now)
 
@@ -650,32 +651,9 @@ func runAutoBackupIfNeeded(bot *tgbotapi.BotAPI, now time.Time) {
 	}
 	if !lastAttemptAt.IsZero() && storage.DailyOperationsDateKey(lastAttemptAt) == todayKey {
 		delay := autoBackupRetryDelay(retryCount)
-		if time.Since(lastAttemptAt) < delay {
+		if now.Sub(lastAttemptAt) < delay {
 			return
 		}
-	}
-
-	if !autoBackupMu.TryLock() {
-		return
-	}
-	defer autoBackupMu.Unlock()
-
-	lastSuccessDate, err = storage.GetSystemConfigStringChecked(storage.AutoBackupLastSuccessDateKey)
-	if err != nil {
-		recordAutoBackupStateReadFailure(todayKey, storage.AutoBackupLastSuccessDateKey, err)
-		return
-	}
-	if strings.TrimSpace(lastSuccessDate) == todayKey {
-		return
-	}
-
-	retryCount, err = getTodayAutoBackupRetryCountChecked(todayKey)
-	if err != nil {
-		recordAutoBackupStateReadFailure(todayKey, storage.AutoBackupRetryCountKey, err)
-		return
-	}
-	if retryCount >= storage.AutoBackupMaxRetryCount {
-		return
 	}
 
 	runAutoBackupAttempt(bot, now, retryCount)
@@ -685,8 +663,17 @@ func runAutoBackupAttempt(bot *tgbotapi.BotAPI, now time.Time, retryCount int) {
 	todayKey := storage.DailyOperationsDateKey(now)
 	attemptNo := retryCount + 1
 
-	if err := storage.SetSystemConfigStringChecked(storage.AutoBackupLastAttemptAtKey, now.Format(time.RFC3339)); err != nil {
-		recordAutoBackupAttemptStateWriteFailure(bot, todayKey, storage.AutoBackupLastAttemptAtKey, err)
+	// Reserve this attempt before sending. A restart must never pair
+	// today's timestamp with yesterday's exhausted retry count.
+	key := storage.AutoBackupLastAttemptAtKey
+	if err := storage.DB.Transaction(func(tx *gorm.DB) error {
+		if err := storage.UpsertSystemConfigValueInTx(tx, key, now.Format(time.RFC3339)); err != nil {
+			return err
+		}
+		key = storage.AutoBackupRetryCountKey
+		return storage.UpsertSystemConfigValueInTx(tx, key, strconv.Itoa(attemptNo))
+	}); err != nil {
+		recordAutoBackupAttemptStateWriteFailure(bot, todayKey, key, err)
 		return
 	}
 
@@ -694,9 +681,6 @@ func runAutoBackupAttempt(bot *tgbotapi.BotAPI, now time.Time, retryCount int) {
 
 	messageID, err := telegram.SendEncryptedBackupToTelegram(bot, "daily_auto")
 	if err != nil {
-		if writeErr := storage.SetSystemConfigStringChecked(storage.AutoBackupRetryCountKey, strconv.Itoa(attemptNo)); writeErr != nil {
-			recordAutoBackupAttemptStateWriteFailure(bot, todayKey, storage.AutoBackupRetryCountKey, writeErr)
-		}
 		if writeErr := storage.SetSystemConfigStringChecked(storage.AutoBackupLastErrorKey, textfmt.FormatPlainError(err)); writeErr != nil {
 			recordAutoBackupAttemptStateWriteFailure(bot, todayKey, storage.AutoBackupLastErrorKey, writeErr)
 		}
@@ -849,7 +833,10 @@ func formatBackupStatusReport() string {
 		lastError = "无"
 	}
 
-	pinnedMessageID, pinnedMessageIDAvailable := storage.GetSystemConfigStringForStatus(storage.BackupLastPinnedMessageIDKey, "无")
+	pinnedMessageID, pinnedMessageIDAvailable := "无", true
+	if config.AppConfig != nil && config.AppConfig.BackupGroupID != 0 {
+		pinnedMessageID, pinnedMessageIDAvailable = storage.GetSystemConfigStringForStatus(storage.PinKey(storage.BackupLastPinnedMessageIDKey, config.AppConfig.BackupGroupID), "无")
+	}
 	if pinnedMessageID == "" {
 		pinnedMessageID = "无"
 	}

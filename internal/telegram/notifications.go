@@ -4,8 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strconv"
-	"strings"
+	"sync"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -31,6 +30,7 @@ func SendEncryptedBackupToTelegram(bot *tgbotapi.BotAPI, source string) (int, er
 		return 0, fmt.Errorf("未配置 BACKUP_GROUP_ID，无法发送备份")
 	}
 
+	chatID := config.AppConfig.BackupGroupID
 	backupPath, cleanup, err := backup.CreateEncryptedDBBackup()
 	if err != nil {
 		return 0, fmt.Errorf("创建加密数据库备份失败: %w", err)
@@ -75,7 +75,7 @@ func SendEncryptedBackupToTelegram(bot *tgbotapi.BotAPI, source string) (int, er
 			caption += fmt.Sprintf("\n📎 分片：`%d/%d`（请按顺序保存后合并再解密）", i+1, totalParts)
 		}
 
-		doc := tgbotapi.NewDocument(config.AppConfig.BackupGroupID, tgbotapi.FilePath(partPath))
+		doc := tgbotapi.NewDocument(chatID, tgbotapi.FilePath(partPath))
 		doc.Caption = caption
 		doc.ParseMode = "Markdown"
 
@@ -83,39 +83,36 @@ func SendEncryptedBackupToTelegram(bot *tgbotapi.BotAPI, source string) (int, er
 		if sendErr != nil {
 			return 0, fmt.Errorf("发送 Telegram 备份文件失败: part=%d/%d err=%w", i+1, totalParts, sendErr)
 		}
+		if sentMsg.Chat.ID != doc.ChatID {
+			return 0, fmt.Errorf("备份分片回执群组不匹配: part=%d/%d", i+1, totalParts)
+		}
 		lastMessageID = sentMsg.MessageID
 	}
 
-	if lastMessageID > 0 {
+	if lastMessageID > 0 && config.AppConfig.BackupGroupID == chatID {
 		pinLatestBackupMessage(bot, lastMessageID)
 	}
 
 	return lastMessageID, nil
 }
 
+var backupPinMu sync.Mutex
+
 func pinLatestBackupMessage(bot *tgbotapi.BotAPI, messageID int) {
-	if bot == nil || config.AppConfig == nil || config.AppConfig.BackupGroupID == 0 || messageID == 0 {
+	if bot == nil || config.AppConfig == nil || config.AppConfig.BackupGroupID == 0 || messageID <= 0 {
 		return
 	}
 
-	rawOldMsgID, err := storage.GetSystemConfigStringChecked(storage.BackupLastPinnedMessageIDKey)
+	backupPinMu.Lock()
+	defer backupPinMu.Unlock()
+	chatID := config.AppConfig.BackupGroupID
+	oldMsgID, err := storage.PinnedMessageID(storage.BackupLastPinnedMessageIDKey, chatID)
 	if err != nil {
 		recordBackupPinStateReadFailure(bot, storage.BackupLastPinnedMessageIDKey, err)
 		return
 	}
-
-	oldMsgID := 0
-	rawOldMsgID = strings.TrimSpace(rawOldMsgID)
-	if rawOldMsgID != "" {
-		parsedOldMsgID, parseErr := strconv.Atoi(rawOldMsgID)
-		if parseErr != nil {
-			recordBackupPinStateReadFailure(bot, storage.BackupLastPinnedMessageIDKey, fmt.Errorf("invalid backup pinned message id %s: %w", textfmt.FormatPlainValue(rawOldMsgID), parseErr))
-			return
-		}
-		oldMsgID = parsedOldMsgID
-	}
 	pinCfg := tgbotapi.PinChatMessageConfig{
-		ChatID:              config.AppConfig.BackupGroupID,
+		ChatID:              chatID,
 		MessageID:           messageID,
 		DisableNotification: true,
 	}
@@ -131,12 +128,12 @@ func pinLatestBackupMessage(bot *tgbotapi.BotAPI, messageID int) {
 		return
 	}
 
-	if err := storage.SetSystemConfigStringChecked(storage.BackupLastPinnedMessageIDKey, strconv.Itoa(messageID)); err != nil {
+	if err := storage.SavePinnedMessageID(storage.BackupLastPinnedMessageIDKey, chatID, messageID); err != nil {
 		recordBackupPinStateWriteFailure(bot, storage.BackupLastPinnedMessageIDKey, err)
 		return
 	}
 	if oldMsgID > 0 && oldMsgID != messageID {
-		unpinCfg := tgbotapi.UnpinChatMessageConfig{ChatID: config.AppConfig.BackupGroupID, MessageID: oldMsgID}
+		unpinCfg := tgbotapi.UnpinChatMessageConfig{ChatID: chatID, MessageID: oldMsgID}
 		if _, err := bot.Request(unpinCfg); err != nil && !IsTerminalTelegramUnpinError(err) {
 			storage.SetSystemConfigError(storage.BackupLastPinErrorKey, err)
 			log.Printf("⚠️ 备份消息发送成功，但取消旧备份置顶失败: old_message_id=%d new_message_id=%d err=%s", oldMsgID, messageID, textfmt.FormatTelegramSendError(err))
@@ -196,7 +193,7 @@ func notifySuperAdminMessage(bot *tgbotapi.BotAPI, msg tgbotapi.MessageConfig) b
 	if bot == nil || config.AppConfig == nil || !config.AppConfig.AdminIDs[adminID] {
 		return false
 	}
-	if !EnqueueNoAutoDelete(bot, msg, "super_admin_notice", telegramAsyncPriorityHigh, "") {
+	if !EnqueueNoAutoDelete(bot, msg, "super_admin_notice", TelegramAsyncPriorityHigh, "") {
 		log.Printf("⚠️ 通知管理员入队失败: admin=%d", adminID)
 		return false
 	}

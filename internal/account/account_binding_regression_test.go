@@ -3,6 +3,7 @@ package account
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -357,5 +358,58 @@ func TestRenameRejectsChangedAccountSnapshot(t *testing.T) {
 	}
 	if err := RenameLocalUsernameWithAudit(u.TelegramID, u.Username, "renamed", u.AbsUserID); err != nil {
 		t.Fatalf("matching account snapshot failed: %v", err)
+	}
+}
+
+func TestRebindRejectsBalanceOverflow(t *testing.T) {
+	u := auditAccountSetup(t)
+	if err := storage.DB.Create(&model.User{TelegramID: 202, Points: math.MaxInt}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := RebindLocalUserWithAudit(202, u.ID, u.AbsUserID); !errors.Is(err, storage.ErrPointOverflow) {
+		t.Fatalf("expected overflow, got %v", err)
+	}
+	for id, want := range map[int64]int{101: u.Points, 202: math.MaxInt} {
+		var got model.User
+		if err := storage.DB.First(&got, "telegram_id = ?", id).Error; err != nil || got.Points != want {
+			t.Fatal(id, got.Points, err)
+		}
+	}
+}
+
+func TestRebindRejectsInventoryOverflow(t *testing.T) {
+	u := auditAccountSetup(t)
+	for id, qty := range map[int64]int{101: 1, 202: math.MaxInt} {
+		if err := storage.DB.Create(&model.Inventory{UserID: id, ItemName: "herb", Quantity: qty}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RebindLocalUserWithAudit(202, u.ID, u.AbsUserID); !errors.Is(err, ErrRebindAssetConflict) {
+		t.Fatalf("expected inventory conflict, got %v", err)
+	}
+	for id, qty := range map[int64]int{101: 1, 202: math.MaxInt} {
+		var inv model.Inventory
+		if err := storage.DB.First(&inv, "user_id = ? AND item_name = ?", id, "herb").Error; err != nil || inv.Quantity != qty {
+			t.Fatal(id, inv.Quantity, err)
+		}
+	}
+}
+
+func TestRebindRollsBackSkippedWalletMerge(t *testing.T) {
+	u := auditAccountSetup(t)
+	if err := storage.DB.Create(&model.User{TelegramID: 202, Points: 25}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.DB.Exec("CREATE TRIGGER skip_merge BEFORE UPDATE OF points ON users BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := RebindLocalUserWithAudit(202, u.ID, u.AbsUserID); err == nil {
+		t.Fatal("wallet lost after skipped update")
+	}
+	for id, want := range map[int64]int{101: u.Points, 202: 25} {
+		var got model.User
+		if err := storage.DB.First(&got, "telegram_id = ?", id).Error; err != nil || got.Points != want {
+			t.Fatal(id, got.Points, err)
+		}
 	}
 }

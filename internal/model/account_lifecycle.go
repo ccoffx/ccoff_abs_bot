@@ -21,4 +21,8 @@ type AccountLifecycleClaim struct {
 type AccountLifecycleNotice struct {
 	UserRowID uint   `gorm:"primaryKey;autoIncrement:false"`
 	Day       string `gorm:"primaryKey"`
+	// Legacy rows with no retry timestamp are already delivered.
+	NextRetryAt *time.Time `gorm:"index"`
+	Attempts    int
+	Forbidden   bool
 }

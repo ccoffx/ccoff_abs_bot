@@ -64,17 +64,47 @@ func SendAutoDelete(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable) (tgbotap
 	return SendAutoDeleteLiteral(bot, PrepareCopyable(chattable))
 }
 
+// SendChecked preserves prepared text and entities. An incomplete receipt
+// is an uncertain send, not proof that Telegram rejected the message.
+func SendChecked(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable) (tgbotapi.Message, error) {
+	msg, err := bot.Send(chattable)
+	if err != nil {
+		return msg, err
+	}
+	if msg.MessageID <= 0 || msg.Chat == nil || msg.Chat.ID == 0 {
+		return tgbotapi.Message{}, errors.New("incomplete Telegram message receipt")
+	}
+	return msg, nil
+}
+
+func messageTarget(chattable tgbotapi.Chattable) int64 {
+	switch c := chattable.(type) {
+	case tgbotapi.MessageConfig:
+		return c.ChatID
+	case *tgbotapi.MessageConfig:
+		return c.ChatID
+	case tgbotapi.PhotoConfig:
+		return c.ChatID
+	case *tgbotapi.PhotoConfig:
+		return c.ChatID
+	}
+	return 0
+}
+
 // SendAutoDeleteLiteral sends a prepared message without interpreting its text as copyable markup.
 func SendAutoDeleteLiteral(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable) (tgbotapi.Message, error) {
-	sentMsg, err := bot.Send(chattable)
+	sentMsg, err := SendChecked(bot, chattable)
 	if err == nil && sentMsg.Chat.ID < 0 {
+		if target := messageTarget(chattable); target != 0 && target != sentMsg.Chat.ID {
+			return tgbotapi.Message{}, errors.New("Telegram auto-delete receipt has unexpected chat")
+		}
 		registerAutoDeleteMessage(sentMsg.Chat.ID, sentMsg.MessageID, botMessageAutoDeleteDelay)
 	}
 	return sentMsg, err
 }
 
 func SendNoAutoDelete(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable) (tgbotapi.Message, error) {
-	return bot.Send(PrepareCopyable(chattable))
+	return SendChecked(bot, PrepareCopyable(chattable))
 }
 
 func EnqueueAutoDelete(bot *tgbotapi.BotAPI, chattable tgbotapi.Chattable, kind string, priority telegramAsyncPriority, dedupeKey string) bool {
@@ -183,10 +213,7 @@ func IsTerminalTelegramUnpinError(err error) bool {
 	errText := strings.ToLower(err.Error())
 	return strings.Contains(errText, "message to unpin not found") ||
 		strings.Contains(errText, "message not found") ||
-		strings.Contains(errText, "message can't be unpinned") ||
-		strings.Contains(errText, "message is not pinned") ||
-		strings.Contains(errText, "not enough rights") ||
-		strings.Contains(errText, "not enough rights to manage pinned messages")
+		strings.Contains(errText, "message is not pinned")
 }
 
 func SendLongPlainText(bot *tgbotapi.BotAPI, chatID int64, text string) {
@@ -258,4 +285,11 @@ func SplitMessageText(text string) []string {
 		return []string{""}
 	}
 	return parts
+}
+
+// IsForbidden identifies permanent recipient-side delivery failures.
+func IsForbidden(err error) bool {
+	var ptr *tgbotapi.Error
+	var value tgbotapi.Error
+	return errors.As(err, &ptr) && ptr.Code == 403 || errors.As(err, &value) && value.Code == 403
 }

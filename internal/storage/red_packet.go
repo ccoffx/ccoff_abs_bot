@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -40,23 +41,32 @@ func CreateRedPacketInTx(tx *gorm.DB, packet *model.RedPacket) error {
 // RedPacketLifetime is measured from creation, never from notice publication or retry.
 const RedPacketLifetime = 24 * time.Hour
 
+// ActiveRedPacketSQL is shared by claim selection, the final debit and notices.
+// Bind the earliest permitted creation time. Each share must have at least one point.
+const ActiveRedPacketSQL = "julianday(created_at) > julianday(?) AND left_count > 0 AND left_points >= left_count"
+
 // SettleExpiredRedPackets atomically closes packets and recycles their remainder.
 // The CAS and pool write share a transaction, so claims, retries and restarts
 // cannot spend or return the same points twice. Announcement receipts are kept
 // until Telegram confirms deletion.
 func SettleExpiredRedPackets(now time.Time) error {
-	return RunFusionPoolLockedTransaction(func(tx *gorm.DB) error {
+	var invalid error
+	err := RunFusionPoolLockedTransaction(func(tx *gorm.DB) error {
 		var packets []model.RedPacket
-		if err := tx.Where("is_finished = ? AND created_at <= ?", false, now.Add(-RedPacketLifetime)).Order("created_at asc, id asc").Find(&packets).Error; err != nil {
+		if err := tx.Where("is_finished = ? AND julianday(created_at) <= julianday(?)", false, now.Add(-RedPacketLifetime)).Order("julianday(created_at) asc, id asc").Find(&packets).Error; err != nil {
 			return err
 		}
 		for _, packet := range packets {
 			if packet.LeftPoints < 0 {
-				return fmt.Errorf("negative red packet balance: %s", packet.ID)
+				// Leave bad data untouched for repair without rolling back healthy packets.
+				if invalid == nil {
+					invalid = fmt.Errorf("negative red packet balance: %s", packet.ID)
+				}
+				continue
 			}
 			res := tx.Model(&model.RedPacket{}).Where("id = ? AND is_finished = ? AND left_count = ? AND left_points = ?", packet.ID, false, packet.LeftCount, packet.LeftPoints).Updates(map[string]any{
 				"is_finished": true, "left_count": 0, "left_points": 0,
-				"expired_at": now, "returned_points": packet.LeftPoints, "notice_retry_at": nil,
+				"expired_at": now, "returned_points": packet.LeftPoints,
 			})
 			if res.Error != nil {
 				return res.Error
@@ -70,4 +80,5 @@ func SettleExpiredRedPackets(now time.Time) error {
 		}
 		return nil
 	})
+	return errors.Join(err, invalid)
 }

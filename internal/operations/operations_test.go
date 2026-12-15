@@ -2,6 +2,7 @@ package operations
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"ccoff-abs-bot/internal/abs"
+	"ccoff-abs-bot/internal/backup"
 )
 
 func createDB(t *testing.T) (string, *sql.DB) {
@@ -190,5 +192,55 @@ func TestListeningBooksPreflight(t *testing.T) {
 				t.Fatalf("want %q, got %v", test.wantError, err)
 			}
 		})
+	}
+}
+
+func TestEncryptedBackupRecoversPendingMemberEvents(t *testing.T) {
+	database, _ := createDB(t)
+	dir := database + ".members-123"
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"update_id":42,"chat_member":{}}`
+	if err := os.WriteFile(filepath.Join(dir, "00000000000000000042.json"), []byte(payload), 0600); err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Repeat("b", 64)
+	archive := filepath.Join(t.TempDir(), "events.enc")
+	if err := Backup(database, archive, key); err != nil {
+		t.Fatal(err)
+	}
+	restored := filepath.Join(t.TempDir(), "restored.db")
+	if err := Restore(archive, restored, key); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	fail := errors.New("disk unavailable")
+	reject := func(int64, []byte) error { return fail }
+	if err := backup.RestoreMemberEvents(db, 456, reject); err != nil {
+		t.Fatal("wrong bot", err)
+	}
+	if err := backup.RestoreMemberEvents(db, 123, reject); !errors.Is(err, fail) {
+		t.Fatal("missing pending event", err)
+	}
+	var count int
+	for range 2 {
+		if err := backup.RestoreMemberEvents(db, 123, func(id int64, data []byte) error {
+			if id != 42 || string(data) != payload {
+				t.Fatal(id, string(data))
+			}
+			count++
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count != 1 {
+		t.Fatal(count)
 	}
 }

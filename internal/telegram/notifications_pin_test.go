@@ -25,6 +25,8 @@ func TestBackupPinReplacementPreservesStateAndErrors(t *testing.T) {
 		failWrite, wantError           bool
 		calls                          []string
 	}{
+		{"legacy", "", "42", false, false, []string{"pinChatMessage"}},
+		{"changed group", "", "42", false, false, []string{"pinChatMessage"}},
 		{"success", "", "42", false, false, []string{"pinChatMessage", "unpinChatMessage"}},
 		{"pin rejected", "pinChatMessage", "41", false, true, []string{"pinChatMessage"}},
 		{"state write failed", "", "41", true, true, []string{"pinChatMessage"}},
@@ -51,6 +53,15 @@ func TestBackupPinReplacementPreservesStateAndErrors(t *testing.T) {
 			}
 			if err := storage.SetSystemConfigStringChecked(storage.BackupLastPinnedMessageIDKey, "41"); err != nil {
 				t.Fatal(err)
+			}
+			if tc.name != "legacy" {
+				group := int64(-100)
+				if tc.name == "changed group" {
+					group = -999
+				}
+				if err := storage.SavePinnedMessageID(storage.BackupLastPinnedMessageIDKey, group, 41); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.failWrite {
 				if err := db.Exec(`CREATE TRIGGER reject_pin_state BEFORE UPDATE ON system_configs WHEN NEW.key = 'backup_last_pinned_message_id' BEGIN SELECT RAISE(ABORT, 'state unavailable'); END`).Error; err != nil {
@@ -90,6 +101,10 @@ func TestBackupPinReplacementPreservesStateAndErrors(t *testing.T) {
 			pinnedID, err := storage.GetSystemConfigStringChecked(storage.BackupLastPinnedMessageIDKey)
 			if err != nil || pinnedID != tc.wantID {
 				t.Fatalf("incorrect pin receipt: id=%s want=%s error=%v", pinnedID, tc.wantID, err)
+			}
+			scoped, err := storage.GetSystemConfigStringChecked(storage.PinKey(storage.BackupLastPinnedMessageIDKey, -100))
+			if err != nil || scoped != tc.wantID {
+				t.Fatal("inconsistent chat receipt", scoped, err)
 			}
 			pinErr, err := storage.GetSystemConfigStringChecked(storage.BackupLastPinErrorKey)
 			if err != nil || (pinErr != "") != tc.wantError {

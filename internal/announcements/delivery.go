@@ -22,6 +22,8 @@ import (
 	"ccoff-abs-bot/internal/textfmt"
 )
 
+const deliveryAttemptLimit = 3
+
 var dispatchMu sync.Mutex
 
 func Target() int64 {
@@ -83,11 +85,14 @@ func QueueEdit(db *gorm.DB, key, parent, kind, text string, actor int64, remind 
 	return Queue(db, model.AnnouncementDelivery{Key: key, ParentKey: parent, Kind: kind, TargetChatID: root.TargetChatID, ReminderGroupID: group, ActorID: actor, Text: text, MarkupJSON: root.MarkupJSON})
 }
 func MessageLink(chatID int64, username string, messageID int) string {
+	if messageID <= 0 {
+		return ""
+	}
 	if username != "" {
 		return fmt.Sprintf("https://t.me/%s/%d", strings.TrimPrefix(username, "@"), messageID)
 	}
 	id := strconv.FormatInt(chatID, 10)
-	if !strings.HasPrefix(id, "-100") || messageID <= 0 {
+	if !strings.HasPrefix(id, "-100") || len(id) == 4 {
 		return ""
 	}
 	return fmt.Sprintf("https://t.me/c/%s/%d", strings.TrimPrefix(id, "-100"), messageID)
@@ -106,14 +111,26 @@ func receipt(bot *tgbotapi.BotAPI, d model.AnnouncementDelivery, text string) {
 	}
 }
 func Recover(db *gorm.DB) error {
-	// A send may already be visible. Edits are safe to retry, new sends are not.
-	if err := db.Model(&model.AnnouncementDelivery{}).Where("state = ? AND parent_key = ?", "sending", "").Updates(map[string]any{"state": "uncertain", "last_error": "process restarted while sending; inspect channel before retry"}).Error; err != nil {
-		return err
-	}
-	if err := db.Model(&model.AnnouncementDelivery{}).Where("state = ? AND parent_key <> ?", "sending", "").Update("state", "pending").Error; err != nil {
-		return err
-	}
-	return db.Model(&model.AnnouncementDelivery{}).Where("reminder_state = ?", "sending").Update("reminder_state", "uncertain").Error
+	return db.Transaction(func(tx *gorm.DB) error {
+		// A missing receipt cannot be used for a link or an edit. Require
+		// the operator to confirm the existing post before releasing either.
+		if err := tx.Model(&model.AnnouncementDelivery{}).Where("state = ? AND COALESCE(message_id,0) <= 0", "sent").
+			Updates(map[string]any{"state": "uncertain", "last_error": "missing Telegram message id; inspect channel before retry"}).Error; err != nil {
+			return err
+		}
+		// A send may already be visible. Edits are safe to retry, new sends are not.
+		if err := tx.Model(&model.AnnouncementDelivery{}).Where("state = ? AND COALESCE(parent_key, '') = ?", "sending", "").Updates(map[string]any{"state": "uncertain", "last_error": "process restarted while sending; inspect channel before retry"}).Error; err != nil {
+			return err
+		}
+		// Attempts are reserved before the Telegram call. An interrupted final
+		// edit must remain dispatchable, including rows left pending by older versions.
+		if err := tx.Model(&model.AnnouncementDelivery{}).
+			Where("parent_key <> ? AND (state = ? OR (state = ? AND attempts >= ?))", "", "sending", "pending", deliveryAttemptLimit).
+			Updates(map[string]any{"state": "pending", "attempts": gorm.Expr("MIN(attempts, ?)", deliveryAttemptLimit-1)}).Error; err != nil {
+			return err
+		}
+		return tx.Model(&model.AnnouncementDelivery{}).Where("reminder_state = ?", "sending").Update("reminder_state", "uncertain").Error
+	})
 }
 func definite(err error) bool {
 	var apiErr *tgbotapi.Error
@@ -148,48 +165,107 @@ func Dispatch(bot *tgbotapi.BotAPI, renderText func(model.AnnouncementDelivery) 
 	dispatchMu.Lock()
 	defer dispatchMu.Unlock()
 	var rows []model.AnnouncementDelivery
-	if err := storage.DB.Where("state IN ? AND attempts < ? AND retry_at <= ?", []string{"pending", "failed"}, 3, time.Now()).Where("parent_key = ? OR EXISTS (SELECT 1 FROM announcement_deliveries AS parent WHERE parent.key = announcement_deliveries.parent_key AND parent.state = ?)", "", "sent").Order("id asc").Limit(30).Find(&rows).Error; err != nil {
+	if err := storage.DB.Where("state IN ? AND attempts < ? AND retry_at <= ?", []string{"pending", "failed"}, deliveryAttemptLimit, time.Now()).
+		Where(`COALESCE(parent_key, '') = '' OR EXISTS (
+			SELECT 1 FROM announcement_deliveries AS parent
+			WHERE parent.key = announcement_deliveries.parent_key
+			AND parent.state = 'sent' AND parent.message_id > 0)`).
+		Order("id asc").Limit(30).Find(&rows).Error; err != nil {
 		log.Printf("announcement queue read: %s", textfmt.FormatPlainError(err))
 		return
 	}
 	for _, d := range rows {
-		if d.Attempts < 3 {
-			deliver(bot, &d, renderText)
-		}
+		deliver(bot, &d, renderText)
 	}
 	var reminders []model.AnnouncementDelivery
-	if err := storage.DB.Where("state = ? AND reminder_state IN ? AND reminder_attempts < ? AND retry_at <= ?", "sent", []string{"pending", "failed"}, 3, time.Now()).Order("id asc").Limit(30).Find(&reminders).Error; err != nil {
+	if err := storage.DB.Where("state = ? AND message_id > 0 AND reminder_state IN ? AND reminder_attempts < ? AND retry_at <= ?", "sent", []string{"pending", "failed"}, deliveryAttemptLimit, time.Now()).Order("id asc").Limit(30).Find(&reminders).Error; err != nil {
 		return
 	}
 	for _, d := range reminders {
 		remind(bot, &d)
 	}
 }
+func lotteryIntroID(key string) (uint64, error) {
+	raw, ok := strings.CutPrefix(key, "lottery:")
+	raw, suffix := strings.CutSuffix(raw, ":intro")
+	id, err := strconv.ParseUint(raw, 10, 63)
+	if !ok || !suffix || err != nil || id == 0 {
+		return 0, fmt.Errorf("invalid lottery announcement key")
+	}
+	return id, nil
+}
+
+// Each edit carries a complete replacement. A later sibling supersedes
+// both the older edit and any outstanding reminder for that version.
+func newerEdit(d *model.AnnouncementDelivery) (bool, error) {
+	parent := d.ParentKey
+	if parent == "" {
+		parent = d.Key
+	}
+	var found int
+	err := storage.DB.Model(&model.AnnouncementDelivery{}).Select("1").
+		Where("parent_key = ? AND id > ?", parent, d.ID).Limit(1).Scan(&found).Error
+	return found == 1, err
+}
+
 func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText func(model.AnnouncementDelivery) (MessageBody, error)) {
+	var keyErr error
 	if d.Kind == "lottery_intro" {
-		parts := strings.Split(d.Key, ":")
-		if len(parts) != 3 {
-			fail(bot, d, fmt.Errorf("invalid lottery announcement key"), true)
-			return
-		}
-		var a model.LotteryActivity
-		if err := storage.DB.First(&a, parts[1]).Error; err != nil {
-			return
-		}
-		if a.Status != "active" && a.Status != "drawing" {
-			if err := storage.DB.Model(d).Updates(map[string]any{"state": "superseded", "reminder_state": "none"}).Error; err == nil {
-				audit(storage.DB, *d, "SUPERSEDED")
+		id, err := lotteryIntroID(d.Key)
+		if err != nil {
+			// Claim the attempt below so malformed rows also exhaust their budget.
+			keyErr = err
+		} else {
+			var a model.LotteryActivity
+			err := storage.DB.First(&a, id).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				log.Printf("lottery announcement lookup: %s", textfmt.FormatPlainError(err))
+				return
 			}
+			if err != nil || (a.Status != "active" && a.Status != "drawing") {
+				if err := storage.DB.Model(d).Updates(map[string]any{"state": "superseded", "reminder_state": "none"}).Error; err == nil {
+					audit(storage.DB, *d, "SUPERSEDED")
+				}
+				return
+			}
+		}
+	}
+	claim := map[string]any{"state": "sending", "attempts": gorm.Expr("attempts + 1")}
+	// A campaign may have ended after a rejected send or while an operator
+	// was checking an uncertain one. Publish the terminal text on retry.
+	if d.ParentKey == "" && (d.Kind == "registration_open" || d.Kind == "compensation") {
+		endKind := "registration_closed"
+		if d.Kind == "compensation" {
+			endKind = "compensation_done"
+		}
+		var end model.AnnouncementDelivery
+		err := storage.DB.Where("parent_key = ? AND kind = ?", d.Key, endKind).Order("id DESC").First(&end).Error
+		if err == nil {
+			d.Kind, d.Text, d.TextEntitiesJSON, d.MarkupJSON = end.Kind, end.Text, end.TextEntitiesJSON, ""
+			claim["kind"], claim["text"], claim["text_entities_json"], claim["markup_json"] = d.Kind, d.Text, d.TextEntitiesJSON, ""
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Printf("campaign announcement lookup: %s", textfmt.FormatPlainError(err))
 			return
 		}
 	}
 
 	if d.ParentKey != "" {
+		if newer, err := newerEdit(d); err != nil {
+			log.Printf("announcement edit order: %s", textfmt.FormatPlainError(err))
+			return
+		} else if newer {
+			if err := storage.DB.Model(d).Updates(map[string]any{"state": "superseded", "reminder_state": "none"}).Error; err != nil {
+				log.Printf("announcement supersede: %s", textfmt.FormatPlainError(err))
+			} else {
+				audit(storage.DB, *d, "SUPERSEDED")
+			}
+			return
+		}
 		var root model.AnnouncementDelivery
 		if err := storage.DB.Where("key = ?", d.ParentKey).First(&root).Error; err != nil {
 			return
 		}
-		if root.State != "sent" || root.MessageID == 0 {
+		if root.State != "sent" || root.MessageID <= 0 {
 			return
 		}
 		d.MessageID = root.MessageID
@@ -197,12 +273,17 @@ func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText fun
 			d.MarkupJSON = root.MarkupJSON
 		}
 	}
-	res := storage.DB.Model(d).Where("state IN ?", []string{"pending", "failed"}).Updates(map[string]any{"state": "sending", "attempts": gorm.Expr("attempts + 1"), "message_id": d.MessageID})
+	claim["message_id"] = d.MessageID
+	res := storage.DB.Model(d).Where("state IN ? AND attempts < ?", []string{"pending", "failed"}, deliveryAttemptLimit).Updates(claim)
 	if res.Error != nil || res.RowsAffected != 1 {
 		return
 	}
 	d.State = "sending"
 	d.Attempts++
+	if keyErr != nil {
+		fail(bot, d, keyErr, true)
+		return
+	}
 	var body MessageBody
 	var renderErr error
 	if renderText != nil {
@@ -276,7 +357,10 @@ func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText fun
 		if d.MarkupJSON != "" {
 			send.ReplyMarkup = markup
 		}
-		msg, err = bot.Send(send)
+		msg, err = telegram.SendChecked(bot, send)
+		if err == nil && msg.Chat.ID != d.TargetChatID {
+			err = errors.New("announcement receipt has unexpected chat")
+		}
 	}
 	if err != nil {
 		fail(bot, d, err, d.ParentKey != "" || definite(err))
@@ -285,7 +369,7 @@ func deliver(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery, renderText fun
 	if d.ParentKey == "" {
 		d.MessageID = msg.MessageID
 	}
-	if d.MessageID == 0 {
+	if d.MessageID <= 0 {
 		fail(bot, d, fmt.Errorf("Telegram returned no message id"), false)
 		return
 	}
@@ -376,11 +460,12 @@ func pinLottery(bot *tgbotapi.BotAPI, d model.AnnouncementDelivery) {
 	}
 }
 func remind(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery) {
-	var newer int64
-	if err := storage.DB.Model(&model.AnnouncementDelivery{}).Where("parent_key = ?", d.Key).Count(&newer).Error; err != nil {
+	newer, err := newerEdit(d)
+	if err != nil {
+		log.Printf("announcement reminder order: %s", textfmt.FormatPlainError(err))
 		return
 	}
-	if newer > 0 {
+	if newer {
 		_ = storage.DB.Model(d).Update("reminder_state", "superseded").Error
 		return
 	}
@@ -391,6 +476,23 @@ func remind(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery) {
 	chat, err := bot.GetChat(tgbotapi.ChatInfoConfig{ChatConfig: tgbotapi.ChatConfig{ChatID: d.TargetChatID}})
 	if err != nil {
 		failReminder(bot, d, err, true)
+		return
+	}
+	// The channel lookup can overlap a queued edit. Do not announce
+	// obsolete content or construct a link from another chat's metadata.
+	if chat.ID != d.TargetChatID {
+		failReminder(bot, d, errors.New("unexpected announcement chat metadata"), true)
+		return
+	}
+	newer, err = newerEdit(d)
+	if err != nil {
+		failReminder(bot, d, err, true)
+		return
+	}
+	if newer {
+		if err := storage.DB.Model(d).Update("reminder_state", "superseded").Error; err != nil {
+			log.Printf("announcement supersede reminder: %s", textfmt.FormatPlainError(err))
+		}
 		return
 	}
 	// Telegram automatically forwards channel posts to their linked discussion
@@ -410,6 +512,10 @@ func remind(bot *tgbotapi.BotAPI, d *model.AnnouncementDelivery) {
 	msg, err := telegram.SendAutoDelete(bot, tgbotapi.NewMessage(d.ReminderGroupID, title+"\n详情见频道："+link))
 	if err != nil {
 		failReminder(bot, d, err, definite(err))
+		return
+	}
+	if msg.Chat.ID != d.ReminderGroupID {
+		failReminder(bot, d, errors.New("reminder receipt has unexpected chat"), false)
 		return
 	}
 	if err = storage.DB.Model(d).Updates(map[string]any{"reminder_state": "sent", "reminder_message_id": msg.MessageID, "last_error": ""}).Error; err != nil {

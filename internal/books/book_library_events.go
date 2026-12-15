@@ -22,7 +22,6 @@ import (
 const (
 	bookLibraryEventLookback     = 72 * time.Hour
 	bookLibraryEventCollectEvery = 5 * time.Minute
-	bookLibraryEventScanLimit    = 5
 )
 
 var (
@@ -75,77 +74,56 @@ func scanAndPersistBookLibraryEvents(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if len(libraries) == 0 {
-		return nil
+	var candidates []BookAnnouncementCandidate
+	if len(libraries) > 0 {
+		candidates, err = scanRecentLibraryItems(abs.DefaultClient, libraries, bookLibraryEventLookback, now)
 	}
-
-	libraryNames := make(map[string]string, len(libraries))
-	for _, library := range libraries {
-		libraryNames[strings.TrimSpace(library.ID)] = strings.TrimSpace(library.Name)
+	if saveErr := persistLibraryEvents(candidates, now); saveErr != nil {
+		return saveErr
 	}
+	return err
+}
 
-	events := make([]model.BookLibraryEvent, 0, 64)
-	for _, library := range libraries {
-		libraryID := strings.TrimSpace(library.ID)
-		if libraryID == "" {
-			continue
+func persistLibraryEvents(candidates []BookAnnouncementCandidate, now time.Time) error {
+	events := make([]model.BookLibraryEvent, 0, len(candidates))
+	for _, candidate := range candidates {
+		events = append(events, model.BookLibraryEvent{
+			ItemID: candidate.ItemID, LibraryID: candidate.LibraryID, LibraryName: candidate.LibraryName,
+			Title: candidate.Title, Narrators: candidate.Narrators, RecentAt: candidate.RecentAt,
+			Source: "scan", FirstSeenAt: now, UpdatedAt: now,
+		})
+	}
+	if len(events) > 0 {
+		if err := storage.DB.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "item_id"}},
+			// Background and on-demand scans can complete out of order.
+			// UpdatedAt records the scan start, not the database write time.
+			Where: clause.Where{Exprs: []clause.Expression{gorm.Expr(
+				"updated_at IS NULL OR julianday(excluded.updated_at) >= julianday(updated_at)",
+			)}},
+			DoUpdates: clause.Assignments(map[string]interface{}{
+				"library_id":   gorm.Expr("excluded.library_id"),
+				"library_name": gorm.Expr("excluded.library_name"),
+				"title":        gorm.Expr("excluded.title"),
+				"narrators":    gorm.Expr("excluded.narrators"),
+				"recent_at":    gorm.Expr("excluded.recent_at"),
+				"source":       gorm.Expr("excluded.source"),
+				// Preserve the first time the event was seen locally.
+				"updated_at": gorm.Expr("excluded.updated_at"),
+			}),
+		}).CreateInBatches(&events, 50).Error; err != nil {
+			return err
 		}
-		// 只读取每个媒体库按 addedAt 倒序的最新 5 条，足够覆盖近期新增且不会给 ABS 造成压力。
-		items, pageErr := getRecentAbsLibraryItemsPage(abs.DefaultClient, libraryID, bookLibraryEventScanLimit, 0)
-		if pageErr != nil {
-			log.Printf("求书入库事件 ABS 最新条目读取失败: library=%s err=%s", textfmt.FormatPlainValue(libraryID), textfmt.FormatPlainError(pageErr))
-		} else {
-			for _, item := range items {
-				candidate := bookAnnouncementCandidateFromItem(item, libraryNames)
-				if candidate.ItemID == "" || candidate.RecentAt.IsZero() {
-					continue
-				}
-				if candidate.RecentAt.Before(now.Add(-bookLibraryEventLookback)) {
-					continue
-				}
-				events = append(events, model.BookLibraryEvent{
-					ItemID:      candidate.ItemID,
-					LibraryID:   candidate.LibraryID,
-					LibraryName: candidate.LibraryName,
-					Title:       candidate.Title,
-					Narrators:   candidate.Narrators,
-					RecentAt:    candidate.RecentAt,
-					Source:      "scan",
-					FirstSeenAt: now,
-				})
-			}
-		}
 	}
-
-	if len(events) == 0 {
-		return nil
-	}
-
-	if err := storage.DB.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "item_id"}},
-		DoUpdates: clause.Assignments(map[string]interface{}{
-			"library_id":   gorm.Expr("excluded.library_id"),
-			"library_name": gorm.Expr("excluded.library_name"),
-			"title":        gorm.Expr("excluded.title"),
-			"narrators":    gorm.Expr("excluded.narrators"),
-			"recent_at":    gorm.Expr("excluded.recent_at"),
-			"source":       gorm.Expr("excluded.source"),
-			// Preserve the first time the event was seen locally.
-			"updated_at": gorm.Expr("excluded.updated_at"),
-		}),
-	}).CreateInBatches(&events, 50).Error; err != nil {
-		return err
-	}
-
 	// 清理太久以前的事件，避免表无限增长。
 	cutoff := now.Add(-bookLibraryEventLookback)
-	if err := storage.DB.Where("recent_at < ?", cutoff).Delete(&model.BookLibraryEvent{}).Error; err != nil {
+	if err := storage.DB.Where("julianday(recent_at) < julianday(?)", cutoff).Delete(&model.BookLibraryEvent{}).Error; err != nil {
 		log.Printf("⚠️ 清理过期求书入库事件失败: %s", textfmt.FormatPlainError(err))
 	}
 	return nil
 }
 
-func loadRecentBookLibraryEvents(limit int) ([]model.BookLibraryEvent, error) {
+func loadRecentBookLibraryEvents(limit int, now time.Time) ([]model.BookLibraryEvent, error) {
 	if storage.DB == nil {
 		return nil, fmt.Errorf("BOOK_LIBRARY_EVENT_DB_EMPTY")
 	}
@@ -153,30 +131,39 @@ func loadRecentBookLibraryEvents(limit int) ([]model.BookLibraryEvent, error) {
 		limit = 20
 	}
 	var events []model.BookLibraryEvent
-	err := storage.DB.Where("recent_at >= ?", time.Now().Add(-bookLibraryEventLookback)).
-		Order("recent_at DESC, id DESC").
+	// ABS timestamps may mix RFC3339 offsets and local Unix conversions.
+	err := storage.DB.Where("julianday(recent_at) BETWEEN julianday(?) AND julianday(?)", now.Add(-bookLibraryEventLookback), now.Add(2*time.Minute)).
+		Order("julianday(recent_at) DESC, id DESC").
 		Limit(limit).
 		Find(&events).Error
 	return events, err
 }
 
-func bookLibraryEventsAsCandidates(events []model.BookLibraryEvent) []BookAnnouncementCandidate {
-	candidates := make([]BookAnnouncementCandidate, 0, len(events))
+func mergeLibraryEvents(live []BookAnnouncementCandidate, events []model.BookLibraryEvent, scanStarted time.Time) []BookAnnouncementCandidate {
+	positions := make(map[string]int, len(live))
+	for i, c := range live {
+		positions[c.ItemID] = i
+	}
 	for _, event := range events {
-		candidate := BookAnnouncementCandidate{
-			ItemID:      event.ItemID,
-			LibraryID:   event.LibraryID,
-			LibraryName: event.LibraryName,
-			Title:       event.Title,
-			Narrators:   event.Narrators,
-			RecentAt:    event.RecentAt,
-		}
-		if candidate.ItemID == "" || candidate.RecentAt.IsZero() {
+		if event.ItemID == "" || event.RecentAt.IsZero() {
 			continue
 		}
-		candidates = append(candidates, candidate)
+		candidate := BookAnnouncementCandidate{
+			ItemID: event.ItemID, LibraryID: event.LibraryID, LibraryName: event.LibraryName,
+			Title: event.Title, Narrators: event.Narrators, RecentAt: event.RecentAt,
+		}
+		if i, ok := positions[event.ItemID]; ok {
+			// The collector may have completed a newer scan while this
+			// request was waiting for another library.
+			if event.UpdatedAt.After(scanStarted) {
+				live[i] = candidate
+			}
+			continue
+		}
+		positions[event.ItemID] = len(live)
+		live = append(live, candidate)
 	}
-	return candidates
+	return live
 }
 
 // extractXmlyTitleHint attempts to extract a usable book-title hint from a

@@ -15,6 +15,11 @@ type JoinVerification struct {
 	Deadline            time.Time `gorm:"index"`
 	PrivateMessageID    int
 	Confirmed           bool
+	ConfirmedUpdateID   int
+	RevokedThroughID    int
+	RetryLeaveID        int
+	RetryLeaveDate      int
+	RetryLeaveUntil     time.Time
 	OriginalPermissions string
 	OriginalUntil       int64
 	RestorePermissions  string
@@ -27,10 +32,12 @@ type JoinVerification struct {
 
 // Persist before acknowledging Telegram updates; replay on restart.
 type JoinVerificationEvent struct {
-	UpdateID  int  `gorm:"primaryKey;autoIncrement:false"`
-	Done      bool `gorm:"index"`
-	Payload   string
-	CreatedAt time.Time
+	UpdateID        int  `gorm:"primaryKey;autoIncrement:false"`
+	Done            bool `gorm:"index"`
+	Payload         string
+	QuarantinedAt   *time.Time
+	OriginalPayload *string
+	CreatedAt       time.Time
 }
 
 // The group has one reusable entry for all active verification rounds.

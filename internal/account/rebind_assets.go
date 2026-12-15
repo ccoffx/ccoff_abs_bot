@@ -3,6 +3,7 @@ package account
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"gorm.io/gorm"
 
@@ -97,6 +98,16 @@ var rebindAssetModels = []struct {
 	{&model.WorldBossParticipant{}, []string{"UserID"}},
 }
 
+func requireRebindWrite(res *gorm.DB) error {
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrRebindAssetConflict
+	}
+	return nil
+}
+
 func migrateRebindAssets(tx *gorm.DB, oldID, newID int64) error {
 	if oldID == newID {
 		return nil
@@ -116,10 +127,14 @@ func migrateRebindAssets(tx *gorm.DB, oldID, newID int64) error {
 		if err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Model(&dest).Update("quantity", gorm.Expr("quantity + ?", row.Quantity)).Error; err != nil {
+		if row.Quantity < 0 || dest.Quantity < 0 || dest.Quantity > math.MaxInt-row.Quantity {
+			return ErrRebindAssetConflict
+		}
+		res := tx.Model(&dest).Where("quantity = ?", dest.Quantity).Update("quantity", dest.Quantity+row.Quantity)
+		if err := requireRebindWrite(res); err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Delete(&row).Error; err != nil {
+		if err := requireRebindWrite(tx.Unscoped().Delete(&row)); err != nil {
 			return err
 		}
 	}
@@ -139,7 +154,7 @@ func migrateRebindAssets(tx *gorm.DB, oldID, newID int64) error {
 		if err != nil {
 			return err
 		}
-		if err := tx.Unscoped().Model(&winner).Update("reward_result_encrypted", encrypted).Error; err != nil {
+		if err := requireRebindWrite(tx.Unscoped().Model(&winner).Update("reward_result_encrypted", encrypted)); err != nil {
 			return err
 		}
 	}

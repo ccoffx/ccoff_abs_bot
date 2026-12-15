@@ -34,6 +34,8 @@ var DatabaseIndexes = []string{
   ON referral_daily_activation_quotas(inviter_id, day_key);`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_referral_monthly_reward_quotas_unique
   ON referral_monthly_reward_quotas(inviter_id, month_key);`,
+	`CREATE INDEX IF NOT EXISTS idx_book_library_events_instant
+  ON book_library_events(julianday(recent_at), id);`,
 	`CREATE INDEX IF NOT EXISTS idx_book_requests_status_last_action
   ON book_requests(status, last_action_at);`,
 	`CREATE INDEX IF NOT EXISTS idx_book_requests_assignee_status

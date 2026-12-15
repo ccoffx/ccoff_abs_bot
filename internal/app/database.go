@@ -204,6 +204,9 @@ func InitDB() {
 		log.Fatalf("斗气默认配置初始化失败: %s", textfmt.FormatPlainError(err))
 	}
 	if config.AppConfig.NoticeGroupID < 0 {
+		if err := titles.InitializeDefaultQueue(storage.DB); err != nil {
+			log.Fatalf("称号增量队列初始化失败: %v", err)
+		}
 		if err := titles.CleanupOtherGroups(); err != nil {
 			log.Fatalf("清理非官方群历史称号记录失败: %s", textfmt.FormatPlainError(err))
 		}

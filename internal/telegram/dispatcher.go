@@ -26,7 +26,7 @@ type telegramAsyncPriority int
 const (
 	TelegramAsyncPriorityLow telegramAsyncPriority = iota
 	TelegramAsyncPriorityNormal
-	telegramAsyncPriorityHigh
+	TelegramAsyncPriorityHigh
 )
 
 type TelegramAsyncJob struct {
@@ -113,7 +113,7 @@ func (d *telegramDispatcher) enqueue(job TelegramAsyncJob) bool {
 
 func (d *telegramDispatcher) channel(priority telegramAsyncPriority) chan TelegramAsyncJob {
 	switch priority {
-	case telegramAsyncPriorityHigh:
+	case TelegramAsyncPriorityHigh:
 		return d.high
 	case TelegramAsyncPriorityLow:
 		return d.low

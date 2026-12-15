@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -41,7 +42,13 @@ func ApplyPointDeltaInTx(
 
 	// 扣积分时加上余额条件，避免扣成负数。
 	if delta < 0 {
+		if delta == math.MinInt {
+			return ErrPointsNotEnough
+		}
 		updateQuery = updateQuery.Where("points >= ?", -delta)
+	} else {
+		// SQLite converts overflowing integer sums to floating point.
+		updateQuery = updateQuery.Where("points <= ?", math.MaxInt-delta)
 	}
 
 	res := updateQuery.UpdateColumn("points", gorm.Expr("points + ?", delta))
@@ -65,7 +72,7 @@ func ApplyPointDeltaInTx(
 			return ErrPointsNotEnough
 		}
 
-		return fmt.Errorf("POINT_UPDATE_FAILED")
+		return ErrPointOverflow
 	}
 
 	var afterUser model.User
@@ -161,7 +168,21 @@ func IsSuperAdmin(userID int64) bool {
 	return GetUserRole(userID) == "super_admin"
 }
 
+func CheckedPointSum(balance, delta int) (int, error) {
+	if (delta > 0 && balance > math.MaxInt-delta) || (delta < 0 && balance < math.MinInt-delta) {
+		return 0, ErrPointOverflow
+	}
+	return balance + delta, nil
+}
+
+func AdminAdjustSingleLimitExceeded(delta int) bool {
+	return delta < -5000 || delta > 5000
+}
+
 func AbsInt(v int) int {
+	if v == math.MinInt {
+		return math.MaxInt
+	}
 	if v < 0 {
 		return -v
 	}
@@ -169,7 +190,11 @@ func AbsInt(v int) int {
 }
 
 func AdminAdjustDailyLimitExceeded(todayTotal int, delta int) bool {
-	return todayTotal+AbsInt(delta) > 20000
+	if todayTotal < 0 || todayTotal > 20000 {
+		return true
+	}
+	remaining := 20000 - todayTotal
+	return delta < -remaining || delta > remaining
 }
 
 func cachedTelegramDisplayName(displayName string, telegramID int64) string {

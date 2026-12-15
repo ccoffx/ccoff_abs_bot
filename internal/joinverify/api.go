@@ -9,6 +9,7 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 
 	"ccoff-abs-bot/internal/model"
+	"ccoff-abs-bot/internal/telegram"
 )
 
 type API interface {
@@ -76,6 +77,9 @@ func params(chatID, userID int64) tgbotapi.Params {
 func (s *Service) getMember(chatID, userID int64) (member, error) {
 	var m member
 	err := s.call("getChatMember", params(chatID, userID), &m)
+	if err == nil && !telegram.KnownMemberStatus(m.Status) {
+		err = fmt.Errorf("getChatMember: unknown Telegram membership status")
+	}
 	return m, err
 }
 func (s *Service) restrict(userID int64, p permissions, until int64) error {

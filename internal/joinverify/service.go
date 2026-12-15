@@ -23,6 +23,7 @@ import (
 
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
+	"ccoff-abs-bot/internal/telegram"
 	"ccoff-abs-bot/internal/textfmt"
 )
 
@@ -132,7 +133,7 @@ func (s *Service) Enqueue(update tgbotapi.Update) error {
 		return err
 	}
 	row := model.JoinVerificationEvent{UpdateID: update.UpdateID, Payload: string(data), CreatedAt: s.now()}
-	if err = s.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+	if err = s.storeEvent(row, telegram.ValidMemberChange(e)); err != nil {
 		return err
 	}
 	select {
@@ -157,28 +158,32 @@ func (s *Service) Run(ctx context.Context) {
 func (s *Service) Sweep() {
 	// Events remain queued until handled successfully. Preserve Telegram ordering.
 	var events []model.JoinVerificationEvent
-	if err := s.db.Where("done = ?", false).Order("update_id asc").Limit(100).Find(&events).Error; err != nil {
+	if err := s.db.Where("done = ? AND quarantined_at IS NULL", false).Order("update_id asc").Limit(100).Find(&events).Error; err != nil {
 		log.Printf("join verification event read: %s", textfmt.FormatPlainError(err))
 		return
 	}
 	blocked := map[int64]bool{}
 	for _, row := range events {
-		var e tgbotapi.ChatMemberUpdated
-		if err := json.Unmarshal([]byte(row.Payload), &e); err != nil {
-			log.Printf("join verification invalid event: %v", err)
-			return
-		}
-		if e.NewChatMember.User == nil {
+		e, valid := decodeEvent(row.Payload)
+		if !valid {
+			if err := s.quarantineEvent(row); err != nil {
+				log.Printf("join verification event quarantine failed: %v", err)
+				return
+			}
 			continue
 		}
 		id := e.NewChatMember.User.ID
 		if blocked[id] {
 			continue
 		}
-		err := s.handleEvent(e)
+		err := s.handleEvent(row, e)
 		if err == nil && e.Chat.ID == s.groupID && !e.NewChatMember.User.IsBot &&
 			!sdkPresent(e.OldChatMember) && sdkPresent(e.NewChatMember) {
 			err = s.requestSharedPromptRefresh()
+		}
+		if errors.Is(err, errSuperseded) {
+			log.Printf("已跳过被后续状态取代的修复事件: update_id=%d", row.UpdateID)
+			err = nil
 		}
 		if err != nil {
 			blocked[id] = true
@@ -196,11 +201,13 @@ func (s *Service) Sweep() {
 			}()
 			continue
 		}
-		if err := s.db.Model(&row).Update("done", true).Error; err != nil {
+		if err := s.db.Model(&model.JoinVerificationEvent{}).Where("update_id = ?", row.UpdateID).Update("done", true).Error; err != nil {
 			return
 		}
 	}
-	_ = s.db.Where("done = ? AND created_at < ?", true, s.now().Add(-48*time.Hour)).Delete(&model.JoinVerificationEvent{}).Error
+	if err := s.cleanupEvents(); err != nil {
+		log.Printf("join verification event cleanup failed: %v", err)
+	}
 	var records []model.JoinVerification
 	if err := s.db.Where("group_id = ? AND state IN ?", s.groupID, strings.Split(activeStates, ",")).Find(&records).Error; err != nil {
 		log.Printf("join verification records read: %s", textfmt.FormatPlainError(err))
@@ -243,7 +250,7 @@ func (s *Service) Sweep() {
 func sdkPresent(m tgbotapi.ChatMember) bool {
 	return m.Status == "member" || m.Status == "creator" || m.Status == "administrator" || (m.Status == "restricted" && m.IsMember)
 }
-func (s *Service) handleEvent(e tgbotapi.ChatMemberUpdated) error {
+func (s *Service) handleEvent(row model.JoinVerificationEvent, e tgbotapi.ChatMemberUpdated) error {
 	if e.NewChatMember.User == nil {
 		return nil
 	}
@@ -254,17 +261,37 @@ func (s *Service) handleEvent(e tgbotapi.ChatMemberUpdated) error {
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
+	if row.OriginalPayload != nil {
+		if err := s.checkRepair(row.UpdateID, e, r); err != nil {
+			return err
+		}
+	}
 	if e.Chat.ID == s.groupID {
 		was, now := sdkPresent(e.OldChatMember), sdkPresent(e.NewChatMember)
+		removing := r.State == "kicking" || r.State == "unbanning"
+		// A leave ends the old round but its matching return still
+		// needs the same moderator checks as an earlier delayed pair.
+		returning := r.State == "left" && r.RetryLeaveID > 0 && row.UpdateID > r.RetryLeaveID && e.Date >= r.RetryLeaveDate && now
+		if removing || returning {
+			if err := s.checkRemovalEvent(row.UpdateID, e, &r); err != nil {
+				return err
+			}
+		}
 		if !now {
 			// A human ban is never automatically undone, including during a kick retry.
 			if active(r.State) {
+				// Preserve the ordering boundary for ordinary departures too.
+				// A moderator may have edited the returning member before the
+				// bot gets to process the join, even before the first timeout.
+				if was && e.NewChatMember.Status != "kicked" && row.UpdateID > r.RetryLeaveID {
+					r.RetryLeaveID, r.RetryLeaveDate = row.UpdateID, e.Date
+				}
 				return s.finish(&r, "left", "member left or was removed by an administrator")
 			}
 			return nil
 		}
 		if was {
-			if active(r.State) && e.From.ID != s.botID && int64(e.Date) >= r.StartedAt.Unix() {
+			if (active(r.State) || returning) && e.From.ID != s.botID && int64(e.Date) >= r.StartedAt.Unix() {
 				if err := s.finish(&r, "manual", "administrator changed member permissions; automatic actions stopped"); err != nil {
 					return err
 				}
@@ -273,7 +300,7 @@ func (s *Service) handleEvent(e tgbotapi.ChatMemberUpdated) error {
 			}
 			return nil
 		}
-		if r.State == "manual" || r.State == "unbanning" || r.State == "kicking" {
+		if r.State == "manual" || removing {
 			if err = s.finish(&r, "left", "new membership starts a new verification"); err != nil {
 				return err
 			}
@@ -283,8 +310,11 @@ func (s *Service) handleEvent(e tgbotapi.ChatMemberUpdated) error {
 	}
 	was, now := sdkPresent(e.OldChatMember), sdkPresent(e.NewChatMember)
 	if was && !now {
+		if active(r.State) && r.Confirmed && row.UpdateID > 0 && row.UpdateID < r.ConfirmedUpdateID {
+			return errSuperseded
+		}
 		if active(r.State) {
-			r.Confirmed = false
+			revokeConfirmation(&r, row.UpdateID)
 			if err = s.save(&r); err != nil {
 				return err
 			}
@@ -432,6 +462,9 @@ func (s *Service) ensure(userID int64, reason string) (bool, error) {
 	r.PrivateMessageID = 0
 	// An already-subscribed rejoin was exempt before any new verification round
 	// began. Restore only the known old Bot mute without requiring a new click.
+	r.ConfirmedUpdateID = 0
+	r.RevokedThroughID = 0
+	r.RetryLeaveID, r.RetryLeaveDate, r.RetryLeaveUntil = 0, 0, time.Time{}
 	r.Confirmed = carriedMute && c.present()
 	r.GroupID = s.groupID
 	r.UserID = userID
@@ -458,6 +491,15 @@ func (s *Service) ensure(userID int64, reason string) (bool, error) {
 	}
 	return r.State == "passed", err
 }
+
+// Keep the last invalidated click and unsubscribe IDs even after clearing
+// ConfirmedUpdateID. A queued retry must not re-authorize a revoked round.
+func revokeConfirmation(r *model.JoinVerification, updateID int) {
+	r.RevokedThroughID = max(r.RevokedThroughID, r.ConfirmedUpdateID, updateID)
+	r.Confirmed = false
+	r.ConfirmedUpdateID = 0
+}
+
 func (s *Service) advance(r *model.JoinVerification) error {
 	if !active(r.State) {
 		return nil
@@ -487,6 +529,11 @@ func (s *Service) advance(r *model.JoinVerification) error {
 		if !g.present() {
 			return s.finish(r, "left", "member left")
 		}
+		// Allow a matching join to arrive in the next polling batch.
+		// Never delay reconciliation of a confirmed ban or absence.
+		if s.now().Before(r.RetryLeaveUntil) {
+			return nil
+		}
 	}
 	if !g.present() {
 		return s.finish(r, "left", "member left")
@@ -494,6 +541,13 @@ func (s *Service) advance(r *model.JoinVerification) error {
 	c, err := s.getMember(s.channelID, r.UserID)
 	if err != nil {
 		return err
+	}
+	// Reconcile queued transitions before interpreting the live snapshot
+	// as a moderator edit or persisting a new removal intent.
+	if r.State == "kicking" || !s.now().Before(r.Deadline) {
+		if pending, err := s.pendingGroupEvent(r.UserID); err != nil || pending {
+			return err
+		}
 	}
 	if c.present() && r.Confirmed {
 		if r.State == "preparing" && g.Status == "restricted" && g.permissions == (permissions{}) && g.UntilDate == 0 {
@@ -506,7 +560,7 @@ func (s *Service) advance(r *model.JoinVerification) error {
 		return s.restore(r, g)
 	}
 	if !c.present() && r.Confirmed {
-		r.Confirmed = false
+		revokeConfirmation(r, 0)
 		if err = s.save(r); err != nil {
 			return err
 		}
@@ -560,6 +614,12 @@ func (s *Service) advance(r *model.JoinVerification) error {
 		if err = s.save(r); err != nil {
 			return err
 		}
+		// Membership queries and the durable intent write can take long
+		// enough for another group update to arrive. Check both initial
+		// removals and retries immediately before contacting Telegram.
+		if pending, err := s.pendingGroupEvent(r.UserID); err != nil || pending {
+			return err
+		}
 		if err = s.call("banChatMember", params(s.groupID, r.UserID), nil); err != nil {
 			return err
 		}
@@ -571,11 +631,22 @@ func (s *Service) advance(r *model.JoinVerification) error {
 	}
 	return nil
 }
+
+var errRestoreDeferred = errors.New("restore deferred pending reconciliation")
+
 func (s *Service) restore(r *model.JoinVerification, g member) error {
-	if !r.Muted && r.State != "restoring" {
+	muted := g.Status == "restricted" && g.permissions == (permissions{}) && g.UntilDate == 0
+	// Paths without a new Telegram request must honor the same pending
+	// revocations as a fresh restore, including a lost success response.
+	noRestore := !r.Muted && r.State != "restoring"
+	if noRestore || !muted {
+		if pending, err := s.pendingRestoreEvent(s.db, r); err != nil || pending {
+			return err
+		}
+	}
+	if noRestore {
 		return s.finish(r, "passed", "channel subscription confirmed")
 	}
-	muted := g.Status == "restricted" && g.permissions == (permissions{}) && g.UntilDate == 0
 	if !muted {
 		if r.State == "restoring" {
 			var target permissions
@@ -590,14 +661,21 @@ func (s *Service) restore(r *model.JoinVerification, g member) error {
 	}
 	// Telegram treats restrictions expiring in under 30 seconds as indefinite.
 	// Wait for an almost-expired original restriction rather than extending it.
-	if r.OriginalPermissions != "" && r.OriginalUntil > s.now().Unix() && r.OriginalUntil-s.now().Unix() < 30 {
+	const restoreMargin = 30*time.Second + telegram.TelegramSendHTTPTimeout
+	now := s.now()
+	if r.OriginalPermissions != "" && r.OriginalUntil > now.Unix() && r.OriginalUntil <= now.Add(restoreMargin).Unix() {
 		return nil
 	}
-	var group chat
+	var group struct {
+		Permissions *permissions `json:"permissions"`
+	}
 	if err := s.call("getChat", params(s.groupID, 0), &group); err != nil {
 		return err
 	}
-	p := group.Permissions
+	if group.Permissions == nil {
+		return fmt.Errorf("getChat: missing group permissions")
+	}
+	p := *group.Permissions
 	until := int64(0)
 	if r.OriginalPermissions != "" && (r.OriginalUntil == 0 || r.OriginalUntil > s.now().Unix()) {
 		var original permissions
@@ -627,18 +705,66 @@ func (s *Service) restore(r *model.JoinVerification, g member) error {
 	if err != nil {
 		return err
 	}
-	r.State = "restoring"
-	r.RestorePermissions = string(data)
-	r.RestoreUntil = until
-	if err = s.save(r); err != nil {
+	// Confirmation may have expired while loading the group defaults.
+	channel, err := s.getMember(s.channelID, r.UserID)
+	if err != nil {
 		return err
 	}
+	if !channel.present() {
+		revokeConfirmation(r, 0)
+		return s.save(r)
+	}
+	// A group lookup may outlive the membership snapshot.
+	// Only undo our own indefinite mute, never a newer moderator change.
+	current, err := s.getMember(s.groupID, r.UserID)
+	if err != nil {
+		return err
+	}
+	if !current.present() {
+		return s.finish(r, "left", "member left during restore")
+	}
+	if current.admin() {
+		return s.finish(r, "passed", "group administrator exempt")
+	}
+	if current.Status != "restricted" || current.permissions != (permissions{}) || current.UntilDate != 0 {
+		return s.manual(r, "member restrictions changed during restore; manual review required")
+	}
+	// Only record an attempted restoration once all remote checks succeed.
+	// Roll the intent back if the inbox changed while waiting for SQLite's
+	// writer lock. Keep the caller's record unchanged on a failed commit.
+	intent := *r
+	intent.State = "restoring"
+	intent.RestorePermissions = string(data)
+	intent.RestoreUntil = until
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(&intent).Error; err != nil {
+			return err
+		}
+		pending, err := s.pendingRestoreEvent(tx, &intent)
+		if err != nil {
+			return err
+		}
+		if pending || (until > 0 && until <= s.now().Add(restoreMargin).Unix()) {
+			return errRestoreDeferred
+		}
+		return nil
+	})
+	if errors.Is(err, errRestoreDeferred) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	*r = intent
 	if err := s.restrict(r.UserID, p, until); err != nil {
 		return err
 	}
 	return s.finish(r, "passed", "channel subscription confirmed")
 }
 func (s *Service) unban(r *model.JoinVerification) error {
+	if pending, err := s.pendingGroupEvent(r.UserID); err != nil || pending {
+		return err
+	}
 	q := params(s.groupID, r.UserID)
 	q["only_if_banned"] = "true"
 	if err := s.call("unbanChatMember", q, nil); err != nil {
@@ -1081,6 +1207,12 @@ func (s *Service) cleanup(r *model.JoinVerification) {
 	}
 }
 func (s *Service) Callback(cb *tgbotapi.CallbackQuery) string {
+	return s.CallbackWithUpdateID(cb, 0)
+}
+
+// CallbackWithUpdateID records the Telegram ordering of an explicit confirmation
+// so a delayed unsubscribe cannot invalidate a subsequent click in the same round.
+func (s *Service) CallbackWithUpdateID(cb *tgbotapi.CallbackQuery, updateID int) string {
 	if cb == nil || cb.From == nil || cb.Message == nil || cb.Message.Chat == nil || (!cb.Message.Chat.IsPrivate() || cb.Message.Chat.ID != cb.From.ID) {
 		return "验证消息无效。"
 	}
@@ -1099,13 +1231,17 @@ func (s *Service) Callback(cb *tgbotapi.CallbackQuery) string {
 	if !s.now().Before(r.Deadline) {
 		return "本轮验证已超时，请等待处理；被移出后可重新加入。"
 	}
+	if updateID > 0 && updateID <= r.RevokedThroughID {
+		return "这次确认已失效，请重新点击验证。"
+	}
 	c, err := s.getMember(s.channelID, r.UserID)
 	if err != nil {
 		return "关注状态暂时无法确认，请稍后重试。"
 	}
 	if !c.present() {
-		if r.Confirmed {
-			r.Confirmed = false
+		// A click rejected before subscription must not become valid on replay.
+		if r.Confirmed || updateID > r.RevokedThroughID {
+			revokeConfirmation(&r, updateID)
 			if err = s.save(&r); err != nil {
 				return "验证暂时失败，请稍后重试。"
 			}
@@ -1116,6 +1252,7 @@ func (s *Service) Callback(cb *tgbotapi.CallbackQuery) string {
 		return "本轮验证已超时，请等待处理；被移出后可重新加入。"
 	}
 	r.Confirmed = true
+	r.ConfirmedUpdateID = max(r.ConfirmedUpdateID, updateID)
 	if err = s.save(&r); err != nil {
 		return "验证暂时失败，请稍后重试。"
 	}

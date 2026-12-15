@@ -88,3 +88,52 @@ func TestRedPacketExpirySettlement(t *testing.T) {
 		t.Fatal("settlement discarded deletion receipt")
 	}
 }
+
+func TestExpiryIsolatesBadBalanceAndHonorsTimeZones(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := db.DB()
+	defer conn.Close()
+	old := DB
+	DB = db
+	defer func() { DB = old }()
+	if err := db.AutoMigrate(&model.RedPacket{}, &model.SystemConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE UNIQUE INDEX test_pool_key ON system_configs(key) WHERE deleted_at IS NULL").Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	retry := now.Add(time.Minute)
+	packets := []model.RedPacket{
+		{ID: "bad", LeftCount: 1, LeftPoints: -1, CreatedAt: now.Add(-48 * time.Hour)},
+		{ID: "expired", LeftCount: 1, LeftPoints: 10, CreatedAt: now.Add(-25 * time.Hour).In(time.FixedZone("east", 8*3600)), NoticeSendState: "rate_limited", NoticeRetryAt: &retry},
+		{ID: "fresh", LeftCount: 1, LeftPoints: 20, CreatedAt: now.Add(-23 * time.Hour).In(time.FixedZone("west", -8*3600))},
+	}
+	if err := db.Create(&packets).Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := SettleExpiredRedPackets(now); err == nil {
+			t.Fatal("missing invalid balance alert")
+		}
+	}
+	for _, p := range packets {
+		var got model.RedPacket
+		if err := db.First(&got, "id = ?", p.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got.IsFinished != (p.ID == "expired") {
+			t.Errorf("incorrect settlement: %s", p.ID)
+		}
+		if p.ID == "expired" && (got.NoticeRetryAt == nil || !got.NoticeRetryAt.Equal(retry)) {
+			t.Error("lost bot rate limit")
+		}
+	}
+	var pool model.SystemConfig
+	if err := db.First(&pool, "key = ?", "fusion_pool_points").Error; err != nil || pool.Value != "10" {
+		t.Fatalf("pool=%s err=%v", pool.Value, err)
+	}
+}

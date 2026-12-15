@@ -170,7 +170,7 @@ func FormatRuntimeMetricsReport() string {
 	return fmt.Sprintf(
 		"运行观测：\n"+
 			"进程运行：`%s`\n"+
-			"消息队列：`%d/%d`，丢弃：`%d`\n"+
+			"%s就绪消息队列：`%d/%d`，丢弃：`%d`\n"+
 			"发送队列：`%d/%d`，入队/成功/失败/丢弃/重试：`%d/%d/%d/%d/%d`\n"+
 			"Telegram API：成功 `%d` / 失败 `%d`，发送平均/最大耗时：`%dms/%dms`\n"+
 			"getUpdates：成功 `%d` / 失败 `%d`\n"+
@@ -178,7 +178,7 @@ func FormatRuntimeMetricsReport() string {
 			"最近 Telegram 错误：`%s`\n"+
 			"最近 getUpdates 错误：`%s`\n"+
 			"最近异步发送错误：`%s`",
-		uptime,
+		uptime, queueReport(),
 		appRuntimeMetrics.messageQueueLen.Load(),
 		appRuntimeMetrics.messageQueueCap.Load(),
 		appRuntimeMetrics.messageQueueDropped.Load(),
