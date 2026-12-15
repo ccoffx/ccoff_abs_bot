@@ -17,6 +17,7 @@ import (
 
 const (
 	telegramAsyncWorkers       = 4
+	callbackWorkers            = 4
 	telegramAsyncQueueCapacity = 1024
 	telegramAsyncMaxAttempts   = 2
 )
@@ -27,6 +28,7 @@ const (
 	TelegramAsyncPriorityLow telegramAsyncPriority = iota
 	TelegramAsyncPriorityNormal
 	TelegramAsyncPriorityHigh
+	TelegramAsyncPriorityCallback
 )
 
 type TelegramAsyncJob struct {
@@ -38,9 +40,11 @@ type TelegramAsyncJob struct {
 }
 
 type telegramDispatcher struct {
-	high   chan TelegramAsyncJob
-	normal chan TelegramAsyncJob
-	low    chan TelegramAsyncJob
+	panels    *panelQueue
+	callbacks chan TelegramAsyncJob
+	high      chan TelegramAsyncJob
+	normal    chan TelegramAsyncJob
+	low       chan TelegramAsyncJob
 
 	mu     sync.Mutex
 	dedupe map[string]struct{}
@@ -54,10 +58,12 @@ func StartTelegramDispatcher(bot *tgbotapi.BotAPI) {
 	}
 
 	d := &telegramDispatcher{
-		high:   make(chan TelegramAsyncJob, telegramAsyncQueueCapacity/4),
-		normal: make(chan TelegramAsyncJob, telegramAsyncQueueCapacity/2),
-		low:    make(chan TelegramAsyncJob, telegramAsyncQueueCapacity/4),
-		dedupe: make(map[string]struct{}),
+		panels:    newPanelQueue(),
+		callbacks: make(chan TelegramAsyncJob, 128),
+		high:      make(chan TelegramAsyncJob, telegramAsyncQueueCapacity/4),
+		normal:    make(chan TelegramAsyncJob, telegramAsyncQueueCapacity/2),
+		low:       make(chan TelegramAsyncJob, telegramAsyncQueueCapacity/4),
+		dedupe:    make(map[string]struct{}),
 	}
 	telegramAsyncDispatcher = d
 	metrics.RecordTelegramSendQueueState(0, d.capacity())
@@ -65,7 +71,14 @@ func StartTelegramDispatcher(bot *tgbotapi.BotAPI) {
 	for i := 0; i < telegramAsyncWorkers; i++ {
 		go d.worker(i + 1)
 	}
-	log.Printf("✅ Telegram 异步发送调度器已启动: workers=%d capacity=%d", telegramAsyncWorkers, d.capacity())
+	for i := range callbackWorkers {
+		go func() {
+			for job := range d.callbacks {
+				d.process(telegramAsyncWorkers+i+1, job)
+			}
+		}()
+	}
+	log.Printf("✅ Telegram 异步发送调度器已启动: workers=%d callback_workers=%d capacity=%d", telegramAsyncWorkers, callbackWorkers, d.capacity())
 }
 
 // EnqueueTelegramAsync accepts queued jobs and duplicates already in flight.
@@ -113,6 +126,8 @@ func (d *telegramDispatcher) enqueue(job TelegramAsyncJob) bool {
 
 func (d *telegramDispatcher) channel(priority telegramAsyncPriority) chan TelegramAsyncJob {
 	switch priority {
+	case TelegramAsyncPriorityCallback:
+		return d.callbacks
 	case TelegramAsyncPriorityHigh:
 		return d.high
 	case TelegramAsyncPriorityLow:
@@ -123,11 +138,11 @@ func (d *telegramDispatcher) channel(priority telegramAsyncPriority) chan Telegr
 }
 
 func (d *telegramDispatcher) length() int {
-	return len(d.high) + len(d.normal) + len(d.low)
+	return len(d.callbacks) + len(d.high) + len(d.normal) + len(d.low)
 }
 
 func (d *telegramDispatcher) capacity() int {
-	return cap(d.high) + cap(d.normal) + cap(d.low)
+	return cap(d.callbacks) + cap(d.high) + cap(d.normal) + cap(d.low)
 }
 
 func (d *telegramDispatcher) releaseDedupe(key string) {
@@ -141,12 +156,15 @@ func (d *telegramDispatcher) releaseDedupe(key string) {
 
 func (d *telegramDispatcher) worker(workerID int) {
 	for {
-		job := d.nextJob()
-		metrics.RecordTelegramSendQueueState(d.length(), d.capacity())
-		d.runJob(workerID, job)
-		d.releaseDedupe(job.DedupeKey)
-		metrics.RecordTelegramSendQueueState(d.length(), d.capacity())
+		d.process(workerID, d.nextJob())
 	}
+}
+
+func (d *telegramDispatcher) process(workerID int, job TelegramAsyncJob) {
+	metrics.RecordTelegramSendQueueState(d.length(), d.capacity())
+	d.runJob(workerID, job)
+	d.releaseDedupe(job.DedupeKey)
+	metrics.RecordTelegramSendQueueState(d.length(), d.capacity())
 }
 
 func (d *telegramDispatcher) nextJob() TelegramAsyncJob {

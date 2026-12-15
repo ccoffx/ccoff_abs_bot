@@ -410,21 +410,21 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 	case "home":
 		telegram.AnswerCallback(bot, cb.ID, "已返回药园")
 		text, markup := renderGardenHome(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "level":
 		telegram.AnswerCallback(bot, cb.ID, "药园等级说明")
 		text, markup := renderGardenLevels(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "fields":
 		telegram.AnswerCallback(bot, cb.ID, "灵田已刷新")
 		text, markup := renderGardenFields(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "open", "openconfirm":
 		handleGardenOpenCallback(bot, cb, parts, userID, messageID)
 	case "plantalllist":
 		telegram.AnswerCallback(bot, cb.ID, "请选择批量种植的种子")
 		text, markup := renderGardenPlantAllList(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "plantall":
 		if len(parts) != 3 || parts[2] == "" {
 			telegram.AnswerCallback(bot, cb.ID, "种植参数异常")
@@ -452,7 +452,7 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 		}
 		telegram.AnswerCallback(bot, cb.ID, "请选择种子")
 		text, markup := renderGardenPlantList(userID, plotNo)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "plant":
 		if len(parts) < 4 {
 			telegram.AnswerCallback(bot, cb.ID, "种植参数异常")
@@ -486,7 +486,7 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 	case "shop":
 		telegram.AnswerCallback(bot, cb.ID, "种子商店已刷新")
 		text, markup := renderGardenSeedShop(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "buy":
 		if len(parts) < 3 {
 			telegram.AnswerCallback(bot, cb.ID, "种子参数异常")
@@ -507,11 +507,11 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 	case "herbs":
 		telegram.AnswerCallback(bot, cb.ID, "草药背包已刷新")
 		text, markup := renderGardenHerbs(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "market":
 		telegram.AnswerCallback(bot, cb.ID, "药铺回收已刷新")
 		text, markup := renderGardenHerbMarket(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "sellone":
 		if len(parts) < 3 {
 			telegram.AnswerCallback(bot, cb.ID, "药草参数异常")
@@ -548,7 +548,7 @@ func HandleGardenCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool
 	case "recipes":
 		telegram.AnswerCallback(bot, cb.ID, "丹方已刷新")
 		text, markup := renderGardenRecipes(userID)
-		editGardenScreen(bot, chatID, messageID, text, markup)
+		telegram.RefreshMenuPanel(bot, chatID, messageID, text, markup)
 	case "recipebuy":
 		if len(parts) < 3 {
 			telegram.AnswerCallback(bot, cb.ID, "丹方参数异常")

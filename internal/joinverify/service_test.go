@@ -447,6 +447,7 @@ func TestCleanupFailureDoesNotBlockReverification(t *testing.T) {
 	f.fail["deleteMessage"] = 1
 	s.Sweep()
 	f.channel[1] = member{Status: "left"}
+	enqueue(t, s, event(100, -200, 1, 1, "member", "left", s.now()))
 	s.Check(1)
 	next := record(t, s, 1)
 	s.Sweep()
@@ -1147,6 +1148,7 @@ func TestPrivatePanelCleanupRetryDoesNotBlockNewRound(t *testing.T) {
 		t.Fatal("failed cleanup was not retained")
 	}
 	f.channel[1] = member{Status: "left"}
+	enqueue(t, s, event(100, -200, 1, 1, "member", "left", s.now()))
 	s.Check(1)
 	latest := record(t, s, 1)
 	if latest.State != "pending" || latest.Round == r.Round {

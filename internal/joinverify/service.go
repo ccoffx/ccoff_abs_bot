@@ -38,6 +38,9 @@ const activeStates = "preparing,pending,restoring,kicking,unbanning"
 const accessHint = "⚠️ 使用本服务需要加入官方群、关注指定频道，并在 Bot 私聊中完成验证。"
 
 type Service struct {
+	accessMu                  sync.Mutex
+	passes                    map[int64]*accessPass
+	checking                  map[int64]bool
 	db                        *gorm.DB
 	api                       API
 	groupID, channelID, botID int64
@@ -55,12 +58,26 @@ type Service struct {
 }
 
 func New(db *gorm.DB, api API, groupID, channelID, botID int64, channelURL string, admins []int64, botUsername string) *Service {
-	return &Service{db: db, api: api, groupID: groupID, channelID: channelID, botID: botID, channelURL: channelURL, botUsername: botUsername, admins: admins, wake: make(chan struct{}, 1), now: time.Now}
+	return &Service{
+		passes: make(map[int64]*accessPass), checking: make(map[int64]bool),
+		db: db, api: api, groupID: groupID, channelID: channelID, botID: botID,
+		channelURL: channelURL, botUsername: botUsername, admins: admins,
+		wake: make(chan struct{}, 1), now: time.Now,
+	}
 }
 func (s *Service) lock(userID int64) func() {
 	m := &s.locks[uint64(userID)%uint64(len(s.locks))]
 	m.Lock()
-	return m.Unlock
+	// A member update can invalidate the result while a Telegram call is in flight.
+	s.accessMu.Lock()
+	s.checking[userID] = true
+	s.accessMu.Unlock()
+	return func() {
+		s.accessMu.Lock()
+		delete(s.checking, userID)
+		s.accessMu.Unlock()
+		m.Unlock()
+	}
 }
 func active(state string) bool {
 	for _, v := range strings.Split(activeStates, ",") {
@@ -128,6 +145,7 @@ func (s *Service) Enqueue(update tgbotapi.Update) error {
 	if e.From.ID == s.botID && e.Chat.ID == s.groupID {
 		return nil
 	}
+	s.InvalidateMemberUpdate(e)
 	data, err := json.Marshal(e)
 	if err != nil {
 		return err
@@ -143,6 +161,7 @@ func (s *Service) Enqueue(update tgbotapi.Update) error {
 	return nil
 }
 func (s *Service) Run(ctx context.Context) {
+	go s.runRefresh(ctx)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -257,6 +276,7 @@ func (s *Service) handleEvent(row model.JoinVerificationEvent, e tgbotapi.ChatMe
 	id := e.NewChatMember.User.ID
 	unlock := s.lock(id)
 	defer unlock()
+	s.invalidate(id)
 	r, err := s.record(id)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
@@ -331,10 +351,16 @@ func (s *Service) handleEvent(row model.JoinVerificationEvent, e tgbotapi.ChatMe
 // Check is shared by message and callback business gates. Query errors fail
 // closed for business access, but never create a punitive verification round.
 func (s *Service) Check(userID int64) (bool, string) {
+	if s.verified(userID) {
+		return true, ""
+	}
 	unlock := s.lock(userID)
 	defer unlock()
+	if s.verified(userID) {
+		return true, ""
+	}
 	ok, err := s.ensure(userID, "business")
-	if err != nil {
+	if err != nil || (ok && !s.verified(userID)) {
 		return false, "⚠️ 关注状态暂时无法确认，请稍后重试。"
 	}
 	if !ok {
@@ -392,6 +418,15 @@ func (s *Service) AccessMessage(chatID, userID int64, hint string) tgbotapi.Mess
 	return msg
 }
 func (s *Service) ensure(userID int64, reason string) (bool, error) {
+	s.invalidate(userID)
+	ok, err := s.checkLive(userID, reason)
+	if err == nil && ok {
+		s.remember(userID)
+	}
+	return ok, err
+}
+
+func (s *Service) checkLive(userID int64, reason string) (bool, error) {
 	r, err := s.record(userID)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, err
@@ -800,6 +835,11 @@ func (s *Service) finish(r *model.JoinVerification, state, detail string) error 
 	r.LastError = ""
 	if err := s.save(r); err != nil {
 		return err
+	}
+	if state == "passed" {
+		s.remember(r.UserID)
+	} else {
+		s.invalidate(r.UserID)
 	}
 	s.audit(r, state, detail)
 	s.cleanup(r)

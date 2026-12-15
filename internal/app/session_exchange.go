@@ -257,7 +257,7 @@ func (r privateRequest) handleExchangeRenewUseConfirm() {
 		telegram.ReplyText(bot, chatID, "请回复 `确认使用续期卡`，或发送 `取消` 暂不使用。")
 		return
 	}
-	if config.AppConfig.NoticeGroupID != 0 && !telegram.IsUserInGroupFresh(bot, userID, config.AppConfig.NoticeGroupID) {
+	if config.AppConfig.NoticeGroupID != 0 && !hasNoticeGroupAccess(bot, userID) {
 		telegram.ReplyText(bot, chatID, "🚫 检测到您当前不在指定群组内，无法使用续期卡。卡密仍未消费，可稍后再试。")
 		telegram.ClearSession(userID)
 		return

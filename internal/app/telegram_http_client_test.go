@@ -36,7 +36,7 @@ func TestTelegramPoolsIsolateEndpointsAndReuseHTTP1(t *testing.T) {
 	server.StartTLS()
 	defer server.Close()
 	client := newTelegramHTTPClient()
-	methods := []string{"getUpdates", "answerCallbackQuery", "getChatMember", "sendMessage", "sendPhoto"}
+	methods := []string{"getUpdates", "answerCallbackQuery", "getChatMember", "editMessageText", "sendMessage", "sendPhoto"}
 	for _, method := range methods {
 		c := client.clientForEndpoint(method)
 		transport := c.Transport.(*http.Transport)

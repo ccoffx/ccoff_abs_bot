@@ -41,6 +41,15 @@ func rejectStaleBookRequestReply(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, se
 	return true
 }
 
+// Nested command gates share the same successful group and channel check.
+func hasNoticeGroupAccess(bot *tgbotapi.BotAPI, userID int64) bool {
+	if joinVerification != nil {
+		ok, _ := joinVerification.Check(userID)
+		return ok
+	}
+	return telegram.IsUserInGroupFresh(bot, userID, config.AppConfig.NoticeGroupID)
+}
+
 func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	if !isInteractiveUserMessage(msg) {
 		return
@@ -85,7 +94,7 @@ func routeMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text string) {
 		if telegram.IsTelegramCommandText(text, "/start") {
 			telegram.ClearSession(userID)
 			if activity.IsLotteryStart(text) {
-				if config.AppConfig.NoticeGroupID != 0 && !telegram.IsUserInGroupFresh(bot, userID, config.AppConfig.NoticeGroupID) {
+				if config.AppConfig.NoticeGroupID != 0 && !hasNoticeGroupAccess(bot, userID) {
 					telegram.SendPlainText(bot, chatID, "请先加入官方交流群再参与活动。")
 					return
 				}
@@ -200,7 +209,7 @@ func routeMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text string) {
 		}
 	}
 
-	if config.AppConfig.NoticeGroupID != 0 && !telegram.IsMessageFromNoticeGroup(msg) && !telegram.IsUserInGroupFresh(bot, userID, config.AppConfig.NoticeGroupID) {
+	if joinVerification == nil && config.AppConfig.NoticeGroupID != 0 && !telegram.IsMessageFromNoticeGroup(msg) && !hasNoticeGroupAccess(bot, userID) {
 		if msg.Chat.IsPrivate() {
 			telegram.ReplyText(bot, chatID, "⚠️ **访问受限：您尚未加入官方交流群！**\n\n为了保障社群的健康生态，本机器人系统仅对官方群成员开放。\n👉 您必须先加入我们的官方大群，才能解锁各项功能。")
 		}

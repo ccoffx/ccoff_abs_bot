@@ -8,7 +8,8 @@ import (
 
 func testTelegramDispatcher() *telegramDispatcher {
 	return &telegramDispatcher{
-		high: make(chan TelegramAsyncJob, 1), normal: make(chan TelegramAsyncJob, 1),
+		callbacks: make(chan TelegramAsyncJob, 1),
+		high:      make(chan TelegramAsyncJob, 1), normal: make(chan TelegramAsyncJob, 1),
 		low: make(chan TelegramAsyncJob, 1), dedupe: make(map[string]struct{}),
 	}
 }

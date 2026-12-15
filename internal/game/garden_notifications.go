@@ -127,20 +127,11 @@ func sendGardenScreen(bot *tgbotapi.BotAPI, chatID int64, text string, markup tg
 }
 
 func editGardenScreen(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string, markup tgbotapi.InlineKeyboardMarkup) {
-	if err := tryEditGardenScreen(bot, chatID, messageID, text, markup); err != nil {
-		log.Printf("编辑药园菜单失败: chat=%d message=%d err=%s", chatID, messageID, textfmt.FormatTelegramSendError(err))
-	}
+	telegram.EditMenuPanel(bot, chatID, messageID, text, markup)
 }
 
 func tryEditGardenScreen(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string, markup tgbotapi.InlineKeyboardMarkup) error {
-	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
-	edit.ParseMode = "Markdown"
-	edit.ReplyMarkup = &markup
-	_, err := bot.Send(telegram.PrepareCopyable(edit))
-	if telegram.IsTelegramMessageNotModifiedError(err) {
-		return nil
-	}
-	return err
+	return telegram.EditMenuPanelAndWait(bot, chatID, messageID, text, markup)
 }
 
 func gardenBackHomeMarkup() tgbotapi.InlineKeyboardMarkup {

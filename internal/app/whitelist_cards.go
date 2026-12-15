@@ -228,7 +228,7 @@ func handleWhitelistCardMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, tex
 			reply("⚠️ 卡密已创建，但交付记录暂不可用，请联系管理员核查。")
 		}
 	case "WL_CARD_INPUT", "WL_CARD_REDEEM":
-		if config.AppConfig != nil && config.AppConfig.NoticeGroupID != 0 && !telegram.IsUserInGroupFresh(bot, userID, config.AppConfig.NoticeGroupID) {
+		if config.AppConfig != nil && config.AppConfig.NoticeGroupID != 0 && !hasNoticeGroupAccess(bot, userID) {
 			reply("请先加入指定群组，再兑换白名单卡。")
 			telegram.ClearSession(userID)
 			return true

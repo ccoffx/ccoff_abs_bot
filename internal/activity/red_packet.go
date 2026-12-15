@@ -13,7 +13,6 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"gorm.io/gorm"
 
-	"ccoff-abs-bot/internal/config"
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/telegram"
@@ -315,13 +314,7 @@ func HandleGrabRedPacket(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		telegram.ReplyText(bot, msg.Chat.ID, "请到群里发送「抢」或「沾仙气」领取红包。")
 		return
 	}
-	if config.AppConfig.NoticeGroupID != 0 && !telegram.IsMessageFromNoticeGroup(msg) && !telegram.IsUserInGroupFresh(bot, msg.From.ID, config.AppConfig.NoticeGroupID) {
-		if msg.Chat.IsPrivate() {
-			telegram.ReplyText(bot, msg.Chat.ID, "⚠️ <b>访问受限：您尚未加入官方群组！</b>\n👉 请先加群后再参与抢红包。")
-		}
-		return
-	}
-
+	// The message router already checked official group access before routing this command.
 	// 🚨 彻底拆除全局排队大锁 grabMutex，全面释放并发吞吐率
 
 	userID := msg.From.ID

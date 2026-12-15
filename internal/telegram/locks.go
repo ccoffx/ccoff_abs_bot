@@ -17,7 +17,7 @@ const (
 	MessageQueueSlowWaitThreshold = 2 * time.Second
 	MessageHandleSlowThreshold    = 5 * time.Second
 	CallbackFastAckDelay          = 1200 * time.Millisecond
-	CallbackHandleSlowThreshold   = 5 * time.Second
+	CallbackHandleSlowThreshold   = 1500 * time.Millisecond
 )
 
 var userLocks sync.Map

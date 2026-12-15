@@ -26,10 +26,17 @@ func TreasureShopBackMarkup() tgbotapi.InlineKeyboardMarkup {
 }
 
 func EditMenuPanel(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string, markup tgbotapi.InlineKeyboardMarkup) {
-	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
-	edit.ParseMode = "Markdown"
-	edit.ReplyMarkup = &markup
-	if _, err := bot.Send(PrepareCopyable(edit)); err != nil {
+	updateMenu(bot, chatID, messageID, text, markup, panelReceipt)
+}
+
+// RefreshMenuPanel lets a newer edit replace a queued navigation page.
+// Transaction results and confirmation cards must not use this path.
+func RefreshMenuPanel(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string, markup tgbotapi.InlineKeyboardMarkup) {
+	updateMenu(bot, chatID, messageID, text, markup, panelNavigation)
+}
+
+func updateMenu(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string, markup tgbotapi.InlineKeyboardMarkup, mode panelMode) {
+	if err := editPanel(bot, chatID, messageID, text, markup, mode); err != nil {
 		log.Printf("编辑二级菜单失败: chat=%d message=%d err=%s", chatID, messageID, textfmt.FormatTelegramSendError(err))
 	}
 }

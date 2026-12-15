@@ -29,7 +29,7 @@ func enqueueCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, updateID 
 	turn := reserveCallback(cb.From.ID, cap(jobs))
 	if turn == nil {
 		metrics.CallbackRejected()
-		telegram.EnqueueTelegramAsync(telegram.TelegramAsyncJob{Kind: "callback_busy", Priority: telegram.TelegramAsyncPriorityHigh, MaxAttempts: 1, Send: func() error {
+		telegram.EnqueueTelegramAsync(telegram.TelegramAsyncJob{Kind: "callback_busy", Priority: telegram.TelegramAsyncPriorityCallback, MaxAttempts: 1, Send: func() error {
 			_, err := bot.Request(tgbotapi.NewCallback(cb.ID, "当前系统繁忙，请稍后重试。"))
 			return err
 		}})

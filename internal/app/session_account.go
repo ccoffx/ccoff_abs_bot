@@ -84,7 +84,7 @@ func (r privateRequest) handleRenewCode() {
 	userID := r.userID
 	chatID := r.chatID
 	text := r.text
-	if config.AppConfig.NoticeGroupID != 0 && !telegram.IsUserInGroupFresh(bot, userID, config.AppConfig.NoticeGroupID) {
+	if config.AppConfig.NoticeGroupID != 0 && !hasNoticeGroupAccess(bot, userID) {
 		telegram.ReplyText(bot, chatID, "🚫 检测到您当前不在指定群组内，无法使用续期卡。")
 		telegram.ClearSession(userID)
 		return

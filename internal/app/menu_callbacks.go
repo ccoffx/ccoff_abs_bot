@@ -138,7 +138,7 @@ func handleMenuCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool {
 	default:
 		textOut, markup := renderFeatureMenu(parts[1], cb.From.ID)
 		telegram.AnswerCallback(bot, cb.ID, "已切换")
-		telegram.EditMenuPanel(bot, cb.Message.Chat.ID, cb.Message.MessageID, textOut, markup)
+		telegram.RefreshMenuPanel(bot, cb.Message.Chat.ID, cb.Message.MessageID, textOut, markup)
 	}
 
 	return true
@@ -169,15 +169,15 @@ func handleShopCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) {
 	case "home":
 		telegram.AnswerCallback(bot, cb.ID, "已返回聚宝斋")
 		textOut, markup := renderTreasureShopHome(cb.From.ID)
-		telegram.EditMenuPanel(bot, cb.Message.Chat.ID, cb.Message.MessageID, textOut, markup)
+		telegram.RefreshMenuPanel(bot, cb.Message.Chat.ID, cb.Message.MessageID, textOut, markup)
 	case "items":
 		telegram.AnswerCallback(bot, cb.ID, "丹药奇珍已刷新")
 		textOut, markup := renderTreasureShopItems(cb.From.ID)
-		telegram.EditMenuPanel(bot, cb.Message.Chat.ID, cb.Message.MessageID, textOut, markup)
+		telegram.RefreshMenuPanel(bot, cb.Message.Chat.ID, cb.Message.MessageID, textOut, markup)
 	case "bag":
 		telegram.AnswerCallback(bot, cb.ID, "乾坤袋已刷新")
 		textOut, markup := renderTreasureBag(cb.From.ID)
-		telegram.EditMenuPanel(bot, cb.Message.Chat.ID, cb.Message.MessageID, textOut, markup)
+		telegram.RefreshMenuPanel(bot, cb.Message.Chat.ID, cb.Message.MessageID, textOut, markup)
 	case "use":
 		telegram.AnswerCallback(bot, cb.ID, "已打开乾坤袋")
 		dispatchMenuCommand(bot, cb, "乾坤袋")

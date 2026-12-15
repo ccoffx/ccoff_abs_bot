@@ -29,10 +29,35 @@ func FormatCallbackAlertText(text string) string {
 	return string(runes[:callbackAlertTextMaxRunes-3]) + "..."
 }
 
-func AnswerCallback(bot *tgbotapi.BotAPI, callbackID string, text string) {
-	markCallbackAnswered(callbackID)
-	cb := tgbotapi.NewCallback(callbackID, FormatCallbackAlertText(text))
-	if _, err := bot.Request(cb); err != nil && !IsOldTelegramCallbackError(err) {
+// AnswerCallback queues only the Telegram acknowledgement. The caller keeps
+// ownership of ordered business operations and panel edits.
+func AnswerCallback(bot *tgbotapi.BotAPI, id, text string) {
+	queueCallbackAnswer(bot, tgbotapi.NewCallback(id, FormatCallbackAlertText(text)))
+}
+
+func AnswerCallbackAlert(bot *tgbotapi.BotAPI, id, text string) {
+	cb := tgbotapi.NewCallback(id, FormatCallbackAlertText(text))
+	cb.ShowAlert = true
+	queueCallbackAnswer(bot, cb)
+}
+
+func queueCallbackAnswer(bot *tgbotapi.BotAPI, cb tgbotapi.CallbackConfig) {
+	// Suppress a pending "processing" acknowledgement before the worker runs.
+	markCallbackAnswered(cb.CallbackQueryID)
+	send := func() error {
+		_, err := bot.Request(cb)
+		if IsOldTelegramCallbackError(err) {
+			return nil
+		}
+		return err
+	}
+	if telegramAsyncDispatcher != nil && EnqueueTelegramAsync(TelegramAsyncJob{
+		Kind: "callback_answer", Priority: TelegramAsyncPriorityCallback, MaxAttempts: 1, Send: send,
+	}) {
+		return
+	}
+	// Preserve feedback when the queue is full or has not started yet.
+	if err := send(); err != nil {
 		log.Printf("⚠️ 回答 callback 失败: err=%s", textfmt.FormatTelegramSendError(err))
 	}
 }
@@ -74,7 +99,7 @@ func StartDelayedCallbackAck(bot *tgbotapi.BotAPI, id string) func() {
 		if state.Load() {
 			return
 		}
-		EnqueueTelegramAsync(TelegramAsyncJob{Kind: "callback_ack", Priority: TelegramAsyncPriorityHigh, MaxAttempts: 1, Send: func() error {
+		EnqueueTelegramAsync(TelegramAsyncJob{Kind: "callback_ack", Priority: TelegramAsyncPriorityCallback, MaxAttempts: 1, Send: func() error {
 			if !state.CompareAndSwap(false, true) {
 				return nil
 			}

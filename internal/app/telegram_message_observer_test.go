@@ -46,7 +46,7 @@ func TestTelegramHTTPClientObservesSendsWithoutChangingSDKResponse(t *testing.T)
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})
-	client.send.Transport, client.upload.Transport = transport, transport
+	client.send.Transport, client.upload.Transport, client.edit.Transport = transport, transport, transport
 	bot, err := tgbotapi.NewBotAPIWithClient("test", "https://telegram.invalid/bot%s/%s", client)
 	if err != nil {
 		t.Fatal(err)

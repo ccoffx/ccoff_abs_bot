@@ -12,6 +12,18 @@ import (
 	"ccoff-abs-bot/internal/model"
 )
 
+func retriedGardenPanel(t *testing.T, edits chan string) string {
+	t.Helper()
+	if len(edits) != 2 {
+		t.Fatalf("expected one edit and one retry, got %d", len(edits))
+	}
+	first, second := <-edits, <-edits
+	if first != second {
+		t.Fatal("delivery retry changed the rendered panel")
+	}
+	return first
+}
+
 func TestGardenCallbackDeliveryFailureDoesNotRepeatRewards(t *testing.T) {
 	db := setupGardenProgressDB(t)
 	gardenTestZeroEntropy(t)
@@ -50,18 +62,15 @@ func TestGardenCallbackDeliveryFailureDoesNotRepeatRewards(t *testing.T) {
 	if !HandleGardenCallback(bot, callback) {
 		t.Fatal("level callback not routed")
 	}
-	if len(edits) != 1 {
-		t.Fatal("level callback did not render")
-	}
-	if text := <-edits; !strings.Contains(text, "药园等级说明") || !strings.Contains(text, "80%") {
+	if text := retriedGardenPanel(t, edits); !strings.Contains(text, "药园等级说明") || !strings.Contains(text, "80%") {
 		t.Fatal("level callback missing rules", text)
 	}
 	callback.Data = "garden:harvestall"
 	for i := 0; i < 2; i++ {
-		if !HandleGardenCallback(bot, callback) || len(edits) != 1 {
+		if !HandleGardenCallback(bot, callback) {
 			t.Fatal("harvest callback not rendered")
 		}
-		text := <-edits
+		text := retriedGardenPanel(t, edits)
 		if i == 0 && (!strings.Contains(text, "经验 +18") || !strings.Contains(text, "溢出 +28 积分")) {
 			t.Fatal("harvest result missing rewards", text)
 		}
@@ -113,18 +122,18 @@ func TestGardenPlantAllCallbackDeliveryFailureAndRetry(t *testing.T) {
 	}
 	cb := &tgbotapi.CallbackQuery{ID: "batch", From: &tgbotapi.User{ID: 1}, Message: &tgbotapi.Message{MessageID: 42, Chat: &tgbotapi.Chat{ID: 1, Type: "private"}}}
 	cb.Data = "garden:plantalllist"
-	if !HandleGardenCallback(bot, cb) || len(edits) != 1 {
+	if !HandleGardenCallback(bot, cb) {
 		t.Fatal("batch picker not routed")
 	}
-	if text := <-edits; !strings.Contains(text, "一键种植") {
+	if text := retriedGardenPanel(t, edits); !strings.Contains(text, "一键种植") {
 		t.Fatal(text)
 	}
 	cb.Data = "garden:plantall:qingling"
 	for i := 0; i < 2; i++ {
-		if !HandleGardenCallback(bot, cb) || len(edits) != 1 {
+		if !HandleGardenCallback(bot, cb) {
 			t.Fatal("batch planting not routed")
 		}
-		text := <-edits
+		text := retriedGardenPanel(t, edits)
 		if i == 0 && (!strings.Contains(text, "青灵叶 ×3") || !strings.Contains(text, "1、2、3")) {
 			t.Fatal(text)
 		}
@@ -144,4 +153,45 @@ func TestGardenPlantAllCallbackDeliveryFailureAndRetry(t *testing.T) {
 		}
 	}
 	gardenBatchStock(t, 5)
+}
+
+func TestGardenPurchaseRetriesOnlyPanel(t *testing.T) {
+	db := setupGardenProgressDB(t)
+	gardenBatchPlots(t, 1)
+	edits := make(chan string, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			edits <- r.FormValue("text")
+			if len(edits) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				fmt.Fprint(w, `{"ok":false,"error_code":502,"description":"gateway unavailable"}`)
+				return
+			}
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":42}}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true,"result":true}`)
+	}))
+	defer server.Close()
+	bot := &tgbotapi.BotAPI{Token: "test", Client: server.Client()}
+	bot.SetAPIEndpoint(server.URL + "/bot%s/%s")
+	cb := &tgbotapi.CallbackQuery{ID: "buy", Data: "garden:buy:chiyang", From: &tgbotapi.User{ID: 1}, Message: &tgbotapi.Message{MessageID: 42, Chat: &tgbotapi.Chat{ID: 1, Type: "private"}}}
+	if !HandleGardenCallback(bot, cb) || !strings.Contains(retriedGardenPanel(t, edits), "已购入") {
+		t.Fatal("missing purchase receipt")
+	}
+	var user model.User
+	var item model.Inventory
+	var charges int64
+	for _, err := range []error{
+		db.Where("telegram_id = ?", 1).Take(&user).Error,
+		db.Where("user_id = ? AND item_name = ?", 1, "赤阳花种子").Take(&item).Error,
+		db.Model(&model.PointTransaction{}).Count(&charges).Error,
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if user.Points != 60 || item.Quantity != 1 || charges != 1 {
+		t.Fatalf("points=%d seeds=%d charges=%d", user.Points, item.Quantity, charges)
+	}
 }

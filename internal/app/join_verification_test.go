@@ -28,6 +28,7 @@ func TestChannelVerificationGatesMessagesAndHistoricCallbacks(t *testing.T) {
 	config.AppConfig.NoticeGroupID = -100
 	var mu sync.Mutex
 	muted, following := false, false
+	var memberCalls int
 	var privateVerificationEntries []string
 	acks := make(chan string, 8)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +43,7 @@ func TestChannelVerificationGatesMessagesAndHistoricCallbacks(t *testing.T) {
 		case "getMe":
 			result = map[string]any{"id": 999, "is_bot": true, "first_name": "test", "username": "testbot"}
 		case "getChatMember":
+			memberCalls++
 			if r.Form.Get("chat_id") == "-200" {
 				status := "left"
 				if following {
@@ -184,6 +186,17 @@ func TestChannelVerificationGatesMessagesAndHistoricCallbacks(t *testing.T) {
 	if got := send(joinverify.CallbackPrefix+record.Round, 1); !strings.Contains(got, "验证通过") {
 		t.Fatalf("verification callback could not bypass business gate: %s", got)
 	}
+	mu.Lock()
+	before := memberCalls
+	mu.Unlock()
+	send("menu:account", 1)
+	handleInteractiveMessage(bot, &tgbotapi.Message{From: &tgbotapi.User{ID: 1}, Chat: &tgbotapi.Chat{ID: 1, Type: "private"}, Text: "药园"})
+	mu.Lock()
+	defer mu.Unlock()
+	if memberCalls != before {
+		t.Fatalf("verified interactions made %d extra member requests", memberCalls-before)
+	}
+
 }
 
 func TestGroupActivityDoesNotBlockPollingWhenDatabaseIsBusy(t *testing.T) {

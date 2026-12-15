@@ -7,10 +7,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -46,6 +48,7 @@ type telegramHTTPClient struct {
 	longPoll       *http.Client
 	callback       *http.Client
 	membership     *http.Client
+	edit           *http.Client
 	send           *http.Client
 	upload         *http.Client
 	observeMessage func(*tgbotapi.Message) error
@@ -56,6 +59,7 @@ func newTelegramHTTPClient() *telegramHTTPClient {
 		longPoll:   newTelegramEndpointClient(telegram.TelegramHTTPClientTimeout),
 		callback:   newTelegramEndpointClient(telegram.TelegramCallbackHTTPTimeout),
 		membership: newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
+		edit:       newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
 		send:       newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
 		upload:     newTelegramEndpointClient(telegram.TelegramHTTPClientTimeout),
 	}
@@ -90,6 +94,15 @@ func (c *telegramHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	endpoint := telegramEndpointFromRequest(req)
 	start := time.Now()
 	client := c.clientForEndpoint(endpoint)
+	var connected atomic.Int64
+	var reused atomic.Bool
+	if endpoint != "getUpdates" {
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			reused.Store(info.Reused)
+			connected.Store(int64(time.Since(start)))
+		}}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	}
 	resp, err := client.Do(req)
 	if err == nil && resp != nil && c.observeMessage != nil && (strings.HasPrefix(endpoint, "send") || endpoint == "forwardMessage") {
 		resp.Body = &telegramMessageObservingBody{ReadCloser: resp.Body, observe: c.observeMessage}
@@ -100,8 +113,8 @@ func (c *telegramHTTPClient) Do(req *http.Request) (*http.Response, error) {
 		statusCode = resp.StatusCode
 	}
 	metrics.RecordTelegramAPICall(endpoint, duration, err, statusCode)
-	if duration > telegram.TelegramSendHTTPTimeout && endpoint != "getUpdates" {
-		log.Printf("⚠️ Telegram API 调用耗时过长: endpoint=%s duration=%s err=%s", textfmt.FormatPlainValue(endpoint), duration, textfmt.FormatTelegramSendError(err))
+	if duration >= telegram.CallbackHandleSlowThreshold && endpoint != "getUpdates" {
+		log.Printf("⚠️ Telegram API 调用耗时过长: endpoint=%s duration=%s connection_wait=%s reused=%t err=%s", textfmt.FormatPlainValue(endpoint), duration, time.Duration(connected.Load()), reused.Load(), textfmt.FormatTelegramSendError(err))
 	}
 	return resp, err
 }
@@ -112,6 +125,8 @@ func (c *telegramHTTPClient) clientForEndpoint(endpoint string) *http.Client {
 		return c.longPoll
 	case "answerCallbackQuery":
 		return c.callback
+	case "editMessageText", "editMessageReplyMarkup":
+		return c.edit
 	case "getChatMember":
 		return c.membership
 	case "sendDocument", "sendPhoto", "sendVideo", "sendAudio", "sendVoice", "sendAnimation":
@@ -330,6 +345,9 @@ func dispatchWithMemberSink(bot *tgbotapi.BotAPI, jobs chan<- telegramMessageJob
 		return
 	}
 	if update.ChatMember != nil {
+		if joinVerification != nil {
+			joinVerification.InvalidateMemberUpdate(update.ChatMember)
+		}
 		// Never advance the poll offset if neither durable destination is writable.
 		var lastAlert time.Time
 		for {
@@ -390,9 +408,13 @@ func handleQueuedCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, turn
 				cb.From.ID, textfmt.FormatPlainValue(cb.Data), textfmt.FormatPlainValue(r), string(debug.Stack()))
 		}
 	}()
-	defer logCallbackHandlingDuration(cb, queuedAt)
-	metrics.RecordQueueWait(time.Since(queuedAt))
+	var queueWait, lockWait, membership time.Duration
+	defer func() { logCallbackHandlingDuration(cb, queuedAt, queueWait, lockWait, membership) }()
+	queueWait = time.Since(queuedAt)
+	metrics.RecordQueueWait(queueWait)
+	lockStart := time.Now()
 	unlock := telegram.LockUser(cb.From.ID)
+	lockWait = time.Since(lockStart)
 	defer unlock()
 	// Every private feature can replace the active wizard, including
 	// callbacks handled before the ordinary menus below.
@@ -409,23 +431,24 @@ func handleQueuedCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, turn
 		return
 	}
 	if joinVerification != nil {
-		if ok, hint := joinVerification.Check(cb.From.ID); !ok {
+		start := time.Now()
+		ok, hint := joinVerification.Check(cb.From.ID)
+		membership = time.Since(start)
+		if !ok {
 			telegram.AnswerCallback(bot, cb.ID, hint)
 			if cb.Message != nil && cb.Message.Chat != nil {
 				sendJoinVerificationAccessMessage(bot, cb.Message.Chat.ID, cb.From.ID, hint)
 			}
 			return
 		}
-	}
-	// 官方群成员门禁与消息路径（interactive.go）保持一致：
-	// 防止已退群用户继续通过历史面板上的按钮触发功能。
-	if config.AppConfig != nil && config.AppConfig.NoticeGroupID != 0 && !telegram.IsUserInGroupFresh(bot, cb.From.ID, config.AppConfig.NoticeGroupID) {
-		ack := tgbotapi.NewCallback(cb.ID, "⚠️ 访问受限：请先加入官方交流群再使用本功能。")
-		ack.ShowAlert = true
-		if _, err := bot.Request(ack); err != nil && !telegram.IsOldTelegramCallbackError(err) {
-			log.Printf("⚠️ 拒绝非群成员 callback 应答失败: user=%d err=%s", cb.From.ID, textfmt.FormatTelegramSendError(err))
+	} else if config.AppConfig != nil && config.AppConfig.NoticeGroupID != 0 {
+		start := time.Now()
+		allowed := telegram.IsUserInGroupFresh(bot, cb.From.ID, config.AppConfig.NoticeGroupID)
+		membership = time.Since(start)
+		if !allowed {
+			telegram.AnswerCallbackAlert(bot, cb.ID, "⚠️ 访问受限：请先加入官方交流群再使用本功能。")
+			return
 		}
-		return
 	}
 	if opensBookRequestPrice {
 		handleAdminMenuCallback(bot, cb)
@@ -635,7 +658,7 @@ func logMessageHandlingDuration(msg *tgbotapi.Message, startedAt time.Time) {
 	log.Printf("⚠️ Telegram 消息处理耗时过长: user=%d chat=%d message_id=%d command=%s duration=%s", fromID, msg.Chat.ID, msg.MessageID, textfmt.FormatPlainValue(command), duration)
 }
 
-func logCallbackHandlingDuration(cb *tgbotapi.CallbackQuery, startedAt time.Time) {
+func logCallbackHandlingDuration(cb *tgbotapi.CallbackQuery, startedAt time.Time, queueWait, lockWait, membership time.Duration) {
 	if cb == nil || cb.From == nil || startedAt.IsZero() {
 		return
 	}
@@ -650,7 +673,7 @@ func logCallbackHandlingDuration(cb *tgbotapi.CallbackQuery, startedAt time.Time
 		chatID = cb.Message.Chat.ID
 		messageID = cb.Message.MessageID
 	}
-	log.Printf("⚠️ Telegram callback 处理耗时过长: user=%d chat=%d message_id=%d data=%s duration=%s", cb.From.ID, chatID, messageID, textfmt.FormatPlainValue(cb.Data), duration)
+	log.Printf("⚠️ Telegram callback 处理耗时过长: user=%d chat=%d message_id=%d data=%s duration=%s queue=%s lock=%s membership=%s", cb.From.ID, chatID, messageID, textfmt.FormatPlainValue(cb.Data), duration, queueWait, lockWait, membership)
 }
 
 // 高并发消费者
