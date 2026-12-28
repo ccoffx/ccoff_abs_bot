@@ -9,6 +9,8 @@ const (
 	TelegramHTTPClientTimeout     = 90 * time.Second
 	TelegramSendHTTPTimeout       = 12 * time.Second
 	TelegramCallbackHTTPTimeout   = 4 * time.Second
+	TelegramIdleConnTimeout       = time.Minute
+	TelegramKeepAliveInterval     = 30 * time.Second
 	TelegramLongPollTimeout       = 30
 	TelegramPollRetryDelay        = 3 * time.Second
 	TelegramPollConflictError     = 409

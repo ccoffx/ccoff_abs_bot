@@ -631,14 +631,17 @@ func dispatchMenuCommand(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, comma
 	if cb == nil || cb.Message == nil || cb.Message.Chat == nil || cb.From == nil {
 		return
 	}
-	telegram.ClearSession(cb.From.ID)
+	if command != bookRequestPriceCommand {
+		telegram.ClearSession(cb.From.ID)
+	}
 	msg := &tgbotapi.Message{
 		MessageID: cb.Message.MessageID,
 		From:      cb.From,
 		Chat:      cb.Message.Chat,
 		Text:      command,
 	}
-	handleInteractiveMessage(bot, msg)
+	// Only called after handleQueuedCallback has admitted this user.
+	processInteractiveMessage(bot, msg, true)
 }
 
 func menuMarkup(rows ...[]tgbotapi.InlineKeyboardButton) tgbotapi.InlineKeyboardMarkup {

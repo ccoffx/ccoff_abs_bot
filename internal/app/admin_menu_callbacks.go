@@ -102,7 +102,7 @@ func handleAdminMenuCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) b
 			return true
 		}
 		telegram.AnswerCallback(bot, cb.ID, "已执行")
-		dispatchAdminMenuCommand(bot, cb, command)
+		dispatchMenuCommand(bot, cb, command)
 	default:
 		textOut, markup := renderAdminMenu(parts[1], role)
 		telegram.AnswerCallback(bot, cb.ID, "已切换")
@@ -312,22 +312,6 @@ func adminMenuCommandText(key string) (command string, superOnly bool, ok bool) 
 		return "", false, false
 	}
 	return item.Text, item.SuperOnly, true
-}
-
-func dispatchAdminMenuCommand(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, command string) {
-	if cb == nil || cb.Message == nil || cb.Message.Chat == nil || cb.From == nil {
-		return
-	}
-	if command != bookRequestPriceCommand {
-		telegram.ClearSession(cb.From.ID)
-	}
-	msg := &tgbotapi.Message{
-		MessageID: cb.Message.MessageID,
-		From:      cb.From,
-		Chat:      cb.Message.Chat,
-		Text:      command,
-	}
-	handleInteractiveMessage(bot, msg)
 }
 
 func adminCmdRow(label string, key string) []tgbotapi.InlineKeyboardButton {

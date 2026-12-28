@@ -11,9 +11,12 @@ import (
 )
 
 const (
-	refreshInterval = 10 * time.Minute
-	accessLifetime  = 30 * time.Minute
-	refreshRetry    = time.Minute
+	// Reading a pass never extends its hard expiry. Give recently active
+	// users a short window for background renewal before the next live gate.
+	accessLifetime  = 24 * time.Hour
+	refreshInterval = accessLifetime - 15*time.Minute
+	refreshActivity = 3 * time.Hour
+	refreshRetry    = 5 * time.Minute
 )
 
 // Only successful verifications are reusable. Restarting the bot or changing
@@ -69,7 +72,7 @@ func (s *Service) verified(id int64) bool {
 // Keep read-only probes off the event worker and user locks. One worker
 // serializes lookups, including when many passes become due at once.
 func (s *Service) runRefresh(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
@@ -92,9 +95,9 @@ func (s *Service) duePasses() map[int64]*accessPass {
 	s.accessMu.Lock()
 	defer s.accessMu.Unlock()
 	for id, p := range s.passes {
-		if !now.Before(p.used.Add(accessLifetime)) || !now.Before(p.checked.Add(accessLifetime)) {
+		if !now.Before(p.checked.Add(accessLifetime)) {
 			delete(s.passes, id)
-		} else if !now.Before(p.next) {
+		} else if !now.Before(p.next) && now.Sub(p.used) < refreshActivity {
 			due[id] = p
 		}
 	}
@@ -102,6 +105,13 @@ func (s *Service) duePasses() map[int64]*accessPass {
 }
 
 func (s *Service) refreshPass(id int64, p *accessPass) {
+	// Earlier probes in the batch may have taken us past the deadline.
+	s.accessMu.Lock()
+	current := s.passes[id] == p && s.now().Before(p.checked.Add(accessLifetime))
+	s.accessMu.Unlock()
+	if !current {
+		return
+	}
 	g, err := s.getMember(s.groupID, id)
 	valid := g.present()
 	if err == nil && valid && !g.admin() {

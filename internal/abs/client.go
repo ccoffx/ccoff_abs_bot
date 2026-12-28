@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ccoff-abs-bot/internal/config"
@@ -29,7 +31,26 @@ type AbsClient struct {
 
 // absClientUserAgent avoids the generic Go default User-Agent, which may be
 // blocked by an upstream WAF while retaining a stable identifier for this bot.
-const absClientUserAgent = "ccoff-abs-bot/1.0"
+const (
+	absClientUserAgent = "ccoff-abs-bot/1.0"
+
+	// Leave room for concurrent listening syncs and interactive requests.
+	// Upstream servers and proxies may close sockets before this idle limit.
+	absHTTPIdleConnTimeout     = 2 * time.Hour
+	absHTTPMaxIdleConnsPerHost = 8
+)
+
+var defaultAbsHTTPClient = sync.OnceValue(newAbsHTTPClient)
+
+func newAbsHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = 5 * time.Second
+	transport.IdleConnTimeout = absHTTPIdleConnTimeout
+	transport.MaxIdleConns = 16
+	transport.MaxIdleConnsPerHost = absHTTPMaxIdleConnsPerHost
+	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+}
 
 type AbsAPIError struct {
 	Operation  string
@@ -51,7 +72,7 @@ func NewAbsClient() *AbsClient {
 	c := &AbsClient{
 		BaseURL:    config.AppConfig.AbsURL,
 		Token:      config.AppConfig.AbsKey,
-		HttpClient: &http.Client{Timeout: 15 * time.Second},
+		HttpClient: newAbsHTTPClient(),
 	}
 	if config.AppConfig.IsTest() {
 		transport, err := OpenMockTransport(filepath.Join(config.AppConfig.TestDataDir, "mock-abs.json"))
@@ -92,7 +113,7 @@ func (c *AbsClient) SendRequestWithTimeout(method, path string, body []byte, tim
 	}
 	httpClient := c.HttpClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = defaultAbsHTTPClient()
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewBuffer(body))

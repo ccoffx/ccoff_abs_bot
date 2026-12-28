@@ -47,28 +47,25 @@ type telegramMessageJob struct {
 type telegramHTTPClient struct {
 	longPoll       *http.Client
 	callback       *http.Client
-	membership     *http.Client
-	edit           *http.Client
 	send           *http.Client
 	upload         *http.Client
+	lastCallback   atomic.Int64
+	lastSend       atomic.Int64
 	observeMessage func(*tgbotapi.Message) error
 }
 
 func newTelegramHTTPClient() *telegramHTTPClient {
+	// A membership check and the resulting reply can reuse one connection.
+	// The acknowledgement often runs concurrently, so give it its own pool.
 	return &telegramHTTPClient{
-		longPoll:   newTelegramEndpointClient(telegram.TelegramHTTPClientTimeout),
-		callback:   newTelegramEndpointClient(telegram.TelegramCallbackHTTPTimeout),
-		membership: newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
-		edit:       newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
-		send:       newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
-		upload:     newTelegramEndpointClient(telegram.TelegramHTTPClientTimeout),
+		longPoll: newTelegramEndpointClient(telegram.TelegramHTTPClientTimeout),
+		callback: newTelegramEndpointClient(telegram.TelegramCallbackHTTPTimeout),
+		send:     newTelegramEndpointClient(telegram.TelegramSendHTTPTimeout),
+		upload:   newTelegramEndpointClient(telegram.TelegramHTTPClientTimeout),
 	}
 }
 
 func newTelegramEndpointClient(timeout time.Duration) *http.Client {
-	// Separate clients with nil Transports still share http.DefaultTransport.
-	// Keep independent pools so polling, uploads and membership checks cannot
-	// occupy the connections needed for interactive replies.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Production saw persistent retransmissions on a shared HTTP/2 connection.
 	// HTTP/1.1 keeps reuse without multiplexing unrelated requests onto it.
@@ -77,10 +74,48 @@ func newTelegramEndpointClient(timeout time.Duration) *http.Client {
 	transport.ForceAttemptHTTP2 = false
 	transport.DialContext = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = 5 * time.Second
-	transport.IdleConnTimeout = 60 * time.Second
+	transport.IdleConnTimeout = telegram.TelegramIdleConnTimeout
 	transport.MaxIdleConns = 16
 	transport.MaxIdleConnsPerHost = 8
 	return &http.Client{Timeout: timeout, Transport: transport}
+}
+
+// Stagger the two pools. The SDK copy validates getMe (including retry_after)
+// without changing the live bot or counting probes as user-facing traffic.
+func (c *telegramHTTPClient) runInteractiveKeepAlive(bot tgbotapi.BotAPI, ticks <-chan time.Time) {
+	var retryAt, lastLog time.Time
+	callback := true
+	for now := range ticks {
+		if now.Before(retryAt) {
+			continue
+		}
+		client, last := c.send, &c.lastSend
+		if callback {
+			client, last = c.callback, &c.lastCallback
+		}
+		callback = !callback
+		if now.Sub(time.Unix(0, last.Load())) < 20*time.Second {
+			continue
+		}
+		bot.Client = client
+		self, err := bot.GetMe()
+		if err == nil && self.ID == bot.Self.ID {
+			continue
+		}
+		// Never log the request URL (it contains the bot token).
+		code := 0
+		delay := time.Minute
+		var apiErr *tgbotapi.Error
+		if errors.As(err, &apiErr) {
+			code = apiErr.Code
+			delay = max(delay, time.Duration(apiErr.RetryAfter)*time.Second)
+		}
+		retryAt = time.Now().Add(delay)
+		if lastLog.IsZero() || now.Sub(lastLog) >= 5*time.Minute {
+			lastLog = now
+			log.Printf("⚠️ Telegram 交互连接保活失败 code=%d retry_in=%s", code, delay)
+		}
+	}
 }
 
 func (c *telegramHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -111,6 +146,14 @@ func (c *telegramHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	statusCode := 0
 	if resp != nil {
 		statusCode = resp.StatusCode
+		if err == nil && statusCode == http.StatusOK && !resp.Close {
+			switch client {
+			case c.callback:
+				c.lastCallback.Store(time.Now().UnixNano())
+			case c.send:
+				c.lastSend.Store(time.Now().UnixNano())
+			}
+		}
 	}
 	metrics.RecordTelegramAPICall(endpoint, duration, err, statusCode)
 	if duration >= telegram.CallbackHandleSlowThreshold && endpoint != "getUpdates" {
@@ -125,10 +168,6 @@ func (c *telegramHTTPClient) clientForEndpoint(endpoint string) *http.Client {
 		return c.longPoll
 	case "answerCallbackQuery":
 		return c.callback
-	case "editMessageText", "editMessageReplyMarkup":
-		return c.edit
-	case "getChatMember":
-		return c.membership
 	case "sendDocument", "sendPhoto", "sendVideo", "sendAudio", "sendVoice", "sendAnimation":
 		return c.upload
 	default:
@@ -244,6 +283,11 @@ func run(loadConfig func()) {
 		telegram.StartMessageSweeper(bot)
 	})
 
+	if !config.AppConfig.IsTest() {
+		ticker := time.NewTicker(telegram.TelegramKeepAliveInterval / 2)
+		defer ticker.Stop()
+		go telegramClient.runInteractiveKeepAlive(*bot, ticker.C)
+	}
 	telegram.StartTelegramDispatcher(bot)
 	StartChannelAnnouncementDispatcher(bot)
 	if joinVerification != nil {

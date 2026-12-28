@@ -51,6 +51,12 @@ func hasNoticeGroupAccess(bot *tgbotapi.BotAPI, userID int64) bool {
 }
 
 func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
+	processInteractiveMessage(bot, msg, false)
+}
+
+// A synthetic menu message belongs to the callback that already checked the
+// group. Channel verification still observes invalidations during dispatch.
+func processInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, groupChecked bool) {
 	if !isInteractiveUserMessage(msg) {
 		return
 	}
@@ -83,10 +89,10 @@ func handleInteractiveMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		}
 	}
 
-	routeMessage(bot, msg, text)
+	routeMessage(bot, msg, text, groupChecked)
 }
 
-func routeMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text string) {
+func routeMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text string, groupChecked bool) {
 	userID, chatID := msg.From.ID, msg.Chat.ID
 	var pastedCashoutSession *telegram.SessionState
 	var pricePromptReply bool
@@ -209,7 +215,7 @@ func routeMessage(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text string) {
 		}
 	}
 
-	if joinVerification == nil && config.AppConfig.NoticeGroupID != 0 && !telegram.IsMessageFromNoticeGroup(msg) && !hasNoticeGroupAccess(bot, userID) {
+	if !groupChecked && joinVerification == nil && config.AppConfig.NoticeGroupID != 0 && !telegram.IsMessageFromNoticeGroup(msg) && !hasNoticeGroupAccess(bot, userID) {
 		if msg.Chat.IsPrivate() {
 			telegram.ReplyText(bot, chatID, "⚠️ **访问受限：您尚未加入官方交流群！**\n\n为了保障社群的健康生态，本机器人系统仅对官方群成员开放。\n👉 您必须先加入我们的官方大群，才能解锁各项功能。")
 		}

@@ -18,6 +18,56 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
+func TestMenuCommandChecksGroupOncePerClick(t *testing.T) {
+	setupTreasureTestDB(t)
+	config.AppConfig.NoticeGroupID = -100
+	defer telegram.ClearSession(1)
+	var mu sync.Mutex
+	var checks, replies, denied int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch telegramEndpointFromRequest(r) {
+		case "getMe":
+			fmt.Fprint(w, `{"ok":true,"result":{"id":999,"is_bot":true}}`)
+		case "getChatMember":
+			checks++
+			status := "member"
+			if checks > 1 {
+				status = "left"
+			}
+			fmt.Fprintf(w, `{"ok":true,"result":{"status":%q}}`, status)
+		case "answerCallbackQuery":
+			if r.FormValue("show_alert") == "true" {
+				denied++
+			}
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "sendMessage":
+			if strings.Contains(r.FormValue("text"), "服务器实时线路") {
+				replies++
+			}
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":2,"chat":{"id":1}}}`)
+		default:
+			t.Errorf("unexpected method: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	bot, err := tgbotapi.NewBotAPIWithClient("test", server.URL+"/bot%s/%s", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		cb := &tgbotapi.CallbackQuery{ID: fmt.Sprint(i), From: &tgbotapi.User{ID: 1}, Data: "menu:cmd:lines",
+			Message: &tgbotapi.Message{MessageID: 1, Chat: &tgbotapi.Chat{ID: 1, Type: "private"}}}
+		handleQueuedCallback(bot, cb, nil, time.Now(), i)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if checks != 2 || replies != 1 || denied != 1 {
+		t.Fatalf("two clicks with a leave in between: checks=%d replies=%d denied=%d", checks, replies, denied)
+	}
+}
+
 func TestChannelVerificationGatesMessagesAndHistoricCallbacks(t *testing.T) {
 	setupTreasureTestDB(t)
 	if err := storage.DB.AutoMigrate(&model.JoinVerification{}, &model.JoinVerificationPrompt{}, &model.JoinVerificationEvent{}, &model.JoinVerificationGroupActivity{}, &model.AuditLog{}); err != nil {
