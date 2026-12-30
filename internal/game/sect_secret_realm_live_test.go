@@ -484,3 +484,19 @@ func TestSecretRealmPartialRefreshPublishesHealthyParticipants(t *testing.T) {
 		t.Fatalf("incorrect totals or premature payout: %+v", refreshed)
 	}
 }
+
+func TestSecretRealmBoardSeparatesEstimatesAndDrops(t *testing.T) {
+	p := model.SectSecretRealmParticipant{UserID: 1, UserName: "小明", MajorRealm: 2, MinorRealm: 2, RewardPoints: 6, RewardContribution: 3, RewardPrestige: 2, DeltaHours: 1}
+	rows := []model.SectSecretRealmParticipant{p}
+	if got := secretRealmRows(rows, false); !strings.Contains(got, "预计积分 +6") || strings.Contains(got, "🎁") {
+		t.Fatal(got)
+	}
+	if got := secretRealmRows(rows, true); !strings.Contains(got, "贡献 +3 · 声望 +2") || strings.Contains(got, "预计") || strings.Contains(got, "🎁") {
+		t.Fatal(got)
+	}
+	rows[0].RewardDropQuantity = 1
+	rows[0].RewardDropItem = "宝物<&>"
+	if got := secretRealmRows(rows, true); !strings.Contains(got, "🎁 宝物&lt;&amp;&gt;") {
+		t.Fatal(got)
+	}
+}

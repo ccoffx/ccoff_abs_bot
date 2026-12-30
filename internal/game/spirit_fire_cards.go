@@ -47,11 +47,15 @@ func fireAssetQuoteText(quote model.SpiritFireQuote, name string) string {
 	var detail string
 	switch quote.Action {
 	case "learn":
-		detail = fmt.Sprintf("学习消耗：%d 积分 · %d 本古卷。\n掌控记录永久保留。", quote.Points, quote.Scrolls)
+		detail = "确认掌控 · " + fireCost(quote.Points, quote.Scrolls) + "\n掌控后请另选明日搭配。"
+		if quote.Points == 0 {
+			detail += "\n每个 Telegram 账号仅免费一次。"
+		}
+		detail += "\n失去异火后掌控失效，费用不退。"
 	case "cashout":
-		detail = fmt.Sprintf("回收可得 %d 积分。异火回归天地，掌控记录保留。", quote.Points)
+		detail = fmt.Sprintf("回收可得 %s 积分。\n%s", textfmt.Number(quote.Points), fireLossWarning)
 	case "release":
-		detail = "无偿放弃；异火回归天地，掌控记录保留。"
+		detail = "无偿放弃，不返还积分。\n" + fireLossWarning
 	}
 	return fmt.Sprintf("🔥 <b>%s</b>\n\n%s\n\n15 分钟内有效。", html.EscapeString(name), detail)
 }
@@ -82,27 +86,129 @@ func renderFireCard(user int64, view string, arg int, now time.Time) (string, tg
 			fireRow(fireButton(fmt.Sprintf("购 1 本 · %d 积分", spiritfire.ScrollBuyCost), "buy:1"), fireButton(fmt.Sprintf("购 10 本 · %d 积分", 10*spiritfire.ScrollBuyCost), "buy:10")),
 			fireRow(fireButton("返回寻缘", "seek"))), nil
 	case "collection", "catalog":
-		return fireCollectionCard(user, view, arg)
+		return fireCollectionCard(user, view, arg, now)
 	case "own", "dex":
 		return fireDetailCard(user, view, uint(arg), now)
 	}
 	return "", fireKeyboard(), spiritfire.ErrChanged
 }
 
-func fireCollectionCard(user int64, view string, page int) (string, tgbotapi.InlineKeyboardMarkup, error) {
+const fireLossWarning = "失去异火后掌控失效，重新获得需再次掌控。\n今日加成不变，明日移出搭配。"
+
+func fireCost(points, scrolls int) string {
+	if points == 0 {
+		return "首次免费"
+	}
+	if scrolls == 0 {
+		return textfmt.Number(points) + " 积分 · 免古卷"
+	}
+	return fmt.Sprintf("%s 积分 + %d 本古卷", textfmt.Number(points), scrolls)
+}
+
+type fireUsage struct {
+	today, tomorrow         []uint
+	todayRate, tomorrowRate float64
+	plan                    spiritfire.MasteryPlan
+	wallet                  model.SpiritFireWallet
+	points                  int
+}
+
+func (u fireUsage) price() string {
+	cost := "下次掌控 · " + fireCost(u.plan.Points, u.plan.Scrolls)
+	if u.plan.Points == 0 {
+		return cost + "（仅一次）"
+	}
+	var missing []string
+	if u.points < u.plan.Points {
+		missing = append(missing, textfmt.Number(u.plan.Points-u.points)+" 积分")
+	}
+	if u.wallet.Scrolls < u.plan.Scrolls {
+		missing = append(missing, fmt.Sprintf("%d 本古卷", u.plan.Scrolls-u.wallet.Scrolls))
+	}
+	if len(missing) > 0 {
+		return cost + "\n还差 " + strings.Join(missing, "、")
+	}
+	if u.plan.Scrolls == 0 {
+		return cost + "\n积分充足"
+	}
+	return cost + "\n积分和古卷充足"
+}
+
+func fireRateChange(today, next float64) string {
+	if today == next {
+		return "不变"
+	}
+	// Rates are in whole or fractional percentage points, not relative gains.
+	return fmt.Sprintf("%+.1f 个百分点", next-today)
+}
+
+func (u fireUsage) preview() string {
+	return fmt.Sprintf("今日 +%g%% → 明日 +%g%% · %s", u.todayRate, u.tomorrowRate, fireRateChange(u.todayRate, u.tomorrowRate))
+}
+
+// Read snapshots and scheduled rules without freezing an unsettled day.
+func readFireUsage(tx *gorm.DB, user int64, now time.Time) (fireUsage, error) {
+	var u fireUsage
+	var err error
+	u.today, u.todayRate, err = spiritfire.PreviewDay(tx, user, spiritfire.Day(now))
+	if err != nil {
+		return u, err
+	}
+	u.tomorrow, err = spiritfire.LoadoutAt(tx, user, spiritfire.Tomorrow(now))
+	if err != nil {
+		return u, err
+	}
+	u.tomorrowRate, err = spiritfire.PreviewRate(tx, u.tomorrow, spiritfire.Tomorrow(now))
+	if err != nil {
+		return u, err
+	}
+	u.plan, err = spiritfire.MasteryPlanFor(tx, user)
+	if err != nil {
+		return u, err
+	}
+	if err = tx.Where("user_id = ?", user).Find(&u.wallet).Error; err != nil {
+		return u, err
+	}
+	err = tx.Model(&model.User{}).Where("telegram_id = ?", user).Select("points").Scan(&u.points).Error
+	return u, err
+}
+
+func (u fireUsage) status(id uint) string {
+	today, next := slices.Contains(u.today, id), slices.Contains(u.tomorrow, id)
+	switch {
+	case today && next:
+		return "今日生效"
+	case today:
+		return "明日停用"
+	case next:
+		return "明日启用"
+	default:
+		return "未启用"
+	}
+}
+
+func fireMode(ids []uint, id uint) string {
+	if !slices.Contains(ids, id) {
+		return "未启用"
+	}
+	if len(ids) > 1 {
+		return "多火融合"
+	}
+	return "单火启用"
+}
+
+func fireCollectionCard(user int64, view string, page int, now time.Time) (string, tgbotapi.InlineKeyboardMarkup, error) {
 	var fires []model.SpiritFire
-	mastered := map[uint]bool{}
+	var usage fireUsage
 	query := storage.DB.Order("rank")
 	label, target := "异火图鉴", "dex"
 	if view == "collection" {
 		label, target = "我的收藏", "own"
 		query = query.Where("owner_id = ?", user)
-		var ids []uint
-		if err := storage.DB.Model(&model.SpiritFireMastery{}).Where("user_id = ?", user).Pluck("fire_id", &ids).Error; err != nil {
+		var err error
+		usage, err = readFireUsage(storage.DB, user, now)
+		if err != nil {
 			return "", fireKeyboard(), err
-		}
-		for _, id := range ids {
-			mastered[id] = true
 		}
 	}
 	if err := query.Find(&fires).Error; err != nil {
@@ -112,7 +218,9 @@ func fireCollectionCard(user int64, view string, page int) (string, tgbotapi.Inl
 	page = min(max(0, page), pages-1)
 	text := fmt.Sprintf("🔥 <b>%s</b>\n\n共 %d 种 · 第 %d / %d 页", label, len(fires), page+1, pages)
 	if len(fires) == 0 {
-		text += "\n尚未持有异火，去寻缘试试吧。"
+		text += "\n" + usage.preview() + "\n\n" + usage.price() + "\n尚未持有异火，去寻缘试试吧。"
+	} else if view == "collection" {
+		text += fmt.Sprintf(" · 已掌控 %d 种\n%s\n\n%s\n🔒 先掌控，再启用。点异火查看详情。", len(usage.plan.IDs), usage.preview(), usage.price())
 	} else {
 		text += "\n点选异火查看详情。"
 	}
@@ -120,10 +228,11 @@ func fireCollectionCard(user int64, view string, page int) (string, tgbotapi.Inl
 	for _, fire := range fires[page*firePageSize : min(len(fires), (page+1)*firePageSize)] {
 		button := fmt.Sprintf("%s阶 · %s", spiritfire.GradeName(fire.Grade), fire.Name)
 		if view == "collection" {
-			if mastered[fire.ID] {
+			button += " · " + usage.status(fire.ID)
+			if slices.Contains(usage.plan.IDs, fire.ID) {
 				button += " · 已掌控"
 			} else {
-				button += " · 未掌控"
+				button += " · 🔒未掌控"
 			}
 			if fire.ListingID != 0 {
 				button += " · 在售"
@@ -174,30 +283,30 @@ func fireDetailCard(user int64, view string, id uint, now time.Time) (string, tg
 		}
 		return text, fireKeyboard(fireRow(back, fireButton("异火寻缘", "seek"))), nil
 	}
-	var mastered int64
-	if err := storage.DB.Model(&model.SpiritFireMastery{}).Where("user_id = ? AND fire_id = ?", user, id).Count(&mastered).Error; err != nil {
+	usage, err := readFireUsage(storage.DB, user, now)
+	if err != nil {
 		return "", fireKeyboard(), err
 	}
-	status := "未掌控"
-	if mastered > 0 {
-		status = "已永久掌控"
+	mastered := slices.Contains(usage.plan.IDs, id)
+	status := "🔒 未掌控"
+	if mastered {
+		status = "已掌控"
 	}
-	text += "\n掌控：" + status
+	text += " · " + status + "\n\n今日 · " + fireMode(usage.today, id) + "\n明日 · " + fireMode(usage.tomorrow, id) + "\n" + usage.preview()
 	var rows [][]tgbotapi.InlineKeyboardButton
 	if fire.ListingID != 0 {
-		text += fmt.Sprintf("\n交易：已上架 · 商品 <code>%d</code>\n上架期间异火锁定。", fire.ListingID)
+		text += fmt.Sprintf("\n\n已上架 · 商品 <code>%d</code>\n挂牌不改变掌控状态，成交后掌控失效。", fire.ListingID)
 		rows = append(rows, fireRow(tgbotapi.NewInlineKeyboardButtonData("下架", fmt.Sprintf("fl:delist:%d:%d", id, fire.ListingID))))
 	} else {
-		text += "\n交易：未上架\n\n仅启用此火会替换明日搭配。"
-		if mastered == 0 {
-			count, err := spiritfire.MasteryCount(storage.DB, user)
-			if err != nil {
-				return "", fireKeyboard(), err
-			}
-			text += fmt.Sprintf("\n学习费用：%d 积分 · %d 本古卷", count*1500, count)
-			rows = append(rows, fireRow(fireButton("学习", fmt.Sprintf("learn:%d", id))))
+		text += "\n\n未上架"
+		action := fireButton("掌控此火", fmt.Sprintf("learn:%d", id))
+		if mastered {
+			text += "\n仅启用此火会替换明日搭配。\n卖出、回收或放弃后掌控失效，费用不退。"
+			action = fireButton("仅启用此火", fmt.Sprintf("equip:%d", id))
+		} else {
+			text += "\n" + usage.price() + "\n掌控后可单独启用或参与融合。"
 		}
-		rows = append(rows, fireRow(fireButton("仅启用此火", fmt.Sprintf("equip:%d", id)), tgbotapi.NewInlineKeyboardButtonData("上架", fmt.Sprintf("fl:start:%d", id))),
+		rows = append(rows, fireRow(action, tgbotapi.NewInlineKeyboardButtonData("上架", fmt.Sprintf("fl:start:%d", id))),
 			fireRow(fireButton("回收", fmt.Sprintf("cashout:%d", id)), fireButton("放弃", fmt.Sprintf("release:%d", id))))
 	}
 	return text, fireKeyboard(append(rows, fireRow(fireButton("我的收藏", "collection:0"), fireButton("调整搭配", "loadout")))...), nil
@@ -357,12 +466,14 @@ func HandleSpiritFireCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) 
 			return true
 		}
 		if view == "own" {
-			if quote.Action == "learn" {
-				showView(view, int(quote.FireID), "✅ 已永久掌控此异火。")
+			if quote.Done {
+				showView(view, int(quote.FireID), "此确认单已处理，请以当前收藏为准。")
+			} else if quote.Action == "learn" {
+				showView(view, int(quote.FireID), "✅ 已掌控此异火，请选择明日搭配。")
 			} else if quote.Action == "cashout" {
 				showView("home", 0, fmt.Sprintf("✅ 异火已回收，到账 %d 积分。", quote.Points))
 			} else {
-				showView("home", 0, "✅ 已放弃异火，掌控记录保留。")
+				showView("home", 0, "✅ 已放弃异火，重新获得后需再次掌控。")
 			}
 			return true
 		}
@@ -465,8 +576,8 @@ func handleFireLoadoutCallback(bot *tgbotapi.BotAPI, user int64, message int, ac
 		showView("home", 0, "⚠️ "+textfmt.FormatPlainError(err))
 		return
 	}
-	var mastered []uint
-	if err := storage.DB.Model(&model.SpiritFireMastery{}).Where("user_id = ?", user).Pluck("fire_id", &mastered).Error; err != nil {
+	usage, err := readFireUsage(storage.DB, user, now)
+	if err != nil {
 		showView("home", 0, "⚠️ "+textfmt.FormatPlainError(err))
 		return
 	}
@@ -474,13 +585,14 @@ func handleFireLoadoutCallback(bot *tgbotapi.BotAPI, user int64, message int, ac
 	draftAction := "draft:" + draft.Token + ":"
 	available := make(map[uint]bool, len(fires))
 	for _, fire := range fires {
+		if !slices.Contains(usage.plan.IDs, fire.ID) {
+			rows = append(rows, fireRow(fireButton("🔒 "+fire.Name+" · 去掌控", fmt.Sprintf("own:%d", fire.ID))))
+			continue
+		}
 		available[fire.ID] = true
 		label, operation := "◻️ "+fire.Name, "add"
 		if slices.Contains(draft.IDs, fire.ID) {
 			label, operation = "✅ "+fire.Name, "drop"
-		}
-		if !slices.Contains(mastered, fire.ID) {
-			label += " · 未掌控"
 		}
 		rows = append(rows, fireRow(fireButton(label, fmt.Sprintf("%s%s:%d", draftAction, operation, fire.ID))))
 	}
@@ -489,7 +601,16 @@ func handleFireLoadoutCallback(bot *tgbotapi.BotAPI, user int64, message int, ac
 	if len(draft.IDs) != before {
 		notice = "⚠️ 已从草稿移除不再可用的异火，请重新核对后保存。"
 	}
-	text := fmt.Sprintf("🔥 <b>调整明日搭配</b>\n\n已选 %d 种 · 生效日：%s（北京时间）\n单火全额生效，多火按加成之和的 %d%% 生效。\n单火无需掌控，多火须全部已掌控。清空后仍需点击保存。", len(draft.IDs), draft.Day, spiritfire.FusionEfficiencyPercent)
+	rate, err := spiritfire.PreviewRate(storage.DB, draft.IDs, draft.Day)
+	if err != nil {
+		showView("home", 0, "⚠️ "+textfmt.FormatPlainError(err))
+		return
+	}
+	text := fmt.Sprintf("🔥 <b>调整明日搭配</b> · 已选 %d 种\n%s 生效（北京时间）\n\n今日 +%g%% · 明日已保存 +%g%%\n<b>草稿 +%g%%</b> · 较今日%s\n\n单火全额，多火按总和的 %d%% 生效。\n仅可选择已掌控的异火，清空后也需保存。", len(draft.IDs), draft.Day, usage.todayRate, usage.tomorrowRate, rate, fireRateChange(usage.todayRate, rate), spiritfire.FusionEfficiencyPercent)
+	text += "\n\n" + usage.price()
+	if len(available) < len(fires) {
+		text += "\n🔒 点按查看掌控详情，未保存的选择将丢失。"
+	}
 	if notice != "" {
 		text += "\n\n" + html.EscapeString(notice)
 	}

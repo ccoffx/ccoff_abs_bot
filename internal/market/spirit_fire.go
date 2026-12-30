@@ -31,7 +31,7 @@ func handleSpiritFireListingCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 		return true
 	}
 	if len(fields) != 2 && len(fields) != 3 {
-		telegram.SendPlainText(bot, msg.Chat.ID, "先发送“上架异火 异火编号”查看系统参考原价和可填单价范围，再发送“上架异火 异火编号 单价”上架。编号可在“我的异火”查看。挂牌48小时，手续费沿用交易行规则。")
+		telegram.SendPlainText(bot, msg.Chat.ID, "先发送“上架异火 异火编号”查看系统参考原价和可填单价范围，再发送“上架异火 异火编号 单价”上架。编号可在“我的异火”查看。挂牌48小时，手续费沿用交易行规则。上架保留掌控，成交后掌控失效。")
 		return true
 	}
 	id, err := strconv.ParseUint(fields[1], 10, 32)
@@ -45,7 +45,7 @@ func handleSpiritFireListingCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 			telegram.SendPlainText(bot, msg.Chat.ID, "查询失败："+textfmt.FormatPlainError(err))
 			return true
 		}
-		telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("🔥 %s #%d\n\n%s\n\n发送“上架异火 %d 单价”即可上架。", fire.Name, fire.ID, pricing.text(), fire.ID))
+		telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("🔥 %s #%d\n\n%s\n\n上架移出明日搭配，成交后掌控失效，费用不退。\n发送“上架异火 %d 单价”即可上架。", fire.Name, fire.ID, pricing.text(), fire.ID))
 		return true
 	}
 	price, err := strconv.Atoi(fields[2])
@@ -63,7 +63,7 @@ func handleSpiritFireListingCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message,
 		telegram.SendPlainText(bot, msg.Chat.ID, "上架失败："+textfmt.FormatPlainError(err))
 		return true
 	}
-	telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("🔥 异火已锁定并上架，商品 #%d，单价%d积分，48小时有效。可用“下架商品 %d”取消。", listing.ID, price, listing.ID))
+	telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("🔥 异火已锁定并上架，商品 #%d，单价%d积分，48小时有效。上架保留掌控，成交后失效。可用“下架商品 %d”取消。", listing.ID, price, listing.ID))
 	notifyMarketplaceListingCreated(bot, listing.ID, 1)
 	return true
 }

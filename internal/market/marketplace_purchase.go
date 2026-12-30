@@ -88,7 +88,7 @@ func executeMarketplaceBuy(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, listingI
 	}
 
 	if result.Listing.ListingType == spiritfire.ListingType {
-		telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("🔥 购买成功：【%s】已归你所有，扣除%d积分。订单：%s。发送“我的异火”查看；掌控记录不随交易转移。", result.Listing.Name, result.GrossAmount, result.PurchaseIDText()))
+		telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("🔥 购买成功：【%s】已归你所有，扣除%d积分。订单：%s。发送“我的异火”，掌控后再选择启用。", result.Listing.Name, result.GrossAmount, result.PurchaseIDText()))
 	} else if result.Listing.ListingType == marketplaceTypeInventory {
 		telegram.SendPlainText(bot, msg.Chat.ID, marketplaceInventoryPurchaseSuccessText(result))
 	} else {
@@ -133,6 +133,8 @@ func marketplaceSellerDealNoticeText(result marketplacePurchaseResult) string {
 	secretLine := result.SellerSecretPreviewText()
 	if secretLine != "" {
 		secretLine = "\n已售卡密（脱敏）：\n" + secretLine
+	} else if result.Listing.ListingType == spiritfire.ListingType {
+		secretLine = "\n异火已转移，买回需重新掌控。"
 	}
 	return fmt.Sprintf(
 		"🛒 交易行成交\n\n商品：%s x%d\n%s%s成交额：%d 积分\n手续费：%d\n实收：%d 积分\n订单：%s%s",
@@ -235,8 +237,12 @@ func marketplaceBuyConfirmText(listing model.MarketplaceListing, buyQty int, sto
 	if err != nil {
 		return "", err
 	}
+	var hint string
+	if listingType == spiritfire.ListingType {
+		hint = "\n购买仅转移异火，需另行掌控才能启用。"
+	}
 	return fmt.Sprintf(
-		"🛒 交易行购买确认\n\n商品：%s\n%s%s类型：%s\n单价：%d\n数量：%d\n总价：%d 积分\n库存：%d\n\n确认购买请回复："+textfmt.Copyable("确认购买商品")+"\n取消请回复："+textfmt.Copyable("取消"),
+		"🛒 交易行购买确认\n\n商品：%s\n%s%s类型：%s\n单价：%d\n数量：%d\n总价：%d 积分\n库存：%d%s\n\n确认购买请回复："+textfmt.Copyable("确认购买商品")+"\n取消请回复："+textfmt.Copyable("取消"),
 		marketplaceVisibleItemName(listing.Name),
 		marketplaceListingPillEffectLine(listingType, listing.Name),
 		marketplaceSecretVerificationLine(listingType, listing.SecretSource),
@@ -245,6 +251,7 @@ func marketplaceBuyConfirmText(listing model.MarketplaceListing, buyQty int, sto
 		buyQty,
 		listing.Price*buyQty,
 		stock,
+		hint,
 	), nil
 }
 

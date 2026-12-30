@@ -2,8 +2,7 @@ package model
 
 import "time"
 
-// These records are deliberately not soft-deleted: mastery and species identity
-// survive account removal, trading and the next appearance of the same flame.
+// The same unique flame can change owners many times.
 type SpiritFire struct {
 	ID         uint   `gorm:"primaryKey"`
 	Name       string `gorm:"uniqueIndex;not null"`
@@ -15,10 +14,19 @@ type SpiritFire struct {
 	GraceAt    *time.Time
 }
 
+// SpiritFireMastery is valid only during the current ownership.
 type SpiritFireMastery struct {
 	ID        uint  `gorm:"primaryKey"`
 	UserID    int64 `gorm:"uniqueIndex:ux_fire_mastery;not null"`
 	FireID    uint  `gorm:"uniqueIndex:ux_fire_mastery;not null"`
+	CreatedAt time.Time
+}
+
+// SpiritFireMasteryHistory remembers the first mastery of each flame, even
+// after release or account deletion. It never grants permission to equip.
+type SpiritFireMasteryHistory struct {
+	UserID    int64 `gorm:"primaryKey;autoIncrement:false"`
+	FireID    uint  `gorm:"primaryKey;autoIncrement:false"`
 	CreatedAt time.Time
 }
 
@@ -39,6 +47,7 @@ type SpiritFireRules struct {
 // The singleton both marks launch day and provides a cross-connection SQLite
 // write lock before any mutation reads its preconditions.
 type SpiritFireState struct {
+	MasteryUpgradeDay      string
 	DefaultBonusUpgradeDay string
 	BonusBalanceDay        string
 	ID                     uint   `gorm:"primaryKey"`

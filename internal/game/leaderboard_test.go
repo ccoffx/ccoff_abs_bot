@@ -114,3 +114,12 @@ func TestLeaderboardOwnerBonusDoesNotOverwriteConcurrentRefresh(t *testing.T) {
 		t.Fatalf("newer read: got=%g err=%v", got, err)
 	}
 }
+
+func TestNetLeaderboardStableCutoff(t *testing.T) {
+	for range 20 {
+		rows := sortMap(map[int64]float64{45: 1, 21: 1, 3: 1, 6: 2}, 3)
+		if rows[0].Key != 6 || rows[1].Key != 3 || rows[2].Key != 21 {
+			t.Fatal(rows)
+		}
+	}
+}

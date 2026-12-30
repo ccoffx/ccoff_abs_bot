@@ -143,7 +143,7 @@ func TestCatalogAndBonus(t *testing.T) {
 		}
 	}
 }
-func TestPermanentMasteryAndStaleQuotes(t *testing.T) {
+func TestCurrentMasteryAndStaleQuotes(t *testing.T) {
 	db, now := fixture(t)
 	own(t, db, 19, 1, now)
 	own(t, db, 14, 1, now)
@@ -156,19 +156,31 @@ func TestPermanentMasteryAndStaleQuotes(t *testing.T) {
 	if err := Confirm(db, 1, qB.ID, now); !errors.Is(err, ErrChanged) {
 		t.Fatalf("stale free quote: %v", err)
 	}
-	// Selling the first flame does not lower the historical count.
-	own(t, db, 19, 2, now.Add(time.Minute))
+	// Losing the last mastery invalidates both the free and paid quotes.
+	paid, err := Quote(db, 1, 14, "learn", now)
+	must(t, err)
+	release, err := Quote(db, 1, 19, "release", now)
+	must(t, err)
+	must(t, Confirm(db, 1, release.ID, now))
+	for _, q := range []model.SpiritFireQuote{qB, paid} {
+		if err := Confirm(db, 1, q.ID, now); !errors.Is(err, ErrChanged) {
+			t.Fatalf("stale price: %v", err)
+		}
+	}
 	qB, err = Quote(db, 1, 14, "learn", now)
 	must(t, err)
-	if qB.Points != 1500 || qB.Scrolls != 1 {
+	if qB.Points != 500 || qB.Scrolls != 0 {
 		t.Fatal(qB)
 	}
 	must(t, Confirm(db, 1, qB.ID, now))
 	must(t, Confirm(db, 1, qB.ID, now))
-	own(t, db, 19, 1, now.Add(2*time.Minute))
-	if _, err := Quote(db, 1, 19, "learn", now); err == nil {
-		t.Fatal("relearning should not be offered")
+	own(t, db, 19, 1, now.Add(time.Minute))
+	qA, err = Quote(db, 1, 19, "learn", now.Add(time.Minute))
+	must(t, err)
+	if qA.Points != 1500 || qA.Scrolls != 1 {
+		t.Fatal(qA)
 	}
+	must(t, Confirm(db, 1, qA.ID, now.Add(time.Minute)))
 	qC, err := Quote(db, 1, 15, "learn", now)
 	must(t, err)
 	if qC.Points != 3000 || qC.Scrolls != 2 {
@@ -176,7 +188,7 @@ func TestPermanentMasteryAndStaleQuotes(t *testing.T) {
 	}
 	var u model.User
 	must(t, db.Where("telegram_id = 1").First(&u).Error)
-	if u.Points != 98500 {
+	if u.Points != 98000 {
 		t.Fatal(u.Points)
 	}
 	var w model.SpiritFireWallet
@@ -490,10 +502,11 @@ func TestCashoutAndInactiveLifecycle(t *testing.T) {
 	}
 	n, err := MasteryCount(db, 1)
 	must(t, err)
-	if n != 1 {
+	if n != 0 {
 		t.Fatal(n)
 	}
 	own(t, db, 19, 1, now.AddDate(0, 0, -31))
+	learn(t, db, 1, 19, now)
 	stat := model.DailyListeningStat{UserID: 1, AbsUserID: "abs1", DayKey: Day(now), LastFetchedAt: now, RawSeconds: 0}
 	must(t, db.Create(&stat).Error)
 	must(t, SweepOwner(db, 1, false, now))
@@ -511,6 +524,7 @@ func TestCashoutAndInactiveLifecycle(t *testing.T) {
 	must(t, db.Model(&stat).Update("last_fetched_at", later).Error)
 	must(t, SweepOwner(db, 1, true, later))
 	must(t, db.First(&f, 19).Error)
+	checkPlan(t, db, 1, 500, 0)
 	if f.OwnerID != 0 {
 		t.Fatal(f)
 	}
@@ -605,7 +619,7 @@ func TestConcurrentEventsCannotDuplicateLastFlame(t *testing.T) {
 		t.Fatal("missing activity snapshot ignored")
 	}
 }
-func TestGraceRecoveryAndDeletedAccountPreserveMastery(t *testing.T) {
+func TestGraceRecoveryAndDeletedAccountLosesMastery(t *testing.T) {
 	db, now := fixture(t)
 	own(t, db, 19, 1, now.AddDate(0, 0, -31))
 	learn(t, db, 1, 19, now)
@@ -627,7 +641,7 @@ func TestGraceRecoveryAndDeletedAccountPreserveMastery(t *testing.T) {
 	}
 	n, err := MasteryCount(db, 1)
 	must(t, err)
-	if n != 1 {
+	if n != 0 {
 		t.Fatal(n)
 	}
 }

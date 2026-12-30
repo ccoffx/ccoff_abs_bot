@@ -36,43 +36,20 @@ func handleMySect(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	nextFundsCost, nextPrestigeNeed := getSectUpgradeRequirement(sect.Level)
 	upgradeText := "已达最高等级"
 	if sect.Level < sectMaxLevel {
-		upgradeText = fmt.Sprintf("下级需要资金 `%d`，声望 `%d`", nextFundsCost, nextPrestigeNeed)
+		upgradeText = fmt.Sprintf("下级需要资金 %s · 声望 %s", textfmt.Number(nextFundsCost), textfmt.Number(nextPrestigeNeed))
 	}
-	telegram.ReplyText(bot, msg.Chat.ID, fmt.Sprintf(
-		"**我的宗门**\n\n%s\n\n"+
-			"宗门：**%s**\n"+
-			"职位：`%s`\n"+
-			"等级：`%d`\n"+
-			"声望：`%d`\n"+
-			"资金：`%d`\n"+
-			"成员：`%d/%s`\n\n"+
-			"升级：%s\n\n"+
-			"个人贡献：`%d`\n"+
-			"本周贡献：`%d`\n"+
-			"个人声望：`%d`\n"+
-			"洞府：`%s`",
-		SectOwnerCultivationPerkText,
-		textfmt.EscapeMarkdown(sect.Name),
-		roleText,
-		sect.Level,
-		sect.Prestige,
-		sect.Funds,
-		sect.MemberCount,
-		maxMembersText,
-		upgradeText,
-		member.Contribution,
-		member.WeeklyContribution,
-		member.PersonalPrestige,
-		func() string {
-			if member.CaveUnlockedAt != nil {
-				return "已解锁"
-			}
-			if sect.Level >= sectCaveUnlockLevel {
-				return "可解锁"
-			}
-			return "未开放"
-		}(),
-	))
+	cave := "未开放"
+	if member.CaveUnlockedAt != nil {
+		cave = "已解锁"
+	} else if sect.Level >= sectCaveUnlockLevel {
+		cave = "可解锁"
+	}
+	telegram.ReplyHTML(bot, msg.Chat.ID, fmt.Sprintf("🏯 <b>%s</b> · Lv.%d · 👥 %d/%s\n"+
+		"声望 %s · 资金 %s\n%s\n\n"+
+		"👤 <b>%s</b> · 洞府%s\n个人贡献 %s · 本周 %s\n个人声望 %s",
+		html.EscapeString(sect.Name), sect.Level, sect.MemberCount, html.EscapeString(maxMembersText),
+		textfmt.Number(sect.Prestige), textfmt.Number(sect.Funds), upgradeText, roleText, cave,
+		textfmt.Number(member.Contribution), textfmt.Number(member.WeeklyContribution), textfmt.Number(member.PersonalPrestige)))
 }
 
 func handleSectRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
@@ -90,20 +67,19 @@ func handleSectRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 
 	names := storage.LoadGroupNames(storage.DB, sects, func(sect model.Sect) int64 { return sect.OwnerID })
-	header := fmt.Sprintf("<b>宗门排行榜 Top 10</b>\n\n👑 <b>宗主专享 · 每日基础净修为 +%d%%</b>（身份变更次日生效）\n发送 <code>创建宗门 名称</code> 自立门户。\n\n", sectbonus.Percent)
+	header := "🏯 <b>万宗风云榜</b>\n\n"
+	footer := fmt.Sprintf("💡 <code>创建宗门 名称</code> · 宗主次日起基础净修为 +%d%%", sectbonus.Percent)
 	rows := make([]textfmt.TelegramNameRow, len(sects))
 	for i, sect := range sects {
 		maxMembersText := sectMaxMembersDisplayText(sect, "sect_rank", msg.From.ID)
 		rows[i] = textfmt.TelegramNameRow{
-			Prefix: fmt.Sprintf("%d <b>%s</b>\n等级 <code>%d</code> 声望 <code>%d</code> 资金 <code>%d</code> 成员 <code>%d/%s</code>\n宗主：",
-				i+1, html.EscapeString(sect.Name), sect.Level, sect.Prestige, sect.Funds, sect.MemberCount, html.EscapeString(maxMembersText)),
-			UserID: sect.OwnerID,
-			Name:   names.Or(sect.OwnerID, sect.OwnerName),
-			Suffix: "\n\n",
+			Prefix: fmt.Sprintf("%s<b>%s</b> · Lv.%d · 👥 %d/%s\n　👑 宗主：", textfmt.RankPrefix(i+1), html.EscapeString(sect.Name), sect.Level, sect.MemberCount, html.EscapeString(maxMembersText)),
+			UserID: sect.OwnerID, Name: textfmt.BoardName(names.Or(sect.OwnerID, sect.OwnerName), "宗主"),
+			Suffix: fmt.Sprintf("\n　声望 <b>%s</b> · 资金 %s\n\n", textfmt.Number(sect.Prestige), textfmt.Number(sect.Funds)),
 		}
 	}
 
-	telegram.ReplyHTML(bot, msg.Chat.ID, textfmt.FormatTelegramNamePageHTML(header, "", rows))
+	telegram.ReplyHTML(bot, msg.Chat.ID, textfmt.FormatTelegramNamePageHTML(header, footer, rows))
 }
 
 func handleSectMembers(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
@@ -120,52 +96,66 @@ func handleSectMembers(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		return
 	}
 
-	sendSectMemberListPage(bot, msg.Chat.ID, sect, members, totalMembers, page)
+	memberBoardPage(sect, members, totalMembers, page).send(bot, msg.Chat.ID)
 }
 
-func HandleSectMemberPageCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool {
-	if cb == nil || cb.From == nil || cb.Message == nil || cb.Message.Chat == nil {
-		return false
-	}
-	if !strings.HasPrefix(cb.Data, sectMemberPageCallbackPrefix) {
-		return false
-	}
+const contributionPagePrefix = "sect_total:"
+const weeklyPagePrefix = "sect_week:"
 
-	pageText := strings.TrimPrefix(cb.Data, sectMemberPageCallbackPrefix)
+func HandleSectMemberPageCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool {
+	if cb == nil || cb.From == nil {
+		return false
+	}
+	kind, payload, ok := strings.Cut(cb.Data, ":")
+	prefix := kind + ":"
+	if !ok || (prefix != sectMemberPageCallbackPrefix && prefix != contributionPagePrefix && prefix != weeklyPagePrefix) {
+		return false
+	}
+	if cb.Message == nil || cb.Message.Chat == nil {
+		telegram.AnswerCallback(bot, cb.ID, "榜单已失效，请重新查询")
+		return true
+	}
+	sectIDText, pageText, bound := strings.Cut(payload, ":")
+	if !bound {
+		pageText = payload
+	}
 	page, err := strconv.Atoi(pageText)
 	if err != nil || page < 1 {
 		telegram.AnswerCallback(bot, cb.ID, "页码无效")
 		return true
 	}
-
-	var myMember model.SectMember
-	if err := loadSectMemberByUserInTx(storage.DB, cb.From.ID, &myMember, false); err != nil {
+	var member model.SectMember
+	if err := loadSectMemberByUserInTx(storage.DB, cb.From.ID, &member, false); err != nil {
 		if errors.Is(err, storage.ErrNotInSect) {
 			telegram.AnswerCallback(bot, cb.ID, "你尚未加入宗门")
 		} else {
-			log.Printf("⚠️ 宗门成员分页读取成员失败: user=%d err=%s", cb.From.ID, textfmt.FormatPlainError(err))
 			telegram.AnswerCallback(bot, cb.ID, "成员档案读取失败")
 		}
 		return true
 	}
-
-	sect, members, totalMembers, actualPage, err := loadSectMemberListPage(myMember.SectID, page)
+	// Old private member-list buttons contained only the page number.
+	if (bound && sectIDText != strconv.FormatInt(member.SectID, 10)) || (!bound && (prefix != sectMemberPageCallbackPrefix || !cb.Message.Chat.IsPrivate())) {
+		telegram.AnswerCallback(bot, cb.ID, "请重新查询本宗榜单")
+		return true
+	}
+	var view boardPage
+	if prefix == sectMemberPageCallbackPrefix {
+		var sect model.Sect
+		var members []model.SectMember
+		var total int
+		sect, members, total, page, err = loadSectMemberListPage(member.SectID, page)
+		if err == nil {
+			view = memberBoardPage(sect, members, total, page)
+		}
+	} else {
+		view, err = loadContributionPage(member.SectID, prefix == weeklyPagePrefix, page)
+	}
 	if err != nil {
-		telegram.AnswerCallback(bot, cb.ID, "成员列表读取失败")
+		log.Printf("宗门榜单读取失败: %s", textfmt.FormatPlainError(err))
+		telegram.AnswerCallback(bot, cb.ID, "榜单读取失败")
 		return true
 	}
-
-	markup := sectMemberListPageMarkup(actualPage, sectMemberListTotalPages(totalMembers))
-	edit := tgbotapi.NewEditMessageText(cb.Message.Chat.ID, cb.Message.MessageID, formatSectMemberListPage(sect, members, totalMembers, actualPage))
-	edit.ParseMode = tgbotapi.ModeHTML
-	edit.ReplyMarkup = &markup
-	if _, err := bot.Send(telegram.PrepareCopyable(edit)); err != nil {
-		log.Printf("⚠️ 宗门成员列表分页消息编辑失败: chat=%d message=%d user=%d page=%d err=%s", cb.Message.Chat.ID, cb.Message.MessageID, cb.From.ID, actualPage, textfmt.FormatTelegramSendError(err))
-		telegram.AnswerCallback(bot, cb.ID, "分页刷新失败")
-		return true
-	}
-
-	telegram.AnswerCallback(bot, cb.ID, fmt.Sprintf("第 %d 页", actualPage))
+	view.edit(bot, cb)
 	return true
 }
 
@@ -189,7 +179,7 @@ func loadSectMemberListPage(sectID int64, page int) (model.Sect, []model.SectMem
 
 	var members []model.SectMember
 	if err := storage.DB.Where("sect_id = ?", sectID).
-		Order("role DESC, contribution DESC, joined_at ASC").
+		Order("CASE role WHEN 'owner' THEN 0 WHEN 'elder' THEN 1 ELSE 2 END, contribution DESC, joined_at ASC, user_id ASC").
 		Limit(sectMemberListPageSize).
 		Offset((page - 1) * sectMemberListPageSize).
 		Find(&members).Error; err != nil {
@@ -209,17 +199,23 @@ func sectMemberListTotalPages(totalMembers int) int {
 	return pages
 }
 
-func sendSectMemberListPage(bot *tgbotapi.BotAPI, chatID int64, sect model.Sect, members []model.SectMember, totalMembers int, page int) {
-	maxMembersText := sectMaxMembersDisplayText(sect, "sect_member_list", 0)
-	msg := telegram.NewHTMLMessage(chatID, formatSectMemberListPageWithMax(sect, members, totalMembers, page, maxMembersText))
-	msg.ReplyMarkup = sectMemberListPageMarkup(page, sectMemberListTotalPages(totalMembers))
-	if _, err := telegram.SendAutoDelete(bot, msg); err != nil {
-		log.Printf("⚠️ 宗门成员列表发送失败: chat=%d sect=%d page=%d err=%s", chatID, sect.ID, page, textfmt.FormatTelegramSendError(err))
+func memberBoardPage(sect model.Sect, members []model.SectMember, total, page int) boardPage {
+	capText := sectMaxMembersDisplayText(sect, "sect_member_list", 0)
+	return boardPage{
+		text: formatSectMemberListPageWithMax(sect, members, total, page, capText),
+		page: page, markup: telegram.NumberedPages(fmt.Sprintf("%s%d:", sectMemberPageCallbackPrefix, sect.ID), page, sectMemberListTotalPages(total)),
 	}
 }
 
-func formatSectMemberListPage(sect model.Sect, members []model.SectMember, totalMembers int, page int) string {
-	return formatSectMemberListPageWithMax(sect, members, totalMembers, page, strconv.Itoa(getSectMaxMembersWithTech(sect)))
+func sectRoleLabel(role string) string {
+	switch role {
+	case SectRoleOwner:
+		return " 👑宗主"
+	case SectRoleElder:
+		return " 🔹长老"
+	default:
+		return ""
+	}
 }
 
 func formatSectMemberListPageWithMax(sect model.Sect, members []model.SectMember, totalMembers int, page int, maxMembersText string) string {
@@ -235,7 +231,7 @@ func formatSectMemberListPageWithMax(sect model.Sect, members []model.SectMember
 	realmNames := loadSectMemberRealmNames(members)
 	names := storage.LoadGroupNames(storage.DB, members, func(member model.SectMember) int64 { return member.UserID })
 
-	header := fmt.Sprintf("<b>%s 宗门成员</b>\n成员：<code>%d/%s</code>\n页码：<code>%d/%d</code>\n\n", html.EscapeString(sect.Name), totalMembers, html.EscapeString(maxMembersText), page, totalPages)
+	header := fmt.Sprintf("🏯 <b>%s 宗门成员</b>%s\n👥 %d/%s 人\n\n", html.EscapeString(sect.Name), boardPageLabel(page, totalPages), totalMembers, html.EscapeString(maxMembersText))
 	if len(members) == 0 {
 		return header + "暂无成员。"
 	}
@@ -243,13 +239,13 @@ func formatSectMemberListPageWithMax(sect model.Sect, members []model.SectMember
 	for index, member := range members {
 		realmName := realmNames[member.UserID]
 		if strings.TrimSpace(realmName) == "" {
-			realmName = "【尚未踏入修炼之途】"
+			realmName = "【未修炼】"
 		}
+		role := sectRoleLabel(member.Role)
 		rows[index] = textfmt.TelegramNameRow{
-			Prefix: fmt.Sprintf("%d. ", startRank+index),
-			UserID: member.UserID,
-			Name:   names.Or(member.UserID, member.UserName),
-			Suffix: fmt.Sprintf(" [%s] %s 贡献 <code>%d</code>\n", getSectRoleText(member.Role), html.EscapeString(realmName), member.Contribution),
+			Prefix: fmt.Sprintf("%d. ", startRank+index), UserID: member.UserID,
+			Name:   textfmt.BoardName(names.Or(member.UserID, member.UserName), role),
+			Suffix: fmt.Sprintf("%s\n　└ %s · 贡献 <b>%s</b>\n", role, html.EscapeString(realmName), textfmt.Number(member.Contribution)),
 		}
 	}
 	return strings.TrimRight(textfmt.FormatTelegramNamePageHTML(header, "", rows), "\n")
@@ -283,19 +279,4 @@ func loadSectMemberRealmNames(members []model.SectMember) map[int64]string {
 		realmNames[cul.UserID] = GetRealmName(&cul)
 	}
 	return realmNames
-}
-
-func sectMemberListPageMarkup(page int, totalPages int) tgbotapi.InlineKeyboardMarkup {
-	if totalPages <= 1 {
-		// Telegram requires an array even when there are no pagination buttons.
-		return tgbotapi.InlineKeyboardMarkup{InlineKeyboard: [][]tgbotapi.InlineKeyboardButton{}}
-	}
-	row := make([]tgbotapi.InlineKeyboardButton, 0, 2)
-	if page > 1 {
-		row = append(row, tgbotapi.NewInlineKeyboardButtonData("\u4e0a\u4e00\u9875", fmt.Sprintf("%s%d", sectMemberPageCallbackPrefix, page-1)))
-	}
-	if page < totalPages {
-		row = append(row, tgbotapi.NewInlineKeyboardButtonData("\u4e0b\u4e00\u9875", fmt.Sprintf("%s%d", sectMemberPageCallbackPrefix, page+1)))
-	}
-	return tgbotapi.NewInlineKeyboardMarkup(row)
 }

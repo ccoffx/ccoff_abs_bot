@@ -93,3 +93,21 @@ func TestSignInEntropyFailurePreservesStreakAndBalance(t *testing.T) {
 		})
 	}
 }
+
+func TestNextSignRewardAcrossCycles(t *testing.T) {
+	for _, tc := range []struct {
+		day  int
+		hint string
+	}{
+		{1, "再签到 2 天，连签额外奖励 1 积分"},
+		{3, "再签到 4 天，连签额外奖励 2 积分"},
+		{7, "再签到 7 天，连签额外奖励 3～5 积分"},
+		{14, "再签到 7 天，连签额外奖励 5～7 积分"},
+		{29, "再签到 1 天，连签额外奖励 8～15 积分"},
+		{30, "再签到 3 天，连签额外奖励 1 积分"},
+	} {
+		if got := nextSignReward(tc.day); got != "🎁 "+tc.hint {
+			t.Fatal(tc.day, got)
+		}
+	}
+}

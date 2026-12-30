@@ -37,24 +37,7 @@ func sendSectSecretRealmSettlement(bot *tgbotapi.BotAPI, event model.SectSecretR
 	} else if len(participants) == 0 {
 		rankText.WriteString("本次暂无有效参与记录。\n")
 	} else {
-		for i, p := range participants {
-			dropText := sectSecretRealmDropHTML(p.RewardDropItem, p.RewardDropQuantity)
-			rankText.WriteString(fmt.Sprintf(
-				"%d. %s %s 新增 <code>%.1f</code> 小时，积分 +<code>%d</code>，贡献 +<code>%d</code>，声望 +<code>%d</code>，境界加成：积分 +<code>%d</code>，贡献/声望 +<code>%d/%d%%</code>，护道 +<code>%d%%</code>，掉落 %s\n",
-				i+1,
-				textfmt.TelegramNameHTML(p.UserID, p.UserName),
-				sectSecretRealmRealmHTML(p.MajorRealm, p.MinorRealm),
-				p.DeltaHours,
-				p.RewardPoints,
-				p.RewardContribution,
-				p.RewardPrestige,
-				p.PointBonusPercent,
-				p.ContributionBonusPercent,
-				p.PrestigeBonusPercent,
-				p.GuardianBonusPercent,
-				dropText,
-			))
-		}
+		rankText.WriteString(secretRealmRows(participants, true))
 	}
 
 	var updatedEvent model.SectSecretRealmEvent
@@ -68,30 +51,25 @@ func sendSectSecretRealmSettlement(bot *tgbotapi.BotAPI, event model.SectSecretR
 		return 0
 	}
 	guardianText := sectSecretRealmGuardianSummaryHTML(updatedEvent)
+	drops := ""
+	if updatedEvent.TotalRewardDrops > 0 {
+		drops = fmt.Sprintf("\n掉落 %d 件", updatedEvent.TotalRewardDrops)
+	}
 
 	notice := fmt.Sprintf(
-		"🏯 <b>【宗门秘境结算】</b> 🏯\n\n"+
-			"宗门：<b>%s</b>\n"+
-			"秘境：<b>%s</b>\n"+
-			"档位：<code>%s</code>\n"+
-			"%s"+
-			"参与人数：<code>%d</code>\n"+
-			"累计新增净修为：<code>%.1f</code> 小时\n\n"+
-			"发放积分：<code>%d</code>\n"+
-			"发放贡献：<code>%d</code>\n"+
-			"发放声望：<code>%d</code>\n"+
-			"发放掉落：<code>%d</code> 件\n\n"+
-			"🏆 <b>秘境排行 Top 10</b>\n%s",
+		"🏯 <b>【宗门秘境结算】%s</b>\n%s · %s\n%s"+
+			"%d 人参与 · 净修为 <b>%.2f</b> 小时\n共发积分 %s · 贡献 %s · 声望 %s%s\n\n"+
+			"🏆 <b>秘境前十</b>\n%s\n发送 <code>宗门秘境明细</code> 查看个人加成",
 		html.EscapeString(sect.Name),
 		html.EscapeString(updatedEvent.Name),
 		html.EscapeString(profile.Name),
 		guardianText,
 		updatedEvent.ParticipantCount,
 		updatedEvent.TotalDeltaHours,
-		updatedEvent.TotalRewardPoints,
-		updatedEvent.TotalRewardContribution,
-		updatedEvent.TotalRewardPrestige,
-		updatedEvent.TotalRewardDrops,
+		textfmt.Number(updatedEvent.TotalRewardPoints),
+		textfmt.Number(updatedEvent.TotalRewardContribution),
+		textfmt.Number(updatedEvent.TotalRewardPrestige),
+		drops,
 		rankText.String(),
 	)
 
@@ -132,6 +110,10 @@ func renderSectSecretRealmLiveBoard(event model.SectSecretRealmEvent) string {
 	} else if event.Status == "settled" {
 		statusText = "已结算"
 	}
+	rewardLabel := "预计发放"
+	if event.Status == "settled" {
+		rewardLabel = "已发放"
+	}
 	remaining := int(time.Until(event.EndAt).Minutes())
 	if remaining < 0 {
 		remaining = 0
@@ -139,7 +121,7 @@ func renderSectSecretRealmLiveBoard(event model.SectSecretRealmEvent) string {
 
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf(
-		"🏯 <b>宗门秘境实时榜</b>\n\n宗门：<b>%s</b>\n秘境：<b>%s</b>\n档位：<code>%s</code>\n状态：<code>%s</code>\n剩余：<code>%d</code> 分钟\n参与人数：<code>%d</code>\n累计秘境净修为：<code>%.2f</code> 小时\n预计奖励：积分 +<code>%d</code> / 贡献 +<code>%d</code> / 声望 +<code>%d</code>\n%s\n",
+		"🏯 <b>宗门秘境实时榜 · %s</b>\n%s · %s\n%s · 剩余 %d 分钟 · %d 人\n净修为 <b>%.2f</b> 小时\n%s积分 %s · 贡献 %s · 声望 %s\n%s\n",
 		html.EscapeString(sect.Name),
 		html.EscapeString(event.Name),
 		html.EscapeString(profile.Name),
@@ -147,9 +129,8 @@ func renderSectSecretRealmLiveBoard(event model.SectSecretRealmEvent) string {
 		remaining,
 		event.ParticipantCount,
 		event.TotalDeltaHours,
-		event.TotalRewardPoints,
-		event.TotalRewardContribution,
-		event.TotalRewardPrestige,
+		rewardLabel,
+		textfmt.Number(event.TotalRewardPoints), textfmt.Number(event.TotalRewardContribution), textfmt.Number(event.TotalRewardPrestige),
 		sectSecretRealmGuardianSummaryHTML(event),
 	))
 
@@ -158,21 +139,30 @@ func renderSectSecretRealmLiveBoard(event model.SectSecretRealmEvent) string {
 	} else if len(participants) == 0 {
 		b.WriteString("暂无道友进入秘境。\n")
 	} else {
-		b.WriteString("🏆 <b>实时排行 Top 10</b>\n")
-		for i, p := range participants {
-			b.WriteString(fmt.Sprintf(
-				"%d. %s %s 秘境净修为 <code>%.2f</code>h，实听 <code>%.0f</code>分，预计积分 +<code>%d</code>\n",
-				i+1,
-				textfmt.TelegramNameHTML(p.UserID, p.UserName),
-				sectSecretRealmRealmHTML(p.MajorRealm, p.MinorRealm),
-				p.DeltaHours,
-				p.RawDeltaSeconds/60,
-				p.RewardPoints,
-			))
-		}
+		b.WriteString("🏆 <b>秘境前十</b>\n")
+		b.WriteString(secretRealmRows(participants, event.Status == "settled"))
 	}
 
 	b.WriteString(sectSecretRealmLiveRefreshNotice(event))
+	return b.String()
+}
+
+func secretRealmRows(participants []model.SectSecretRealmParticipant, settled bool) string {
+	var b strings.Builder
+	for i, p := range participants {
+		realm := GetRealmName(&model.Cultivation{MajorRealm: p.MajorRealm, MinorRealm: p.MinorRealm})
+		hours := fmt.Sprintf("%.2f 小时", p.DeltaHours)
+		name := textfmt.BoardName(p.UserName, realm+" · "+hours)
+		fmt.Fprintf(&b, "%s%s%s · <b>%s</b>\n", textfmt.RankPrefix(i+1), textfmt.TelegramNameHTML(p.UserID, name), html.EscapeString(realm), hours)
+		if !settled {
+			fmt.Fprintf(&b, "　└ 实听 %.0f 分 · 预计积分 +%s\n", p.RawDeltaSeconds/60, textfmt.Number(p.RewardPoints))
+			continue
+		}
+		fmt.Fprintf(&b, "　└ 积分 +%s · 贡献 +%s · 声望 +%s\n", textfmt.Number(p.RewardPoints), textfmt.Number(p.RewardContribution), textfmt.Number(p.RewardPrestige))
+		if p.RewardDropQuantity > 0 && strings.TrimSpace(p.RewardDropItem) != "" {
+			fmt.Fprintf(&b, "　🎁 %s\n", sectSecretRealmDropHTML(p.RewardDropItem, p.RewardDropQuantity))
+		}
+	}
 	return b.String()
 }
 
@@ -320,21 +310,8 @@ func handleSectSecretRealmRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 	}
 	b.WriteString(fmt.Sprintf("🏆 <b>宗门秘境排行 · %s</b>\n档位：<code>%s</code>\n\n", html.EscapeString(event.Name), html.EscapeString(profile.Name)))
 
-	for i, p := range participants {
-		dropText := sectSecretRealmDropHTML(p.RewardDropItem, p.RewardDropQuantity)
-		b.WriteString(fmt.Sprintf(
-			"%d. %s %s 新增：<code>%.1f</code> 小时，积分 +<code>%d</code>，贡献 +<code>%d</code>，声望 +<code>%d</code>，掉落 %s\n",
-			i+1,
-			textfmt.TelegramNameHTML(p.UserID, p.UserName),
-			sectSecretRealmRealmHTML(p.MajorRealm, p.MinorRealm),
-			p.DeltaHours,
-			p.RewardPoints,
-			p.RewardContribution,
-			p.RewardPrestige,
-			dropText,
-		))
-	}
-
+	b.WriteString(secretRealmRows(participants, event.Status == "settled"))
+	b.WriteString("\n发送 <code>宗门秘境明细</code> 查看个人加成\n")
 	b.WriteString(sectSecretRealmLiveRefreshNotice(event))
 	telegram.ReplyHTML(bot, chatID, b.String())
 }
@@ -399,7 +376,18 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 	if participant.RawCapped {
 		capText = "是"
 	}
-	dropText := sectSecretRealmDropHTML(participant.RewardDropItem, participant.RewardDropQuantity)
+	dropText := ""
+	if participant.RewardDropQuantity > 0 && strings.TrimSpace(participant.RewardDropItem) != "" {
+		dropText = "\n🎁 " + sectSecretRealmDropHTML(participant.RewardDropItem, participant.RewardDropQuantity)
+	}
+	realmBonus := ""
+	if participant.PointBonusPercent != 0 || participant.ContributionBonusPercent != 0 || participant.PrestigeBonusPercent != 0 {
+		realmBonus = fmt.Sprintf("境界加成 · 积分 %+d · 贡献 %+d%% · 声望 %+d%%\n", participant.PointBonusPercent, participant.ContributionBonusPercent, participant.PrestigeBonusPercent)
+	}
+	rewardLabel := "预计奖励"
+	if event.Status == "settled" {
+		rewardLabel = "结算奖励"
+	}
 	baselineText := "旧记录未保存日基线"
 	if participant.ListeningSnapshot.BaselineDay != "" {
 		baselineText = fmt.Sprintf("%s，%.2f 小时", participant.ListeningSnapshot.BaselineDay, participant.ListeningSnapshot.BaselineSeconds/3600)
@@ -424,7 +412,7 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 			"秘境压制后：<code>%.2f</code> 小时\n"+
 			"护道加成：<code>%d%%</code>\n"+
 			"最终秘境净修为：<code>%.2f</code> 小时\n\n"+
-			"积分 +<code>%d</code>，贡献 +<code>%d</code>，声望 +<code>%d</code>，掉落 %s%s",
+			"%s%s · 积分 +%s · 贡献 +%s · 声望 +%s%s%s",
 		html.EscapeString(event.Name),
 		textfmt.TelegramNameHTML(participant.UserID, name),
 		sectSecretRealmRealmHTML(participant.MajorRealm, participant.MinorRealm),
@@ -438,9 +426,8 @@ func handleSectSecretRealmDetail(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, ar
 		participant.SuppressedHours,
 		participant.GuardianBonusPercent,
 		participant.DeltaHours,
-		participant.RewardPoints,
-		participant.RewardContribution,
-		participant.RewardPrestige,
+		realmBonus, rewardLabel,
+		textfmt.Number(participant.RewardPoints), textfmt.Number(participant.RewardContribution), textfmt.Number(participant.RewardPrestige),
 		dropText,
 		activityListeningSnapshotNotice(participant.ListeningSnapshot)+sectSecretRealmLiveRefreshNotice(event),
 	))

@@ -23,7 +23,7 @@ func auditAccountSetup(t *testing.T) model.User {
 	previous := config.AppConfig
 	config.AppConfig = &config.Config{}
 	t.Cleanup(func() { config.AppConfig = previous })
-	if err := storage.DB.AutoMigrate(&model.AuditLog{}, &model.Inventory{}, &model.Cultivation{}); err != nil {
+	if err := storage.DB.AutoMigrate(&model.SpiritFireMasteryHistory{}, &model.AuditLog{}, &model.Inventory{}, &model.Cultivation{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, asset := range rebindAssetModels {
@@ -410,6 +410,22 @@ func TestRebindRollsBackSkippedWalletMerge(t *testing.T) {
 		var got model.User
 		if err := storage.DB.First(&got, "telegram_id = ?", id).Error; err != nil || got.Points != want {
 			t.Fatal(id, got.Points, err)
+		}
+	}
+}
+
+func TestRebindPreservesFreeMasteryUsageOnBothIdentities(t *testing.T) {
+	u := auditAccountSetup(t)
+	if err := storage.DB.Create(&model.SpiritFireMasteryHistory{UserID: 101, FireID: 5}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := RebindLocalUserWithAudit(202, u.ID, u.AbsUserID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{101, 202} {
+		plan, err := spiritfire.MasteryPlanFor(storage.DB, id)
+		if err != nil || plan.Points != 500 || plan.Scrolls != 0 {
+			t.Fatalf("id=%d plan=%+v err=%v", id, plan, err)
 		}
 	}
 }

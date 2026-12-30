@@ -138,7 +138,7 @@ func startFireListing(bot *tgbotapi.BotAPI, user int64, message int, id uint, no
 		game.ShowOwnedSpiritFireCard(bot, user, message, id, "⚠️ "+errMarketplaceNoAllowedPrice.Error(), now)
 		return
 	}
-	text := fmt.Sprintf("🏷 <b>上架 · %s</b>\n\n%s\n\n挂牌 48 小时，成交手续费沿用交易行规则。上架锁定异火，并从明日搭配移除，不影响今日已生效的搭配。\n\n请回复下方提示输入单价；确认前不会挂牌。", html.EscapeString(fire.Name), html.EscapeString(pricing.text()))
+	text := fmt.Sprintf("🏷 <b>上架 · %s</b>\n\n%s\n\n挂牌 48 小时，成交手续费沿用交易行规则。上架锁定异火，并从明日搭配移除，今日加成不变。挂牌保留掌控，成交后失效。\n\n请回复下方提示输入单价；确认前不会挂牌。", html.EscapeString(fire.Name), html.EscapeString(pricing.text()))
 	cardID, err := telegram.ShowHTMLCard(bot, user, message, text, fireListingButtons(fireListingButton("取消", fmt.Sprintf("back:%d", id))))
 	if err != nil {
 		log.Printf("打开异火定价卡片失败: user=%d err=%s", user, textfmt.FormatTelegramSendError(err))
@@ -189,7 +189,7 @@ func HandleSpiritFirePriceReply(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, tex
 		return true
 	}
 	keys := fireListingButtons(fireListingButton("确认上架", "confirm:"+quote.ID), fireListingButton("取消", "cancel:"+quote.ID))
-	cardID, err := telegram.ShowHTMLCard(bot, user, draft.MessageID, fmt.Sprintf("🏷 <b>确认上架 · %s</b>\n\n单价：%d 积分\n挂牌 48 小时。上架后异火锁定，并从明日搭配移除。", html.EscapeString(name), price), keys)
+	cardID, err := telegram.ShowHTMLCard(bot, user, draft.MessageID, fmt.Sprintf("🏷 <b>确认上架 · %s</b>\n\n单价：%d 积分\n挂牌 48 小时。上架后异火锁定，并从明日搭配移除。\n成交后掌控失效，费用不退，买回需重新掌控。", html.EscapeString(name), price), keys)
 	if err != nil {
 		log.Printf("发送异火挂牌确认失败: user=%d err=%s", user, textfmt.FormatTelegramSendError(err))
 		if cancelErr := spiritfire.CancelQuote(storage.DB, user, quote.ID, fireListingAction); cancelErr != nil {
@@ -288,7 +288,7 @@ func HandleSpiritFireListingCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.Callback
 			}
 			show(fire.ID, "⚠️ 下架失败："+textfmt.FormatPlainError(err))
 		} else {
-			show(fire.ID, "✅ 已下架并解除锁定，可重新选择启用。")
+			show(fire.ID, "✅ 已下架并解除锁定，已掌控的异火可重新启用。")
 		}
 	}
 	return true

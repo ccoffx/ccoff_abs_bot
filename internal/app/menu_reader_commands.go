@@ -102,18 +102,14 @@ func (r privateRequest) menuReader() bool {
 				return true
 			}
 			realmStr := game.GetRealmName(cul)
-			todayEffectiveHours := 0.0
 			todayEffectiveHoursText := "`待同步`"
-			ownerBonusText := game.SectOwnerCultivationPerkText
 			if todayStat, ok, err := game.GetTodayDailyListeningStatChecked(userID, time.Now()); err != nil {
 				log.Printf("⚠️ 我的信息今日净修为读取失败: user=%d err=%s", userID, textfmt.FormatPlainError(err))
 				todayEffectiveHoursText = "`读取失败`"
 			} else if ok && !game.DailyListeningCultivationSettled(todayStat) {
 				todayEffectiveHoursText = "`待结算`"
 			} else if ok {
-				todayEffectiveHours = todayStat.BaseCultivationHours + todayStat.SpiritFireHours + todayStat.SectOwnerBonusHours
-				todayEffectiveHoursText = fmt.Sprintf("`%.2f`", todayEffectiveHours)
-				ownerBonusText += game.SectOwnerDailyBonusLine(todayStat)
+				todayEffectiveHoursText = fmt.Sprintf("`%.3f` 小时%s", todayStat.AppliedTotalHours, game.DailyCultivationBreakdown(todayStat))
 			}
 
 			// 🩸 核心新增：天道时间时区计算与周/月度丹毒沉淀勘测
@@ -145,27 +141,16 @@ func (r privateRequest) menuReader() bool {
 			}
 
 			storage.RefreshUserDisplayName(&u, msg.From)
-			// 渲染全新的多维档案面板
-			info := fmt.Sprintf("👤 **我的账户档案**\n\n"+
-				"🏷️ **群内昵称**: %s\n"+
-				"🆔 **TG 绑定ID**: `%d`\n"+
-				"🌍 **当前积分**: `%d`\n"+
-				"⏳ **账号状态（本地）**: %s\n"+
-				"──────────────\n"+
-				"📿 **斗气境界**: %s\n"+
-				"⏱ **总计修为**: `%.1f` 小时\n"+
-				" ├ 🎧 **闭关苦修**: `%.1f` 小时\n"+
-				" └ 💊 **丹药药力**: `%.1f` 小时\n"+
-				"🌅 **今日净修为**: %s 小时\n"+
-				"%s\n"+
-				"🪵 **渡劫气运**: `%d` 次失败累积\n"+
-				"──────────────\n"+
-				"🩸 **【体内丹毒沉淀】** *(每周一零点重置)*\n"+
-				"🍵 回气丹: `%s` 次\n"+
-				"💊 青灵养气丹: `%s` 次\n"+
-				"🍎 万载灵髓: `%s` 次 *(每月限额)*",
-				textfmt.TelegramNameMention(userID, u.GroupDisplayLabel(), textfmt.TelegramNameMaxUTF16), userID, u.Points, statusText,
-				realmStr, cul.TotalAudioTime+cul.PillAudioTime, cul.TotalAudioTime, cul.PillAudioTime, todayEffectiveHoursText, ownerBonusText, cul.TribulationFails,
+			info := fmt.Sprintf("👤 **我的账户档案**\n\n%s%s\n"+
+				"TG ID `%d` · 积分 `%s`\n账号状态（本地） %s\n\n"+
+				"📿 **%s** · 总修为 `%.1f` 小时\n"+
+				"  苦修 %.1f · 药力 %.1f%s\n\n"+
+				"🌅 **今日净修为** %s\n"+
+				"⚡ 渡劫失败累计 `%d` 次\n\n"+
+				"💊 **丹药使用**\n本周 · 回气丹 `%s` · 青灵养气丹 `%s`\n本月 · 万载灵髓 `%s`",
+				textfmt.TelegramNameMention(userID, u.GroupDisplayLabel(), textfmt.TelegramNameMaxUTF16), textfmt.EscapeMarkdown(game.UserSectLabel(userID)),
+				userID, textfmt.Number(u.Points), statusText, textfmt.EscapeMarkdown(realmStr), cul.TotalAudioTime+cul.PillAudioTime,
+				cul.TotalAudioTime, cul.PillAudioTime, game.PersonalBonusLine(userID), todayEffectiveHoursText, cul.TribulationFails,
 				game.ManualPillUsageCountText(countHuiQi, 3, errHuiQi == nil),
 				game.ManualPillUsageCountText(countQingLingYangQi, 2, errQingLingYangQi == nil),
 				game.ManualPillUsageCountText(countWanZaiLingSui, 1, errWanZaiLingSui == nil))

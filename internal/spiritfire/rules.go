@@ -75,7 +75,7 @@ func ParseRules(raw string) (Rules, error) {
 	return r, nil
 }
 func Models() []any {
-	return []any{&model.SpiritFire{}, &model.SpiritFireMastery{}, &model.SpiritFireWallet{}, &model.SpiritFireRules{}, &model.SpiritFireState{}, &model.SpiritFireLoadout{}, &model.SpiritFireDaily{}, &model.SpiritFireQuote{}, &model.SpiritFireEvent{}, &model.SpiritFireNotice{}}
+	return []any{&model.SpiritFire{}, &model.SpiritFireMastery{}, &model.SpiritFireMasteryHistory{}, &model.SpiritFireWallet{}, &model.SpiritFireRules{}, &model.SpiritFireState{}, &model.SpiritFireLoadout{}, &model.SpiritFireDaily{}, &model.SpiritFireQuote{}, &model.SpiritFireEvent{}, &model.SpiritFireNotice{}}
 }
 
 func Initialize(db *gorm.DB, now time.Time) error {
@@ -116,7 +116,7 @@ func Initialize(db *gorm.DB, now time.Time) error {
 		if err := tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS ux_spirit_fire_listing ON spirit_fires(listing_id) WHERE listing_id <> 0").Error; err != nil {
 			return err
 		}
-		return nil
+		return migrateMastery(tx, now)
 	})
 }
 func Lock(tx *gorm.DB) error {

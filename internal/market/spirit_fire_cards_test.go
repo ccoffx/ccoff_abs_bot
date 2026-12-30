@@ -113,6 +113,13 @@ func TestSpiritFireSeekingAndCollectionCards(t *testing.T) {
 	click(button("我的收藏"))
 	click(button("青炎"))
 	card("&lt;&amp;青炎&gt;")
+	card("首次免费")
+	click("sf:equip:18")
+	card("请先掌控")
+	click(button("掌控此火"))
+	card("仅免费一次")
+	click(button("确认"))
+	card("已掌控此异火")
 	click(button("仅启用此火"))
 	card("次日生效")
 	click(button("调整搭配"))
@@ -121,24 +128,25 @@ func TestSpiritFireSeekingAndCollectionCards(t *testing.T) {
 	if err := storage.DB.First(&other, 19).Error; err != nil {
 		t.Fatal(err)
 	}
-	click(button(other.Name))
-	click(button("保存搭配"))
-	card("每一种异火都必须已掌控")
+	if button(other.Name) != "sf:own:19" {
+		t.Fatal("unmastered flame selectable")
+	}
+	card("1,500 积分 + 1 本古卷")
 	click(button("清空选择"))
 	click(button("保存搭配"))
 	ids, err := spiritfire.LoadoutAt(storage.DB, 1, spiritfire.Tomorrow(time.Now()))
 	if err != nil || len(ids) != 0 {
 		t.Fatalf("clear failed: %v %v", ids, err)
 	}
-	for _, id := range []uint{18, 19} {
-		click(fmt.Sprintf("sf:own:%d", id))
-		click(button("学习"))
-		click(button("确认"))
-		card("永久掌控")
-	}
+	click("sf:own:19")
+	click(button("掌控此火"))
+	card("1,500 积分 + 1 本古卷")
+	click(button("确认"))
+	card("已掌控此异火")
 	click(button("调整搭配"))
 	click(button("青炎"))
 	click(button(other.Name))
+	card("草稿 +16%")
 	click(button("保存搭配"))
 	ids, err = spiritfire.LoadoutAt(storage.DB, 1, spiritfire.Tomorrow(time.Now()))
 	if err != nil || !slices.Equal(ids, []uint{18, 19}) {
@@ -152,7 +160,8 @@ func TestSpiritFireSeekingAndCollectionCards(t *testing.T) {
 	click(button("放弃"))
 	click(button("确认"))
 	card("已放弃异火")
-	card("历史掌控 2 种")
+	card("已掌控 0 种")
+	card("500 积分 · 免古卷")
 	click(button("异火图鉴"))
 	click(button("下一页"))
 	card("第 2 / 4 页")

@@ -218,7 +218,7 @@ const (
 	sectRenameCost               = 50
 	sectInitialMaxUsers          = 24
 	sectMaxLevel                 = 10
-	sectMemberListPageSize       = 30
+	sectMemberListPageSize       = boardPageSize
 	sectMemberPageCallbackPrefix = "sect_members_page:"
 
 	SectRoleOwner  = "owner"

@@ -72,7 +72,7 @@ func SweepOwner(db *gorm.DB, user int64, refreshed bool, now time.Time) error {
 				if err := tx.Model(&f).Update("grace_at", now).Error; err != nil {
 					return err
 				}
-				if err := tx.Create(&model.SpiritFireNotice{UserID: user, Text: fmt.Sprintf("🔥 【%s】已连续30天无达标听书，进入7天宽限期。请在%s前完成单日不少于10分钟有效听书，否则异火无偿回归天地。", f.Name, now.AddDate(0, 0, 7).In(Location).Format("2006-01-02 15:04"))}).Error; err != nil {
+				if err := tx.Create(&model.SpiritFireNotice{UserID: user, Text: fmt.Sprintf("🔥 【%s】已连续30天无达标听书，进入7天宽限期。请在%s前完成单日不少于10分钟有效听书，否则异火无偿回归天地，掌控也会失效。", f.Name, now.AddDate(0, 0, 7).In(Location).Format("2006-01-02 15:04"))}).Error; err != nil {
 					return err
 				}
 				if err := Audit(tx, 0, "GRACE", f.ID, fmt.Sprint(user)); err != nil {
@@ -82,7 +82,7 @@ func SweepOwner(db *gorm.DB, user int64, refreshed bool, now time.Time) error {
 				if err := ReleaseInTx(tx, f, now, "inactive"); err != nil {
 					return err
 				}
-				if err := tx.Create(&model.SpiritFireNotice{UserID: user, Text: "🔥 【" + f.Name + "】因宽限期内未恢复达标听书，已回归天地；永久掌控记录保留。"}).Error; err != nil {
+				if err := tx.Create(&model.SpiritFireNotice{UserID: user, Text: "🔥 【" + f.Name + "】因宽限期内未恢复达标听书，已回归天地。重新获得后需再次掌控。"}).Error; err != nil {
 					return err
 				}
 			}

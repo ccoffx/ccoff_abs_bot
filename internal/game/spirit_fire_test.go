@@ -123,3 +123,75 @@ func TestSpiritFireCutoverRepricesOnlyTodaysSettledCultivation(t *testing.T) {
 		}
 	}
 }
+
+func TestFireCollectionSeparatesUsageFromMastery(t *testing.T) {
+	setupGuardTestDB(t)
+	db := storage.DB
+	contributionMust(t, db.AutoMigrate(spiritfire.Models()...))
+	now := time.Date(2026, 12, 30, 17, 0, 0, 0, spiritfire.Location)
+	contributionMust(t, spiritfire.Initialize(db, now.AddDate(0, 0, -3)))
+	contributionMust(t, db.Model(&model.SpiritFire{}).Where("id = ?", 5).Update("owner_id", 1).Error)
+	contributionMust(t, spiritfire.SaveLoadout(db, 1, []uint{5}, now.AddDate(0, 0, -1)))
+	check := func(at time.Time, button, today, tomorrow, mastery string) {
+		t.Helper()
+		text, keys, err := renderFireCard(1, "collection", 0, at)
+		if err != nil || !strings.Contains(text, "先掌控，再启用") || len(keys.InlineKeyboard) == 0 || !strings.Contains(keys.InlineKeyboard[0][0].Text, button) {
+			t.Fatalf("unexpected collection: %v %s %v", err, text, keys)
+		}
+		detail, _, err := renderFireCard(1, "own", 5, at)
+		for _, want := range []string{"今日 · " + today, "明日 · " + tomorrow, " · " + mastery, "单火加成 +18%"} {
+			if err != nil || !strings.Contains(detail, want) {
+				t.Fatalf("missing %s: %v %s", want, err, detail)
+			}
+		}
+	}
+	contributionMust(t, db.Model(&model.SpiritFireState{}).Where("id = 1").Update("mastery_upgrade_day", "").Error)
+	contributionMust(t, InitializeSpiritFire(db, now))
+	check(now, "今日生效 · 已掌控", "单火启用", "单火启用", "已掌控")
+	var count int64
+	contributionMust(t, db.Model(&model.SpiritFireDaily{}).Count(&count).Error)
+	if count != 0 {
+		t.Fatal("viewing collection froze a snapshot")
+	}
+	snap, err := spiritfire.Snapshot(db, 1, spiritfire.Day(now))
+	contributionMust(t, err)
+	if snap.EffectivePercent() != 18 {
+		t.Fatal(snap)
+	}
+	contributionMust(t, spiritfire.SaveLoadout(db, 1, []uint{}, now))
+	check(now, "明日停用 · 已掌控", "单火启用", "未启用", "已掌控")
+
+	next := now.AddDate(0, 0, 1)
+	check(next, "未启用 · 已掌控", "未启用", "未启用", "已掌控")
+	contributionMust(t, spiritfire.SaveLoadout(db, 1, []uint{5}, next))
+	check(next, "明日启用 · 已掌控", "未启用", "单火启用", "已掌控")
+}
+
+func TestFireCardLocksUnmasteredAndPreviewsScheduledRates(t *testing.T) {
+	setupGuardTestDB(t)
+	db := storage.DB
+	now := time.Date(2026, 12, 30, 17, 0, 0, 0, spiritfire.Location)
+	contributionMust(t, db.AutoMigrate(spiritfire.Models()...))
+	contributionMust(t, spiritfire.Initialize(db, now))
+	contributionMust(t, db.Create(&model.User{TelegramID: 77, Username: "collector", Points: 200}).Error)
+	contributionMust(t, db.Model(&model.SpiritFire{}).Where("id IN ?", []uint{5, 14}).Update("owner_id", 77).Error)
+	contributionMust(t, db.Create(&model.SpiritFireMastery{UserID: 77, FireID: 5}).Error)
+	contributionMust(t, spiritfire.SaveLoadout(db, 77, []uint{5}, now))
+	rules := spiritfire.DefaultRules()
+	rules.Percents[3] = 23
+	contributionMust(t, db.Create(&model.SpiritFireRules{EffectiveDay: spiritfire.Tomorrow(now), JSON: spiritfire.Encode(rules)}).Error)
+	detail, keys, err := renderFireCard(77, "own", 14, now)
+	contributionMust(t, err)
+	for _, want := range []string{"🔒 未掌控", "今日 +0% → 明日 +23%", "还差 1,300 积分、1 本古卷"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("missing %s: %s", want, detail)
+		}
+	}
+	for _, row := range keys.InlineKeyboard {
+		for _, key := range row {
+			if key.CallbackData != nil && strings.Contains(*key.CallbackData, "equip:") {
+				t.Fatalf("unmastered equip action %s", *key.CallbackData)
+			}
+		}
+	}
+}

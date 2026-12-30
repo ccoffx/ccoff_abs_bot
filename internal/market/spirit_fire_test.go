@@ -42,6 +42,9 @@ func TestFireMarketplaceTransferAndRebuy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if plan, err := spiritfire.MasteryPlanFor(storage.DB, 1); err != nil || plan.Points != 1500 || plan.Scrolls != 1 {
+		t.Fatalf("listing discounted mastery: %+v %v", plan, err)
+	}
 	if err := spiritfire.Confirm(storage.DB, 1, cash.ID, now); !errors.Is(err, spiritfire.ErrLocked) {
 		t.Fatalf("listed cashout: %v", err)
 	}
@@ -87,13 +90,18 @@ func TestFireMarketplaceTransferAndRebuy(t *testing.T) {
 	if _, err := purchaseMarketplaceListing(1, again.ID, 1, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := spiritfire.Quote(storage.DB, 1, 19, "learn", now); err == nil {
-		t.Fatal("relearning offered")
+	if err := spiritfire.Equip(storage.DB, 1, []uint{19}, now); err == nil {
+		t.Fatal("buyback restored mastery")
 	}
-	// Seller never loses permanent mastery, and both successful sales have orders.
-	n, err := spiritfire.MasteryCount(storage.DB, 1)
-	if err != nil || n != 1 {
-		t.Fatalf("mastery=%d err=%v", n, err)
+	q, err = spiritfire.Quote(storage.DB, 1, 19, "learn", now)
+	if err != nil || q.Points != 500 || q.Scrolls != 0 {
+		t.Fatalf("buyback price: %+v %v", q, err)
+	}
+	if err := spiritfire.Confirm(storage.DB, 1, q.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := spiritfire.Equip(storage.DB, 1, []uint{19}, now); err != nil {
+		t.Fatal(err)
 	}
 	var orders int64
 	storage.DB.Model(&model.MarketplacePurchase{}).Where("delivery_type = ?", spiritfire.ListingType).Count(&orders)
@@ -150,5 +158,34 @@ func TestFireMarketplacePriceExpiryAndAtomicFailure(t *testing.T) {
 	storage.DB.First(&f, 19)
 	if f.ListingID != 0 {
 		t.Fatal(f)
+	}
+}
+
+func TestFireDelistingPreservesMasteryButDoesNotRestoreSchedule(t *testing.T) {
+	now := setupFireMarket(t)
+	db := storage.DB
+	q, err := spiritfire.Quote(db, 1, 19, "learn", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := spiritfire.Confirm(db, 1, q.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := spiritfire.Equip(db, 1, []uint{19}, now); err != nil {
+		t.Fatal(err)
+	}
+	listing, err := createSpiritFireListing(db, 1, "seller", 19, 2000, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := closeMarketplaceListingScopedWithAudit(db, 1, listing.ID, true, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := spiritfire.LoadoutAt(db, 1, spiritfire.Tomorrow(now))
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("delisting unexpectedly equipped %v %v", ids, err)
+	}
+	if err := spiritfire.Equip(db, 1, []uint{19}, now); err != nil {
+		t.Fatal(err)
 	}
 }

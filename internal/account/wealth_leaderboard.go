@@ -2,6 +2,7 @@ package account
 
 import (
 	"fmt"
+	"html"
 	"log"
 	"strconv"
 	"strings"
@@ -19,8 +20,14 @@ import (
 const (
 	wealthLeaderboardCallbackPrefix = "wealth_page:"
 	wealthLeaderboardLimit          = 50
-	wealthLeaderboardPageSize       = 30
+	wealthLeaderboardPageSize       = 10
 )
+
+type wealthLeaderboardEntry struct {
+	model.User
+	SectName    string
+	IsSectOwner bool
+}
 
 func IsWealthLeaderboardCommand(text string) bool {
 	return strings.Contains(text, "财富榜") || strings.Contains(text, "积分榜")
@@ -95,7 +102,7 @@ func HandleWealthLeaderboardCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.Callback
 	return true
 }
 
-func loadWealthLeaderboardPage(page int) ([]model.User, int, int, error) {
+func loadWealthLeaderboardPage(page int) ([]wealthLeaderboardEntry, int, int, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -124,12 +131,15 @@ func loadWealthLeaderboardPage(page int) ([]model.User, int, int, error) {
 		limit = 0
 	}
 
-	var users []model.User
+	var users []wealthLeaderboardEntry
 	if limit > 0 {
 		if err := rankings.Wealth(storage.DB).
+			Select("users.telegram_id, users.nickname, users.display_name, users.points, sects.name AS sect_name, COALESCE(sects.owner_id = users.telegram_id, 0) AS is_sect_owner").
+			Joins("LEFT JOIN sect_members ON sect_members.user_id = users.telegram_id AND sect_members.deleted_at IS NULL").
+			Joins("LEFT JOIN sects ON sects.id = sect_members.sect_id AND sects.deleted_at IS NULL").
 			Limit(limit).
 			Offset(offset).
-			Find(&users).Error; err != nil {
+			Scan(&users).Error; err != nil {
 			return nil, totalUsers, page, err
 		}
 	}
@@ -152,7 +162,7 @@ func wealthLeaderboardTotalPages(totalUsers int) int {
 	return pages
 }
 
-func formatWealthLeaderboardPage(users []model.User, totalUsers int, page int) string {
+func formatWealthLeaderboardPage(users []wealthLeaderboardEntry, totalUsers int, page int) string {
 	totalPages := wealthLeaderboardTotalPages(totalUsers)
 	if page < 1 {
 		page = 1
@@ -162,39 +172,27 @@ func formatWealthLeaderboardPage(users []model.User, totalUsers int, page int) s
 	}
 	startRank := (page-1)*wealthLeaderboardPageSize + 1
 
-	header := fmt.Sprintf("🏆 <b>全服积分财富榜 Top %d</b>\n页码：<code>%d/%d</code>\n\n", wealthLeaderboardLimit, page, totalPages)
-	footer := "\n💡 <i>提示：每天点击【📆 每日签到】或参与群内抢红包可快速积攒财富！</i>"
+	header := "🏆 <b>全服财富榜</b>"
+	if totalPages > 1 {
+		header += fmt.Sprintf(" · 第 %d/%d 页", page, totalPages)
+	}
+	if len(users) == 0 {
+		return header + "\n\n暂无道友上榜。"
+	}
 	rows := make([]textfmt.TelegramNameRow, len(users))
 	for i, u := range users {
 		rank := startRank + i
-		medal := "▪️"
-		if rank == 1 {
-			medal = "🥇"
-		} else if rank == 2 {
-			medal = "🥈"
-		} else if rank == 3 {
-			medal = "🥉"
+		sect := textfmt.SectLabel(u.SectName, u.IsSectOwner)
+		rows[i] = textfmt.TelegramNameRow{
+			Prefix: textfmt.RankPrefix(rank),
+			UserID: u.TelegramID,
+			Name:   textfmt.BoardName(u.GroupDisplayLabel(), sect),
+			Suffix: html.EscapeString(sect) + "\n　└ <b>" + textfmt.Number(u.Points) + "</b> 积分\n",
 		}
-		prefix := fmt.Sprintf("%s 第%d名 ", medal, rank)
-		suffix := fmt.Sprintf(" : <code>%d</code> 积分\n", u.Points)
-		rows[i] = textfmt.TelegramNameRow{Prefix: prefix, UserID: u.TelegramID, Name: u.GroupDisplayLabel(), Suffix: suffix}
 	}
-	if len(users) == 0 {
-		header += "暂无道友上榜。\n"
-	}
-	return textfmt.FormatTelegramNamePageHTML(header, footer, rows)
+	return textfmt.FormatTelegramNamePageHTML(header+"\n\n", "", rows)
 }
 
-func wealthLeaderboardPageMarkup(page int, totalPages int) tgbotapi.InlineKeyboardMarkup {
-	if totalPages <= 1 {
-		return telegram.NewInlineKeyboardMarkup()
-	}
-	row := make([]tgbotapi.InlineKeyboardButton, 0, 2)
-	if page > 1 {
-		row = append(row, tgbotapi.NewInlineKeyboardButtonData("上一页", fmt.Sprintf("%s%d", wealthLeaderboardCallbackPrefix, page-1)))
-	}
-	if page < totalPages {
-		row = append(row, tgbotapi.NewInlineKeyboardButtonData("下一页", fmt.Sprintf("%s%d", wealthLeaderboardCallbackPrefix, page+1)))
-	}
-	return tgbotapi.NewInlineKeyboardMarkup(row)
+func wealthLeaderboardPageMarkup(page, totalPages int) tgbotapi.InlineKeyboardMarkup {
+	return telegram.NumberedPages(wealthLeaderboardCallbackPrefix, page, totalPages)
 }

@@ -515,7 +515,7 @@ func handleQueuedCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, turn
 			game.LeaveSpiritFireLoadout(cb.From.ID)
 		}
 	}
-	if game.HandleSpiritFireCallback(bot, cb) {
+	if game.HandleFireRankCallback(bot, cb) || game.HandleSpiritFireCallback(bot, cb) {
 		return
 	}
 	if activity.HandleLotteryEntryCallback(bot, cb) {

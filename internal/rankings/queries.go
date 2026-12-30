@@ -19,7 +19,7 @@ const (
 )
 
 func WealthBase(db *gorm.DB) *gorm.DB {
-	query := db.Model(&model.User{}).Where("role NOT IN ? AND telegram_id > 0", []string{"super_admin", "admin"})
+	query := db.Model(&model.User{}).Where("users.role NOT IN ? AND users.telegram_id > 0", []string{"super_admin", "admin"})
 	if config.AppConfig != nil {
 		ids := make([]int64, 0, len(config.AppConfig.AdminIDs))
 		for id := range config.AppConfig.AdminIDs {

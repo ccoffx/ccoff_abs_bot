@@ -22,7 +22,7 @@ import (
 
 // 排序用的键值对结构
 type kv struct {
-	Key   string
+	Key   int64
 	Value float64
 }
 
@@ -112,10 +112,10 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 	}
 	monthPrefix := bookStart[:7]
 
-	userTimeMap := make(map[string]float64)
-	userLabels := make(map[string]string, len(users))
+	userTimeMap := make(map[int64]float64)
+	userLabels := make(map[int64]string, len(users))
 	for _, user := range users {
-		userLabels[strconv.FormatInt(user.TelegramID, 10)] = textfmt.TelegramNameHTML(user.TelegramID, user.GroupDisplayLabel())
+		userLabels[user.TelegramID] = user.GroupDisplayLabel()
 	}
 	cultivationReadFailures := 0
 
@@ -143,7 +143,7 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 			}
 			if cultivationHours > 0 {
 				dataMu.Lock()
-				userTimeMap[strconv.FormatInt(user.TelegramID, 10)] += cultivationHours
+				userTimeMap[user.TelegramID] += cultivationHours
 				dataMu.Unlock()
 			}
 		}(u)
@@ -161,32 +161,32 @@ func GenerateAndSendLeaderboard(bot *tgbotapi.BotAPI, timeframe string, now time
 		log.Printf("⚠️ 榜单书籍统计不完整: timeframe=%s missing_days=%d", textfmt.FormatPlainValue(timeframe), missingBookDays)
 	}
 
-	finalMsg := title + "\n\n"
-
-	// 1. 排序并截断用户榜
-	userTop := sortMap(userTimeMap, 10)
-	if len(userTop) > 0 {
-		finalMsg += "✨ <b>净修为排行榜</b>\n"
-		medals := []string{"🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"}
-		for i, kv := range userTop {
-			finalMsg += fmt.Sprintf("%s %s - <code>%.2f</code> 小时\n", medals[i], userLabels[kv.Key], kv.Value)
-		}
-	} else {
-		finalMsg += "✨ <b>净修为排行榜</b>\n🫙 本周期内暂无净修为记录...\n"
+	period := bookStart
+	switch timeframe {
+	case "weekly":
+		period = bookStart[5:] + " 至 " + localNow.AddDate(0, 0, -1).Format("01-02")
+	case "monthly":
+		period = bookStart[:7]
 	}
-
-	finalMsg += "\n"
+	finalMsg := title + " · " + period + "\n\n"
+	userTop := sortMap(userTimeMap, 10)
+	sects := boardSectLabels(userTop, func(v kv) int64 { return v.Key })
+	for i, v := range userTop {
+		finalMsg += fmt.Sprintf("%s\n　└ <b>%.3f</b> 小时\n", rankPlayerHTML(i+1, v.Key, userLabels[v.Key], sects.label(v.Key)), v.Value)
+	}
+	if len(userTop) == 0 {
+		finalMsg += "本期暂无净修为记录。\n"
+	}
+	finalMsg += "\n📚 <b>热门书单</b>\n"
 
 	if bookErr != nil || missingBookDays > 0 {
-		finalMsg += "📚 <b>万界风云书单</b>\n⏳ 书籍统计同步未完成，本期暂不展示。\n"
+		finalMsg += "⏳ 书籍统计同步未完成，本期暂不展示。\n"
 	} else if len(bookTop) > 0 {
-		finalMsg += "📚 <b>万界风云书单 (热门追更)</b>\n"
-		bookMedals := []string{"🔥", "🌟", "✨", "📖", "📖"}
 		for i, book := range bookTop {
-			finalMsg += fmt.Sprintf("%s 《%s》 - 收听 <code>%d</code> 次 | 累计 <code>%.1f</code> 小时\n", bookMedals[i], html.EscapeString(book.Title), book.ListenCount, book.TotalTime/3600.0)
+			finalMsg += fmt.Sprintf("%d. 《%s》\n　└ %s 次收听 · %.1f 小时\n", i+1, html.EscapeString(textfmt.TelegramNameText(book.Title, 52)), textfmt.Number(book.ListenCount), book.TotalTime/3600)
 		}
 	} else {
-		finalMsg += "📚 <b>万界风云书单</b>\n🫙 暂无热门书籍上榜...\n"
+		finalMsg += "🫙 暂无热门书籍上榜...\n"
 	}
 
 	if invalidBookSessions > 0 {
@@ -275,12 +275,15 @@ func leaderboardCultivationHours(userID int64, timeframe string, validDates map[
 }
 
 // 辅助函数：字典按 Value 降序排序并截取 Top N
-func sortMap(m map[string]float64, topN int) []kv {
+func sortMap(m map[int64]float64, topN int) []kv {
 	var ss []kv
 	for k, v := range m {
 		ss = append(ss, kv{k, v})
 	}
 	sort.Slice(ss, func(i, j int) bool {
+		if ss[i].Value == ss[j].Value {
+			return ss[i].Key < ss[j].Key
+		}
 		return ss[i].Value > ss[j].Value
 	})
 	if len(ss) > topN {

@@ -1,7 +1,6 @@
 package game
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -131,11 +130,11 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 			show(seekingQuoteText(q), fireQuoteKeyboard(q))
 		}
 	case "异火榜", "异火持有榜":
-		text, err := spiritFireBoard(cmd == "异火持有榜", now)
+		view, err := spiritFireBoard(cmd == "异火持有榜", 1, now)
 		if err != nil {
 			fail(err)
 		} else {
-			telegram.ReplyHTML(bot, msg.Chat.ID, text)
+			view.send(bot, msg.Chat.ID)
 		}
 	case "我的异火", "焚诀":
 		text, keys, err := renderFireCard(user, "home", 0, now)
@@ -146,7 +145,7 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 		}
 	case "启用异火":
 		if len(fields) < 2 {
-			send("用法：启用异火 编号 编号…；只启用一火无需掌控，融合多火须全部已掌控。发送“启用异火 无”关闭。次日生效。")
+			send("用法：启用异火 编号 编号…；单火和融合都需先掌控所选异火。发送“启用异火 无”关闭。次日生效。")
 			break
 		}
 		ids := []uint{}
@@ -241,55 +240,82 @@ func HandleSpiritFireCommand(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text s
 	return true
 }
 
-func spiritFireBoard(holders bool, now time.Time) (string, error) {
+const fireRankPrefix = "fire_rank:"
+const fireHoldersPrefix = "fire_holders:"
+
+// These two read-only boards are public. All loadout and purchase actions
+// still go through the private-chat checks in HandleSpiritFireCallback.
+func HandleFireRankCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool {
+	if cb == nil || cb.From == nil {
+		return false
+	}
+	kind, value, ok := strings.Cut(cb.Data, ":")
+	prefix := kind + ":"
+	if !ok || (prefix != fireRankPrefix && prefix != fireHoldersPrefix) {
+		return false
+	}
+	page, err := strconv.Atoi(value)
+	if err != nil || page < 1 || cb.Message == nil || cb.Message.Chat == nil {
+		telegram.AnswerCallback(bot, cb.ID, "请重新查询异火榜")
+		return true
+	}
+	view, err := spiritFireBoard(prefix == fireHoldersPrefix, page, time.Now())
+	if err != nil {
+		telegram.AnswerCallback(bot, cb.ID, "异火榜读取失败")
+		return true
+	}
+	view.edit(bot, cb)
+	return true
+}
+
+func spiritFireBoard(holders bool, page int, now time.Time) (boardPage, error) {
 	var fs []model.SpiritFire
 	if err := storage.DB.Order("rank").Find(&fs).Error; err != nil {
-		return "", err
+		return boardPage{}, err
 	}
-	r, err := spiritfire.RulesAt(storage.DB, spiritfire.Day(now))
-	if err != nil {
-		return "", err
-	}
-	names := storage.LoadGroupNames(storage.DB, fs, func(fire model.SpiritFire) int64 { return fire.OwnerID })
+	names := storage.LoadGroupNames(storage.DB, fs, func(f model.SpiritFire) int64 { return f.OwnerID })
 	if !holders {
-		var owned []textfmt.TelegramNameRow
-		var unowned []string
-		var special string
+		r, err := spiritfire.RulesAt(storage.DB, spiritfire.Day(now))
+		if err != nil {
+			return boardPage{}, err
+		}
+		var owned, free []model.SpiritFire
 		for _, f := range fs {
 			if f.Rank == 1 {
-				special = "#1 帝炎｜特殊｜暂未开放"
 				continue
 			}
-			details := fmt.Sprintf("#%d %s｜%s阶｜+%d%%｜基价%d", f.ID, html.EscapeString(f.Name), spiritfire.GradeName(f.Grade), r.Percents[f.Grade], r.Prices[f.Grade])
-			var listing string
+			if f.OwnerID > 0 {
+				owned = append(owned, f)
+			} else {
+				free = append(free, f)
+			}
+		}
+		fires := append(owned, free...)
+		start, end, page, pages := boardWindow(len(fires), page)
+		var b strings.Builder
+		fmt.Fprintf(&b, "🔥 <b>全服异火榜</b>%s\n已认主 %d · 未认主 %d\n", boardPageLabel(page, pages), len(owned), len(free))
+		for i := start; i < end; i++ {
+			f := fires[i]
+			if i == start || i == len(owned) {
+				label := "已认主"
+				if f.OwnerID == 0 {
+					label = "未认主"
+				}
+				fmt.Fprintf(&b, "\n<b>%s</b>\n", label)
+			}
+			fmt.Fprintf(&b, "#%d <b>%s</b> · %s阶 +%d%%\n　└ 基价 %s", f.ID, html.EscapeString(f.Name), spiritfire.GradeName(f.Grade), r.Percents[f.Grade], textfmt.Number(r.Prices[f.Grade]))
+			if f.OwnerID > 0 {
+				b.WriteString(" · " + textfmt.TelegramNameHTML(f.OwnerID, textfmt.BoardName(names.Or(f.OwnerID, ""), "基价 "+textfmt.Number(r.Prices[f.Grade]))))
+			}
 			if f.ListingID != 0 {
-				listing = fmt.Sprintf("｜交易中 #%d", f.ListingID)
+				fmt.Fprintf(&b, " · 交易中 #%d", f.ListingID)
 			}
-			if f.OwnerID == 0 {
-				unowned = append(unowned, details+listing)
-				continue
-			}
-			owned = append(owned, textfmt.TelegramNameRow{
-				Prefix: details + "｜",
-				UserID: f.OwnerID,
-				Name:   names.Or(f.OwnerID, ""),
-				Suffix: listing + "\n",
-			})
+			b.WriteByte('\n')
 		}
-		header := fmt.Sprintf("🔥 全服异火榜\n每种唯一，编号与原著榜位一致。\n\n已认主（%d）\n", len(owned))
-		if len(owned) == 0 {
-			header += "尚无异火认主。\n"
+		if page == pages {
+			b.WriteString("\n#1 帝炎 · 暂未开放")
 		}
-		footer := fmt.Sprintf("\n未认主（%d）\n", len(unowned))
-		if len(unowned) == 0 {
-			footer += "所有已开放异火均已认主。"
-		} else {
-			footer += strings.Join(unowned, "\n")
-		}
-		if special != "" {
-			footer += "\n\n" + special
-		}
-		return textfmt.FormatTelegramNamePageHTML(header, footer, owned), nil
+		return boardPage{text: b.String(), page: page, markup: telegram.NumberedPages(fireRankPrefix, page, pages)}, nil
 	}
 	type entry struct {
 		ID           int64
@@ -312,9 +338,16 @@ func spiritFireBoard(holders bool, now time.Time) (string, error) {
 			e.At = f.AcquiredAt
 		}
 	}
+	if len(m) == 0 {
+		return boardPage{text: "🏆 <b>异火持有榜</b>\n\n尚无异火认主。", page: 1, markup: telegram.NewInlineKeyboardMarkup()}, nil
+	}
+	ids := make([]int64, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
 	var wallets []model.SpiritFireWallet
-	if err := storage.DB.Find(&wallets).Error; err != nil {
-		return "", err
+	if err := storage.DB.Where("user_id IN ?", ids).Find(&wallets).Error; err != nil {
+		return boardPage{}, err
 	}
 	for _, w := range wallets {
 		if e := m[w.UserID]; e != nil && !w.HoldingsChangedAt.IsZero() {
@@ -338,54 +371,29 @@ func spiritFireBoard(holders bool, now time.Time) (string, error) {
 		}
 		return a.ID < c.ID
 	})
-	const header = "🏆 异火持有榜\n\n"
-	if len(entries) == 0 {
-		return header + "尚无异火认主。", nil
+	start, end, page, pages := boardWindow(len(entries), page)
+	visible := entries[start:end]
+	sects := boardSectLabels(visible, func(e *entry) int64 { return e.ID })
+	var b strings.Builder
+	fmt.Fprintf(&b, "🏆 <b>异火持有榜</b>%s\n\n", boardPageLabel(page, pages))
+	for i, e := range visible {
+		fmt.Fprintf(&b, "%s\n　└ 收藏 <b>%d</b> 种 · 品阶分 %d\n", rankPlayerHTML(start+i+1, e.ID, names.Or(e.ID, ""), sects.label(e.ID)), e.Count, e.Score)
 	}
-	rows := make([]textfmt.TelegramNameRow, 0, len(entries))
-	for i, e := range entries {
-		rows = append(rows, textfmt.TelegramNameRow{
-			Prefix: fmt.Sprintf("%d. ", i+1),
-			UserID: e.ID,
-			Name:   names.Or(e.ID, ""),
-			Suffix: fmt.Sprintf("｜%d种｜品阶分%d\n", e.Count, e.Score),
-		})
-	}
-	return textfmt.FormatTelegramNamePageHTML(header, "", rows), nil
+	return boardPage{text: b.String(), page: page, markup: telegram.NumberedPages(fireHoldersPrefix, page, pages)}, nil
 }
+
 func spiritFirePanel(user int64, now time.Time) (string, error) {
 	var fs []model.SpiritFire
-	var masters int64
-	var w model.SpiritFireWallet
-	var today model.SpiritFireDaily
-	var next []uint
+	var usage fireUsage
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
-		if err := spiritfire.Lock(tx); err != nil {
-			return err
-		}
 		if err := tx.Order("rank").Find(&fs).Error; err != nil {
 			return err
 		}
 		var err error
-		masters, err = spiritfire.MasteryCount(tx, user)
-		if err != nil {
-			return err
-		}
-		if err := tx.Where("user_id = ?", user).First(&w).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		today, err = spiritfire.Snapshot(tx, user, spiritfire.Day(now))
-		if err != nil {
-			return err
-		}
-		next, err = spiritfire.LoadoutAt(tx, user, spiritfire.Tomorrow(now))
+		usage, err = readFireUsage(tx, user, now)
 		return err
 	})
 	if err != nil {
-		return "", err
-	}
-	var todayIDs []uint
-	if err := json.Unmarshal([]byte(today.FireIDs), &todayIDs); err != nil {
 		return "", err
 	}
 	var holdings, listed int
@@ -410,7 +418,7 @@ func spiritFirePanel(user int64, now time.Time) (string, error) {
 		return strings.Join(labels, "、")
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "🔥 <b>我的异火与焚诀</b>\n\n<b>今日生效</b> · +%g%%\n%s\n\n<b>明日搭配</b> · %s\n%s\n\n<b>收藏与焚诀</b>\n持有 %d 种 · 在售 %d 种 · 历史掌控 %d 种\n古卷 %d 本 · 残页 %d 张\n下一种掌控：%d 积分 + %d 本古卷\n累计寻缘及购卷消耗：%d 积分\n\n<b>今日修为</b>\n", today.EffectivePercent(), formatLoadout(todayIDs), spiritfire.Tomorrow(now), formatLoadout(next), holdings, listed, masters, w.Scrolls, w.Fragments, masters*1500, masters, w.SeekingSpent)
+	fmt.Fprintf(&b, "🔥 <b>我的异火与焚诀</b>\n\n<b>今日生效</b> · +%g%%\n%s\n<b>明日搭配</b> · +%g%%（%s）\n%s\n\n", usage.todayRate, formatLoadout(usage.today), usage.tomorrowRate, fireRateChange(usage.todayRate, usage.tomorrowRate), formatLoadout(usage.tomorrow))
 	stat, ok, err := GetTodayDailyListeningStatChecked(user, now)
 	if err != nil {
 		return "", err
@@ -418,10 +426,17 @@ func spiritFirePanel(user int64, now time.Time) (string, error) {
 	if ok && !DailyListeningCultivationSettled(stat) {
 		b.WriteString("今日净修为：待结算，可发送「刷新我的今日净修为」重试。\n")
 	} else if ok {
-		fmt.Fprintf(&b, "今日基础净修为：%.2f小时\n异火额外修为：%.2f小时\n最终净修为：%.2f小时\n", stat.BaseCultivationHours, stat.SpiritFireHours, stat.BaseCultivationHours+stat.SpiritFireHours+stat.SectOwnerBonusHours)
-		b.WriteString(html.EscapeString(SectOwnerDailyBonusLine(stat)))
+		fmt.Fprintf(&b, "今日净修为 <b>%.3f</b> 小时%s", stat.AppliedTotalHours, html.EscapeString(DailyCultivationBreakdown(stat)))
 	} else {
 		b.WriteString("暂无今日修为记录。")
 	}
-	return strings.TrimSpace(b.String()), nil
+	fmt.Fprintf(&b, "\n\n<b>收藏与焚诀</b>\n持有 %d 种 · 已掌控 %d 种 · 在售 %d 种\n积分 %s · 古卷 %s 本 · 残页 %s 张\n%s", holdings, len(usage.plan.IDs), listed, textfmt.Number(usage.points), textfmt.Number(usage.wallet.Scrolls), textfmt.Number(usage.wallet.Fragments), usage.price())
+	if usage.plan.Points > 0 {
+		b.WriteString("\n首次免费已用")
+	}
+	if listed > 0 {
+		b.WriteString("\n已掌控的在售异火仍计入费用")
+	}
+	fmt.Fprintf(&b, "\n寻缘及购卷累计消耗 %s 积分", textfmt.Number(usage.wallet.SeekingSpent))
+	return b.String(), nil
 }

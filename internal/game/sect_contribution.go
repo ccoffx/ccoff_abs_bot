@@ -29,48 +29,51 @@ func handleSectContributionRank(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, wee
 		return
 	}
 
-	var sect model.Sect
-	if err := storage.DB.Where("id = ?", myMember.SectID).First(&sect).Error; err != nil {
-		telegram.ReplyText(bot, chatID, "宗门档案读取失败，请稍后再试。")
-		return
-	}
-
-	members, err := querySectContributionRankRows(storage.DB, myMember.SectID, weekly, 20)
+	view, err := loadContributionPage(myMember.SectID, weekly, 1)
 	if err != nil {
 		telegram.ReplyText(bot, chatID, "宗门贡献排行读取失败，请稍后再试。")
 		return
 	}
-
-	if len(members) == 0 {
-		telegram.ReplyText(bot, chatID, "暂无宗门贡献排行数据。")
-		return
-	}
-
-	telegram.ReplyHTML(bot, chatID, formatSectContributionRank(sect, members, weekly))
+	view.send(bot, chatID)
 }
 
-func formatSectContributionRank(sect model.Sect, members []sectContributionRankRow, weekly bool) string {
-	title, valueName := "总贡献排行", "总贡献"
-	if weekly {
-		title, valueName = "本周贡献排行", "本周贡献"
+func loadContributionPage(sectID int64, weekly bool, page int) (boardPage, error) {
+	var sect model.Sect
+	if err := storage.DB.First(&sect, sectID).Error; err != nil {
+		return boardPage{}, err
 	}
-	header := fmt.Sprintf("<b>%s %s</b>\n\n", html.EscapeString(sect.Name), title)
-	names := storage.LoadGroupNames(storage.DB, members, func(member sectContributionRankRow) int64 { return member.UserID })
-	rows := make([]textfmt.TelegramNameRow, len(members))
-	for index, member := range members {
-		value := member.TotalContribution
-		if weekly {
-			value = member.WeeklyContribution
-		}
+	members, err := querySectContributionRankRows(storage.DB, sectID, weekly, 20)
+	if err != nil {
+		return boardPage{}, err
+	}
+	return formatSectContributionRank(sect, members, weekly, page), nil
+}
 
-		rows[index] = textfmt.TelegramNameRow{
-			Prefix: fmt.Sprintf("%d. ", index+1),
-			UserID: member.UserID,
-			Name:   names.Or(member.UserID, member.UserName),
-			Suffix: fmt.Sprintf(" [%s] %s <code>%d</code>\n", getSectRoleText(member.Role), valueName, value),
-		}
+func formatSectContributionRank(sect model.Sect, members []sectContributionRankRow, weekly bool, page int) boardPage {
+	title, prefix := "总贡献排行", contributionPagePrefix
+	if weekly {
+		title, prefix = "本周贡献排行", weeklyPagePrefix
 	}
-	return textfmt.FormatTelegramNamePageHTML(header, "", rows)
+	start, end, page, pages := boardWindow(len(members), page)
+	members = members[start:end]
+	header := fmt.Sprintf("🏆 <b>%s %s</b>%s\n\n", html.EscapeString(sect.Name), title, boardPageLabel(page, pages))
+	if len(members) == 0 {
+		header += "暂无贡献排行数据。"
+	}
+	names := storage.LoadGroupNames(storage.DB, members, func(m sectContributionRankRow) int64 { return m.UserID })
+	rows := make([]textfmt.TelegramNameRow, len(members))
+	for i, m := range members {
+		value := m.TotalContribution
+		if weekly {
+			value = m.WeeklyContribution
+		}
+		role := sectRoleLabel(m.Role)
+		rows[i] = textfmt.TelegramNameRow{Prefix: textfmt.RankPrefix(start + i + 1), UserID: m.UserID,
+			Name:   textfmt.BoardName(names.Or(m.UserID, m.UserName), role+" · "+textfmt.Number(value)),
+			Suffix: fmt.Sprintf("%s · <b>%s</b>\n", role, textfmt.Number(value))}
+	}
+	return boardPage{text: textfmt.FormatTelegramNamePageHTML(header, "", rows), page: page,
+		markup: telegram.NumberedPages(fmt.Sprintf("%s%d:", prefix, sect.ID), page, pages)}
 }
 
 func querySectContributionRankRows(db *gorm.DB, sectID int64, weekly bool, limit int) ([]sectContributionRankRow, error) {
@@ -86,7 +89,7 @@ func querySectContributionRankRows(db *gorm.DB, sectID int64, weekly bool, limit
 		err := db.Table("sect_members").
 			Select("user_id, user_name, role, joined_at, contribution, weekly_contribution, weekly_contribution AS total_contribution").
 			Where("sect_id = ? AND deleted_at IS NULL", sectID).
-			Order("weekly_contribution DESC, joined_at ASC").
+			Order("weekly_contribution DESC, joined_at ASC, user_id ASC").
 			Limit(limit).
 			Scan(&rows).Error
 		return rows, err
@@ -106,7 +109,7 @@ func querySectContributionRankRows(db *gorm.DB, sectID int64, weekly bool, limit
 		Joins(`LEFT JOIN sect_shop_contribution_totals AS ssp
 			ON ssp.sect_id = sm.sect_id AND ssp.user_id = sm.user_id`).
 		Where("sm.sect_id = ? AND sm.deleted_at IS NULL", sectID).
-		Order("total_contribution DESC, sm.joined_at ASC").
+		Order("total_contribution DESC, sm.joined_at ASC, sm.user_id ASC").
 		Limit(limit).
 		Scan(&rows).Error
 	return rows, err

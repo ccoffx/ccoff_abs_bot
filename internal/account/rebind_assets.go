@@ -173,5 +173,8 @@ func migrateRebindAssets(tx *gorm.DB, oldID, newID int64) error {
 			}
 		}
 	}
+	if err := spiritfire.CopyMasteryHistory(tx, oldID, newID); err != nil {
+		return err
+	}
 	return spiritfire.RebindUnsentAnnouncementOwner(tx, oldID, newID)
 }

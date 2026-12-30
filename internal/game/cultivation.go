@@ -21,7 +21,6 @@ import (
 	"ccoff-abs-bot/internal/model"
 	"ccoff-abs-bot/internal/rankings"
 	"ccoff-abs-bot/internal/realm"
-	"ccoff-abs-bot/internal/sectbonus"
 	"ccoff-abs-bot/internal/storage"
 	"ccoff-abs-bot/internal/telegram"
 	"ccoff-abs-bot/internal/textfmt"
@@ -1092,19 +1091,18 @@ func executeBreakthrough(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, mode strin
 func HandleCultivationRank(bot *tgbotapi.BotAPI, chatID int64) {
 	freshnessNotice := ensureListeningRankFresh()
 	type RankResult struct {
-		UserID              int64
-		DisplayName         string
-		Nickname            string
-		SectName            string
-		MajorRealm          int
-		MinorRealm          int
-		TotalAudioTime      float64
-		PillAudioTime       float64
-		IsSectOwner         bool
-		SectOwnerBonusHours float64
+		UserID         int64
+		DisplayName    string
+		Nickname       string
+		SectName       string
+		MajorRealm     int
+		MinorRealm     int
+		TotalAudioTime float64
+		PillAudioTime  float64
+		IsSectOwner    bool
 	}
-
 	var results []RankResult
+	var byUser map[int64]rankBonus
 	err := storage.DB.Transaction(func(tx *gorm.DB) error {
 		if err := rankings.Cultivation(tx).
 			Select("cultivations.user_id, users.display_name, users.nickname, sects.name as sect_name, cultivations.major_realm, cultivations.minor_realm, cultivations.total_audio_time, cultivations.pill_audio_time, COALESCE(sects.owner_id = cultivations.user_id, 0) AS is_sect_owner").
@@ -1122,24 +1120,9 @@ func HandleCultivationRank(bot *tgbotapi.BotAPI, chatID int64) {
 		for _, r := range results {
 			ids = append(ids, r.UserID)
 		}
-		var bonuses []struct {
-			UserID int64
-			Hours  float64
-		}
-		if err := tx.Model(&model.DailyListeningStat{}).
-			Select("user_id, SUM(sect_owner_bonus_hours) AS hours").
-			Where("user_id IN ? AND day_key <= ?", ids, SectDayKey(time.Now())).
-			Group("user_id").Scan(&bonuses).Error; err != nil {
-			return err
-		}
-		byUser := make(map[int64]float64, len(bonuses))
-		for _, bonus := range bonuses {
-			byUser[bonus.UserID] = bonus.Hours
-		}
-		for i := range results {
-			results[i].SectOwnerBonusHours = byUser[results[i].UserID]
-		}
-		return nil
+		var err error
+		byUser, err = appliedBonuses(tx, ids)
+		return err
 	})
 
 	if err != nil {
@@ -1155,37 +1138,26 @@ func HandleCultivationRank(bot *tgbotapi.BotAPI, chatID int64) {
 		return
 	}
 
-	reply := "📜 <b>【斗气风云榜·万界至尊】</b> 📜\n\n"
-
-	medals := []string{"🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"}
-
+	const header = "📜 <b>斗气风云榜</b>\n\n"
+	rows := make([]textfmt.TelegramNameRow, len(results))
 	for i, r := range results {
-		dummyCul := &model.Cultivation{MajorRealm: r.MajorRealm, MinorRealm: r.MinorRealm}
-		realmName := GetRealmName(dummyCul)
-
-		name := (model.User{TelegramID: r.UserID, DisplayName: r.DisplayName, Nickname: r.Nickname}).GroupDisplayLabel()
-		displayName := textfmt.TelegramNameHTML(r.UserID, name)
-		if sectName := strings.TrimSpace(r.SectName); sectName != "" {
-			displayName += "【" + html.EscapeString(sectName) + "】"
+		var detail strings.Builder
+		label := textfmt.SectLabel(r.SectName, r.IsSectOwner)
+		detail.WriteString(html.EscapeString(label))
+		realmName := GetRealmName(&model.Cultivation{MajorRealm: r.MajorRealm, MinorRealm: r.MinorRealm})
+		fmt.Fprintf(&detail, "\n<b>%s</b> 总修为 <code>%.1f</code> 小时\n  苦修 %.1f · 药力 %.1f",
+			html.EscapeString(realmName), r.TotalAudioTime+r.PillAudioTime, r.TotalAudioTime, r.PillAudioTime)
+		// Both bonuses are already included in TotalAudioTime.
+		detail.WriteString(html.EscapeString(byUser[r.UserID].line()))
+		rows[i] = textfmt.TelegramNameRow{
+			Prefix: textfmt.RankPrefix(i + 1),
+			UserID: r.UserID,
+			Name:   textfmt.BoardName((model.User{TelegramID: r.UserID, DisplayName: r.DisplayName, Nickname: r.Nickname}).GroupDisplayLabel(), label),
+			Suffix: detail.String() + "\n\n",
 		}
-
-		totalShow := r.TotalAudioTime + r.PillAudioTime
-
-		reply += fmt.Sprintf("%s <b>第%d名</b>: %s\n └ %s | 总修为 <code>%.1f</code> 小时\n   <i>(苦修: %.1f 小时 | 药力: %.1f 小时)</i>\n",
-			medals[i], i+1, displayName, html.EscapeString(realmName), totalShow, r.TotalAudioTime, r.PillAudioTime)
-		if r.IsSectOwner {
-			reply += fmt.Sprintf("   👑 宗主专享：每日基础净修为 <b>+%d%%</b>\n", sectbonus.Percent)
-		}
-		if r.IsSectOwner || r.SectOwnerBonusHours > 0 {
-			reply += fmt.Sprintf("   累计宗主额外修为：<code>+%.3f</code> 小时\n", r.SectOwnerBonusHours)
-		}
-		reply += "\n"
 	}
-
-	reply += freshnessNotice + "\n\n"
-	reply += fmt.Sprintf("👑 创建宗门成为宗主，可享每日基础净修为 <b>+%d%%</b>；身份变更次日生效，转让后保留历史加成。\n\n", sectbonus.Percent)
-	reply += "💡 发送 <code>突破</code> 引动雷劫，提升境界排位！"
-	msg := telegram.NewHTMLMessage(chatID, reply)
+	footer := freshnessNotice + "\n💡 发送 <code>突破</code> 挑战下一境界"
+	msg := telegram.NewHTMLMessage(chatID, textfmt.FormatTelegramNamePageHTML(header, footer, rows))
 	if _, sendErr := telegram.SendAutoDelete(bot, msg); sendErr != nil {
 		log.Printf("发送斗气榜单失败: chat=%d err=%s", chatID, textfmt.FormatTelegramSendError(sendErr))
 	}

@@ -75,23 +75,65 @@ func snapshot(tx *gorm.DB, user int64, day string, state model.SpiritFireState) 
 	return s, err
 }
 
+// PreviewDay reads the settled rate when available without freezing a new day.
+func PreviewDay(tx *gorm.DB, user int64, day string) ([]uint, float64, error) {
+	var s model.SpiritFireDaily
+	err := tx.Where("user_id = ? AND day_key = ?", user, day).Take(&s).Error
+	if err == nil {
+		var ids []uint
+		err = json.Unmarshal([]byte(s.FireIDs), &ids)
+		return ids, s.EffectivePercent(), err
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, 0, err
+	}
+	ids, err := LoadoutAt(tx, user, day)
+	if err != nil {
+		return nil, 0, err
+	}
+	rate, err := PreviewRate(tx, ids, day)
+	return ids, rate, err
+}
+
+// PreviewRate applies scheduled rules to a saved or draft loadout.
+func PreviewRate(tx *gorm.DB, ids []uint, day string) (float64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var state model.SpiritFireState
+	if err := tx.First(&state, 1).Error; err != nil {
+		return 0, err
+	}
+	rules, err := RulesAt(tx, day)
+	if err != nil {
+		return 0, err
+	}
+	s := model.SpiritFireDaily{DayKey: day}
+	if err := setSnapshotRate(tx, &s, ids, rules, state.BonusBalanceDay); err != nil {
+		return 0, err
+	}
+	return s.EffectivePercent(), nil
+}
+
 func setSnapshotRate(tx *gorm.DB, s *model.SpiritFireDaily, ids []uint, rules Rules, balanceDay string) error {
 	s.Percent = 0
 	s.FusionEfficiencyPercent = 100
 	if len(ids) > 1 && balanceDay != "" && s.DayKey >= balanceDay {
 		s.FusionEfficiencyPercent = FusionEfficiencyPercent
 	}
-	seen := map[uint]bool{}
-	for _, id := range ids {
-		if id <= 1 || seen[id] {
-			return fmt.Errorf("异火搭配快照异常")
-		}
-		seen[id] = true
-		var f model.SpiritFire
-		if err := tx.First(&f, id).Error; err != nil {
-			return err
-		}
-		s.Percent += rules.Percents[f.Grade]
+	if len(ids) == 0 {
+		return nil
+	}
+	// A single query also detects duplicate or missing IDs via cardinality.
+	var grades []int
+	if err := tx.Model(&model.SpiritFire{}).Where("id IN ? AND id > 1", ids).Pluck("grade", &grades).Error; err != nil {
+		return err
+	}
+	if len(grades) != len(ids) {
+		return fmt.Errorf("异火搭配快照异常")
+	}
+	for _, grade := range grades {
+		s.Percent += rules.Percents[grade]
 	}
 	return nil
 }

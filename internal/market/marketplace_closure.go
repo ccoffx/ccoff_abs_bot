@@ -44,7 +44,7 @@ func handleMarketplaceClose(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, text st
 		return
 	}
 	if listing.ListingType == spiritfire.ListingType {
-		telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("✅ 异火商品 #%d 已下架，【%s】已解除锁定，可重新选择启用。", listing.ID, listing.Name))
+		telegram.SendPlainText(bot, msg.Chat.ID, fmt.Sprintf("✅ 异火商品 #%d 已下架，【%s】已解除锁定，已掌控的异火可重新启用。", listing.ID, listing.Name))
 		return
 	}
 	if refundQty > 0 {
@@ -84,7 +84,7 @@ func notifyMarketplaceForceClosedSeller(bot *tgbotapi.BotAPI, result marketplace
 	}
 	extra := "未售卡密已停止出售。"
 	if result.Listing.ListingType == spiritfire.ListingType {
-		extra = "异火已解除上架锁定，可重新启用。"
+		extra = "异火已解除上架锁定，掌控后可启用。"
 	}
 	if result.Listing.ListingType == marketplaceTypeInventory {
 		extra = fmt.Sprintf("未售背包物品已退回乾坤袋，数量：%d。", result.RefundQuantity)

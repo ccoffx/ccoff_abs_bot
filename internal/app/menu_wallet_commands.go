@@ -148,7 +148,6 @@ func (r privateRequest) menuWallet() bool {
 		var u model.User
 		userErr := storage.DB.Where("telegram_id = ?", userID).First(&u).Error
 		if userErr == nil && u.AbsUserID != "" {
-			telegram.ReplyText(bot, chatID, "🔍 正在提取您的战绩...")
 			reportStr := game.FetchReportAndCheckUpgrade(bot, userID, u.AbsUserID)
 			telegram.ReplyText(bot, chatID, reportStr)
 		} else if userErr == nil || errors.Is(userErr, gorm.ErrRecordNotFound) {

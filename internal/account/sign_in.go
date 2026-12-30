@@ -3,6 +3,7 @@ package account
 import (
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"strings"
 	"time"
@@ -100,24 +101,41 @@ func CreateItemUsageQuotaIfMissingInTx(tx *gorm.DB, quota *model.ItemUsageQuota)
 	return nil
 }
 
+// Keep the next-reward hint and the actual draw on the same schedule.
+var signMilestones = [...]struct{ day, low, high int }{
+	{3, 1, 1}, {7, 2, 2}, {14, 3, 5}, {21, 5, 7}, {30, 8, 15},
+}
+
 func calculateCycleSignReward(dayInCycle int) (int, string, error) {
-	switch dayInCycle {
-	case 3:
-		return 1, "连续签到3天奖励", nil
-	case 7:
-		return 2, "连续签到7天奖励", nil
-	case 14:
-		points, err := security.RandomIntRange(3, 5)
-		return points, "连续签到14天奖励", err
-	case 21:
-		points, err := security.RandomIntRange(5, 7)
-		return points, "连续签到21天奖励", err
-	case 30:
-		points, err := security.RandomIntRange(8, 15)
-		return points, "连续签到30天奖励", err
-	default:
-		return 0, "", nil
+	for _, m := range signMilestones {
+		if dayInCycle != m.day {
+			continue
+		}
+		points := m.low
+		var err error
+		if m.low != m.high {
+			points, err = security.RandomIntRange(m.low, m.high)
+		}
+		return points, fmt.Sprintf("连续签到%d天奖励", m.day), err
 	}
+	return 0, "", nil
+}
+
+func nextSignReward(day int) string {
+	if day == 30 {
+		day = 0
+	}
+	for _, m := range signMilestones {
+		if m.day <= day {
+			continue
+		}
+		reward := fmt.Sprint(m.low)
+		if m.high != m.low {
+			reward += fmt.Sprintf("～%d", m.high)
+		}
+		return fmt.Sprintf("🎁 再签到 %d 天，连签额外奖励 %s 积分", m.day-day, reward)
+	}
+	return ""
 }
 
 func signInDayInCycle(streakDays int) int {
@@ -495,36 +513,24 @@ func HandleUserSignIn(bot *tgbotapi.BotAPI, msg *tgbotapi.Message) {
 		safeName = "神秘道友"
 	}
 
-	streakText := fmt.Sprintf(
-		"\n🔥 连续签到：<code>%d</code> 天\n🔄 当前周期：第 <code>%d</code> 轮，第 <code>%d/30</code> 天\n",
-		result.CurrentStreakDays,
-		result.CycleSeq,
-		result.DayInCycle,
-	)
-
+	sect := game.UserSectLabel(userID)
+	bonus := 0
+	breakdown := ""
+	if result.StreakRewardGranted && result.StreakBonus > 0 {
+		bonus = result.StreakBonus
+		breakdown = fmt.Sprintf("\n　└ 签到 +%d · 连签 +%d", result.BaseBonus, bonus)
+	}
+	progress := result.DayInCycle * 10 / 30
+	bar := strings.Repeat("▰", progress) + strings.Repeat("▱", 10-progress)
+	reply := fmt.Sprintf("🎉 <b>签到成功</b>\n%s%s\n%s · 总修为 %.1f 小时\n\n"+
+		"💰 本次获得 <b>+%s 积分</b>%s\n当前余额 <b>%s</b> 积分\n\n"+
+		"🔥 连续签到 <b>%d</b> 天 · 第 %d 轮\n%s %d/30\n%s",
+		textfmt.TelegramNameHTML(userID, textfmt.BoardName(safeName, sect)), html.EscapeString(sect), html.EscapeString(realmStr),
+		cul.TotalAudioTime+cul.PillAudioTime, textfmt.Number(result.BaseBonus+bonus), breakdown, textfmt.Number(result.BalanceAfterAll),
+		result.CurrentStreakDays, result.CycleSeq, bar, result.DayInCycle, nextSignReward(result.DayInCycle))
 	if result.WasBroken {
-		streakText += "⚠️ 昨日未签到，本轮连签已重新开始。\n"
+		reply += "\n⚠️ 昨日未签到，本轮连签已重新开始。"
 	}
-
-	if result.StreakBonus > 0 && result.StreakRewardGranted {
-		streakText += fmt.Sprintf("🎊 连签奖励：<code>%d</code> 积分\n", result.StreakBonus)
-	}
-
-	reply := fmt.Sprintf("🎉 <b>签到成功！</b>\n\n"+
-		"👤 道友：%s\n"+
-		"📿 境界：%s\n"+
-		"⏱ 闭关：<code>%.1f</code> 小时\n"+
-		"🎁 获得灵石：<code>%d</code> 积分%s"+
-		"🪪 当前余额：<code>%d</code> 积分\n\n"+
-		"<i>(💡 连续签到奖励：3天+1，7天+2，14天随机3~5，21天随机5~7，30天随机8~15；30天一轮，断签重置)</i>\n"+
-		"💡 发送 <code>斗气榜</code> 查看全服排名",
-		textfmt.TelegramNameHTML(userID, safeName),
-		textfmt.Copyable(realmStr),
-		cul.TotalAudioTime+cul.PillAudioTime,
-		result.BaseBonus,
-		streakText,
-		result.BalanceAfterAll,
-	)
 
 	if listeningFreshness.Notice != "" {
 		reply += "\n\n" + listeningFreshness.Notice

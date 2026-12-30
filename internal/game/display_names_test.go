@@ -1,6 +1,7 @@
 package game
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"ccoff-abs-bot/internal/spiritfire"
 	"ccoff-abs-bot/internal/storage"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"gorm.io/gorm"
 )
 
 func TestSpiritFireBoardsAndHornUseDisplayNames(t *testing.T) {
@@ -36,23 +38,35 @@ func TestSpiritFireBoardsAndHornUseDisplayNames(t *testing.T) {
 	const ownerLink = `<a href="tg://user?id=1">真实道友</a>`
 	const missingOwnerLink = `<a href="tg://user?id=987654321">道友</a>`
 	for _, holders := range []bool{false, true} {
-		text, err := spiritFireBoard(holders, now)
-		if err != nil || strings.Contains(text, "ghost") || strings.Contains(text, "（1）｜") {
+		view, err := spiritFireBoard(holders, 1, now)
+		text := view.text
+		if err != nil || strings.Contains(text, "ghost") || !strings.Contains(text, ownerLink) || !strings.Contains(text, missingOwnerLink) {
 			t.Fatalf("holders=%v text=%q err=%v", holders, text, err)
 		}
 		if holders {
-			if !strings.Contains(text, ownerLink+"｜2种") || !strings.Contains(text, missingOwnerLink+"｜1种") {
-				t.Fatalf("unexpected holder board: %q", text)
+			if !strings.Contains(text, "收藏 <b>2</b> 种") || !strings.Contains(text, "收藏 <b>1</b> 种") {
+				t.Fatal(text)
 			}
 			continue
 		}
-		owned, unowned, found := strings.Cut(text, "\n\n未认主（19）\n")
-		if !found || !strings.Contains(owned, "\n已认主（3）\n#4 ") || !strings.Contains(owned, "｜"+ownerLink+"｜交易中 #42\n#19 ") || !strings.HasSuffix(owned, "｜"+missingOwnerLink) {
-			t.Fatalf("unexpected owned section: %q", text)
+		if !strings.Contains(text, "已认主 3 · 未认主 19") || !strings.Contains(text, ownerLink+" · 交易中 #42") || len(view.markup.InlineKeyboard) != 1 {
+			t.Fatal(text)
 		}
-		if !strings.HasPrefix(unowned, "#2 ") || strings.Contains(unowned, "\n#23 ") ||
-			strings.Contains(unowned, "\n#19 ") || !strings.HasSuffix(unowned, "\n\n#1 帝炎｜特殊｜暂未开放") {
-			t.Fatalf("unexpected unowned section: %q", unowned)
+		for page := 2; page <= 3; page++ {
+			next, err := spiritFireBoard(false, page, now)
+			if err != nil || next.page != page {
+				t.Fatal(err, next)
+			}
+			text += next.text
+		}
+		owned, unowned, found := strings.Cut(text, "<b>未认主</b>\n")
+		if !found || !strings.Contains(owned, "#4 ") || !strings.Contains(owned, "#19 ") || !strings.Contains(owned, "#23 ") || !strings.HasPrefix(unowned, "#2 ") || strings.Contains(unowned, "#19 ") || strings.Contains(unowned, "#23 ") || !strings.HasSuffix(unowned, "#1 帝炎 · 暂未开放") {
+			t.Fatal(text)
+		}
+		for id := 2; id <= 23; id++ {
+			if strings.Count(text, fmt.Sprintf("#%d <b>", id)) != 1 {
+				t.Fatalf("lost or repeated fire %d", id)
+			}
 		}
 	}
 	const nickname = "异火  <主人>&"
@@ -82,5 +96,28 @@ func TestSpiritFireBoardsAndHornUseDisplayNames(t *testing.T) {
 	}
 	if len(recipients) == 0 || recipients[0].UserID != 1 || recipients[0].UserName != nickname {
 		t.Fatal("horn did not load nickname", recipients)
+	}
+}
+
+func TestFireRankGroupPagination(t *testing.T) {
+	setupGuardTestDB(t)
+	contributionMust(t, storage.DB.AutoMigrate(spiritfire.Models()...))
+	contributionMust(t, spiritfire.Initialize(storage.DB, time.Now()))
+	contributionMust(t, storage.DB.Model(&model.SpiritFire{}).Where("rank > 1").Update("owner_id", gorm.Expr("id")).Error)
+	bot, requests := secretRealmQueryRequests(t)
+	for _, prefix := range []string{fireRankPrefix, fireHoldersPrefix} {
+		cb := &tgbotapi.CallbackQuery{ID: "fire", Data: prefix + "3", From: &tgbotapi.User{ID: 1}, Message: &tgbotapi.Message{MessageID: 25, Chat: &tgbotapi.Chat{ID: -100, Type: "supergroup"}}}
+		before := len(requests())
+		if !HandleFireRankCallback(bot, cb) {
+			t.Fatal("not handled")
+		}
+		got := requests()[before:]
+		if len(got) != 2 || got[0].Get("message_id") != "25" || !strings.Contains(got[0].Get("text"), "第 3/3 页") || strings.Count(got[0].Get("text"), "tg://user?id=") != 2 {
+			t.Fatal(got)
+		}
+		cb.Data = "sf:loadout"
+		if HandleFireRankCallback(bot, cb) {
+			t.Fatal("private action handled as board")
+		}
 	}
 }

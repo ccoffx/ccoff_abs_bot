@@ -165,7 +165,7 @@ func AwardInTx(tx *gorm.DB, key string, candidates []int64, boss bool, now time.
 				if err := queueFireAnnouncement(tx, owner, f.Name, source, event.ChatID); err != nil {
 					return err
 				}
-				if err := tx.Create(&model.SpiritFireNotice{UserID: owner, Text: fmt.Sprintf("🔥 异火出世！你获得了全服唯一的【%s】。私聊发送“我的异火”查看并选择启用。", f.Name)}).Error; err != nil {
+				if err := tx.Create(&model.SpiritFireNotice{UserID: owner, Text: fmt.Sprintf("🔥 异火出世！你获得了全服唯一的【%s】。私聊发送“我的异火”，掌控后再选择启用。", f.Name)}).Error; err != nil {
 					return err
 				}
 			}

@@ -286,8 +286,6 @@ func RefreshDueListeningUsers(now time.Time) error {
 	return nil
 }
 
-// Every bound account can change the top ten. Checking only the displayed
-// rows (or just the caller) would miss a stale user who should enter the board.
 func ensureListeningRankFresh() string {
-	return "ℹ️ 按已保存修为排序，数据由后台更新，排名可能滞后；称号以完整批次结算为准。"
+	return "ℹ️ 按已保存修为排序，排名可能滞后。称号在全服更新后结算。"
 }

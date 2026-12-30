@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -64,6 +65,12 @@ func equip(db *gorm.DB, user int64, ids []uint, day string, now time.Time) error
 		if !ok {
 			return ErrIneligible
 		}
+		var mastered []uint
+		if len(ids) > 0 {
+			if err := currentMasteries(tx, user).Pluck("fire_id", &mastered).Error; err != nil {
+				return err
+			}
+		}
 		seen := map[uint]bool{}
 		for _, id := range ids {
 			if seen[id] {
@@ -73,14 +80,8 @@ func equip(db *gorm.DB, user int64, ids []uint, day string, now time.Time) error
 			if _, err := Owned(tx, user, id); err != nil {
 				return err
 			}
-			if len(ids) > 1 {
-				var n int64
-				if err := tx.Model(&model.SpiritFireMastery{}).Where("user_id = ? AND fire_id = ?", user, id).Count(&n).Error; err != nil {
-					return err
-				}
-				if n != 1 {
-					return errors.New("融合的每一种异火都必须已掌控")
-				}
+			if !slices.Contains(mastered, id) {
+				return errors.New("请先掌控要启用的每一种异火")
 			}
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
@@ -102,11 +103,6 @@ func RemoveFromLoadout(tx *gorm.DB, user int64, id uint, now time.Time) error {
 		}
 	}
 	return SaveLoadout(tx, user, next, now)
-}
-func MasteryCount(tx *gorm.DB, user int64) (int64, error) {
-	var n int64
-	err := tx.Model(&model.SpiritFireMastery{}).Where("user_id = ?", user).Count(&n).Error
-	return n, err
 }
 func Quote(db *gorm.DB, user int64, id uint, action string, now time.Time) (model.SpiritFireQuote, error) {
 	q := model.SpiritFireQuote{}
@@ -132,19 +128,14 @@ func Quote(db *gorm.DB, user int64, id uint, action string, now time.Time) (mode
 			if !ok {
 				return ErrIneligible
 			}
-			var n int64
-			if err := tx.Model(&model.SpiritFireMastery{}).Where("user_id = ? AND fire_id = ?", user, id).Count(&n).Error; err != nil {
-				return err
-			}
-			if n > 0 {
-				return errors.New("此异火已永久掌控，无需重新学习")
-			}
-			q.MasteryCount, err = MasteryCount(tx, user)
+			plan, err := MasteryPlanFor(tx, user)
 			if err != nil {
 				return err
 			}
-			q.Points = int(q.MasteryCount) * 1500
-			q.Scrolls = int(q.MasteryCount)
+			if slices.Contains(plan.IDs, id) {
+				return errors.New("已掌控此异火，无需重复学习")
+			}
+			q.MasteryCount, q.Points, q.Scrolls = int64(len(plan.IDs)), plan.Points, plan.Scrolls
 		case "cashout":
 			q.Points = r.Prices[f.Grade] * 60 / 100
 		case "release":
@@ -192,18 +183,11 @@ func Confirm(db *gorm.DB, user int64, key string, now time.Time) error {
 			if !ok {
 				return ErrIneligible
 			}
-			var mastered int64
-			if err := tx.Model(&model.SpiritFireMastery{}).Where("user_id = ? AND fire_id = ?", user, f.ID).Count(&mastered).Error; err != nil {
-				return err
-			}
-			if mastered > 0 {
-				return ErrChanged
-			}
-			n, err := MasteryCount(tx, user)
+			plan, err := MasteryPlanFor(tx, user)
 			if err != nil {
 				return err
 			}
-			if n != q.MasteryCount || q.Points != int(n)*1500 || q.Scrolls != int(n) {
+			if slices.Contains(plan.IDs, f.ID) || int64(len(plan.IDs)) != q.MasteryCount || plan.Points != q.Points || plan.Scrolls != q.Scrolls {
 				return ErrChanged
 			}
 			if q.Scrolls > 0 {
@@ -218,7 +202,7 @@ func Confirm(db *gorm.DB, user int64, key string, now time.Time) error {
 			if err := storage.ApplyPointDeltaInTx(tx, user, -q.Points, "spirit_fire_learn", "掌控"+f.Name, "spirit_fire", q.ID); err != nil {
 				return err
 			}
-			if err := tx.Create(&model.SpiritFireMastery{UserID: user, FireID: f.ID, CreatedAt: now}).Error; err != nil {
+			if err := grantMastery(tx, user, f.ID, now); err != nil {
 				return err
 			}
 		case "cashout", "release":
@@ -283,7 +267,7 @@ func ReleaseInTx(tx *gorm.DB, f model.SpiritFire, now time.Time, reason string) 
 	if err := closeListing(tx, f.ListingID); err != nil {
 		return err
 	}
-	if err := RemoveFromLoadout(tx, f.OwnerID, f.ID, now); err != nil {
+	if err := endOwnership(tx, f, now); err != nil {
 		return err
 	}
 	r := tx.Model(&model.SpiritFire{}).Where("id = ? AND owner_id = ?", f.ID, f.OwnerID).Updates(map[string]any{"owner_id": 0, "listing_id": 0, "grace_at": nil})
@@ -324,7 +308,7 @@ func TransferInTx(tx *gorm.DB, listing model.MarketplaceListing, buyer int64, no
 	if err := tx.Where("telegram_id = ?", buyer).First(&u).Error; err != nil {
 		return err
 	}
-	if err := RemoveFromLoadout(tx, f.OwnerID, f.ID, now); err != nil {
+	if err := endOwnership(tx, f, now); err != nil {
 		return err
 	}
 	res := tx.Model(&model.SpiritFire{}).Where("id = ? AND listing_id = ? AND owner_id = ?", f.ID, listing.ID, f.OwnerID).Updates(map[string]any{"owner_id": buyer, "listing_id": 0, "acquired_at": now, "grace_at": nil})

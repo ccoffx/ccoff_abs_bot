@@ -71,13 +71,16 @@ func personalReportFromCache(absUserID string) string {
 	}
 	todayRaw, todayTotal := "待同步", "待同步"
 	detail := ""
-	notice := "\n📭 暂无今日每日统计缓存，请发送「刷新我的今日净修为」同步。"
+	notice := "\n📭 暂无今日统计，可发送「刷新我的今日净修为」。"
 	if ok {
 		todayRaw = fmt.Sprintf("%.2f 小时", abs.PositiveListeningSeconds(stat.RawSeconds)/3600)
 		if DailyListeningCultivationSettled(stat) {
 			todayTotal = fmt.Sprintf("%.2f 小时", stat.AppliedTotalHours)
-			detail = fmt.Sprintf("\n🔥 今日基础净修为: %.2f 小时；异火额外修为: +%.2f 小时", stat.BaseCultivationHours, stat.SpiritFireHours) + SectOwnerDailyBonusLine(stat) + fmt.Sprintf("\n今日有效计入听书: %.2f 小时", stat.CappedSeconds/3600) + dailyListeningValidationNotice(stat)
-			notice = fmt.Sprintf("\n🗄 使用上次成功统计（%s）；后台约每 5 分钟更新，查询直接展示已保存数据。", stat.LastFetchedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05"))
+			if stat.SpiritFireHours > 0 || stat.SectOwnerBonusHours > 0 {
+				todayTotal = fmt.Sprintf("%.3f 小时", stat.AppliedTotalHours)
+			}
+			detail = DailyCultivationBreakdown(stat) + fmt.Sprintf("\n今日有效计入听书: %.2f 小时", stat.CappedSeconds/3600) + dailyListeningValidationNotice(stat)
+			notice = fmt.Sprintf("\n🗄 使用上次成功统计 · %s", stat.LastFetchedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04"))
 		} else {
 			todayTotal = "待结算"
 			notice = "\n⏳ 听书数据已同步，净修为待结算；累计修为为上次结算值。可发送「刷新我的今日净修为」重试。"
@@ -90,12 +93,12 @@ func personalReportFromCache(absUserID string) string {
 	}
 	progressNotice := ""
 	if !snapshot.ProgressFetchedAt.IsZero() {
-		progressNotice = "\n📚 书籍进度更新时间：" + snapshot.ProgressFetchedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04:05")
+		progressNotice = "\n📚 书籍进度更新于 " + snapshot.ProgressFetchedAt.In(storage.DailyOperationsLocation).Format("01-02 15:04")
 		if !listeningTimestampFresh(snapshot.ProgressFetchedAt, now, ListeningMaxAge) {
 			progressNotice += "（已超过10分钟，待后台更新，展示旧数据）"
 		}
 	}
-	return fmt.Sprintf("📊 你的专属听书战绩%s\n\n🕒 今日实际听书: %s\n✨ 净修炼时长: %s\n🌅 今日净修为: %s%s\n📚 已经听完书籍: %s 本\n📖 当前正在收听: %s 本%s", notice, todayRaw, totalText, todayTotal, detail, finished, listening, progressNotice)
+	return fmt.Sprintf("📊 **听书报告**\n\n🌅 今日净修为: %s%s\n今日实际听书: %s\n累计净修炼时长: %s\n\n📚 已经听完书籍: %s 本\n当前正在收听: %s 本\n%s%s", todayTotal, detail, todayRaw, totalText, finished, listening, notice, progressNotice)
 }
 
 // Source rows can commit before cultivation settlement. Readers must not

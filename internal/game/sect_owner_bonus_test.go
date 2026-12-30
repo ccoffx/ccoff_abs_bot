@@ -66,3 +66,19 @@ func TestCreateAndTransferSectScheduleOwnerBonus(t *testing.T) {
 		t.Fatalf("new owner did not get next-day bonus: %+v", next)
 	}
 }
+
+func TestDailyBonusBreakdownOmitsZeroAndMarkdown(t *testing.T) {
+	stat := model.DailyListeningStat{BaseCultivationHours: 6.4}
+	if got := DailyCultivationBreakdown(stat); got != "" {
+		t.Fatal(got)
+	}
+	stat.SpiritFireHours = .8
+	stat.SectOwnerBonusHours = .192
+	if got := DailyCultivationBreakdown(stat); got != "\n  ├ 基础 6.400\n  └ 异火 +0.800、宗主 +0.192" {
+		t.Fatal(got)
+	}
+	stat.SpiritFireHours = 0
+	if got := DailyCultivationBreakdown(stat); strings.Contains(got, "异火") || !strings.Contains(got, "宗主 +0.192") {
+		t.Fatal(got)
+	}
+}
