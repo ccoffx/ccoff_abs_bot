@@ -175,6 +175,16 @@ func pointTransactionTypeText(txType string) string {
 		return "抢红包"
 	case "admin_adjust":
 		return "管理员调账"
+	case "fate_cost":
+		return "天命对决入场"
+	case "fate_reward":
+		return "天命对决奖金"
+	case "fate_refund":
+		return "天命对决退款"
+	case "duel_cost":
+		return "斗法投入"
+	case "duel_reward":
+		return "斗法奖金"
 	case "tribulation_cost":
 		return "猜阵入场"
 	case "tribulation_reward":

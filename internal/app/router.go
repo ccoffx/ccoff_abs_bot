@@ -334,6 +334,9 @@ func routeCommands(bot *tgbotapi.BotAPI, msg *tgbotapi.Message, session *telegra
 	if activity.HandleTreasureHuntCommand(bot, msg, text) {
 		return
 	}
+	if activity.HandleArenaCommand(bot, msg, text) {
+		return
+	}
 	if activity.HandleTribulationCommand(bot, msg, text) || titles.HandleCommand(bot, msg, text) {
 		return
 	}

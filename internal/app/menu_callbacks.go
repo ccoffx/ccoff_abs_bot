@@ -10,6 +10,7 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"gorm.io/gorm"
 
+	"ccoff-abs-bot/internal/activity"
 	"ccoff-abs-bot/internal/books"
 	"ccoff-abs-bot/internal/game"
 	"ccoff-abs-bot/internal/model"
@@ -130,6 +131,12 @@ func handleMenuCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery) bool {
 		tip := "请前往官方群内发送对应指令。"
 		if parts[2] == "treasure" {
 			tip = "🗺 群内寻宝是限时积分小游戏。请在群内发送 发起寻宝，再点击原藏宝图下方的宝箱按钮参与。每箱消耗 2 积分，每局含 10 分大奖，另有 0、1、2 分奖励，每人每局限开一次，结果在结算后统一揭晓。仅 10 分宝箱有1%概率额外开出未认主异火，需满足异火领取资格且池中有余火。每天不限局数，结算后可立即发起下一局。"
+		}
+		if parts[2] == "fate" {
+			tip = activity.FateTip
+		}
+		if parts[2] == "duel" {
+			tip = activity.DuelTip
 		}
 		if parts[2] == "tribulation" {
 			tip = "⚡ 请在群内发送「猜阵」。30 秒内选阴阳阵入场，每人 5 积分，选定后不能修改，倒计时结束直接开奖。不限人数，每人胜负概率各 50%，成功到账 10 分（净赚 5 分），失败亏 5 分。"
@@ -285,6 +292,8 @@ func renderFeatureMenu(key string, userID int64) (string, tgbotapi.InlineKeyboar
 			menuCmdRow("📜 Boss明细", "boss_detail"),
 			menuCmdRow("🎲 积分抽奖", "lottery"),
 			menuTipRow("🗺 群内寻宝（积分小游戏）", "treasure"),
+			menuTipRow("🎲 天命对决（5积分）", "fate"),
+			menuTipRow("⚔️ 三招定乾坤（5～20积分）", "duel"),
 			menuTipRow("⚡ 天雷猜阵（5积分）", "tribulation"),
 			menuBackRow(),
 		)

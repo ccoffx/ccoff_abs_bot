@@ -323,6 +323,7 @@ func run(loadConfig func()) {
 	market.StartMarketplaceExpiryScheduler(bot)
 	game.StartGardenMaturityNotifier(bot)
 	activity.StartTreasureHuntScheduler(bot)
+	activity.StartArenaScheduler(bot)
 	activity.StartTribulationScheduler(bot)
 	titles.StartScheduler(bot)
 
@@ -525,6 +526,9 @@ func handleQueuedCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, turn
 		return
 	}
 	if activity.HandleTreasureHuntCallback(bot, cb) {
+		return
+	}
+	if activity.HandleArenaCallback(bot, cb) {
 		return
 	}
 	if activity.HandleTribulationCallback(bot, cb) || titles.HandleCallback(bot, cb) {

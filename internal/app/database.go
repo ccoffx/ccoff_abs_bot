@@ -111,6 +111,8 @@ func InitDB() {
 		&model.ItemUsageQuota{},
 		&model.TreasureRound{},
 		&model.TreasurePick{},
+		&model.ArenaRound{},
+		&model.ArenaEntry{},
 		&model.TribulationRound{},
 		&model.TribulationEntry{},
 		&model.TribulationTitleStat{},
